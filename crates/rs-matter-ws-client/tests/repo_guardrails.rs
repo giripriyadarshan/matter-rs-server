@@ -980,6 +980,17 @@ fn schedule_1_wiki_lint_and_link_check() {
         );
     }
 
+    // Keep index.md compact: one-line page summaries, with dated history in ingest-log.md
+    for (line_idx, line) in index_content.lines().enumerate() {
+        let line_chars = line.chars().count();
+        assert!(
+            line_chars <= 300,
+            "index.md:{}: line is {line_chars} characters long (max 300); keep each page entry a \
+             one-line summary and append dated history to ingest-log.md instead",
+            line_idx + 1
+        );
+    }
+
     let mut indexed_pages = BTreeSet::new();
     for line in index_content.lines() {
         let trimmed = line.trim();
