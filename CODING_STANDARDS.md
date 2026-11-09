@@ -1,0 +1,106 @@
+# Matter Controller Server (`matter-rs-server`) Coding Standards
+
+This document defines the enforceable coding standards for the `matter-rs-server` workspace (`rs-matter-ws-client`, `rs-matter-ws-controller`, and `matter-rs-server`). All contributors, automated agents, and `/code-review` passes must verify compliance against these rules before merging changes.
+
+## 1. Domain Vocabulary
+
+- Every crate name, module, struct, enum variant, trait, function, configuration field, and test name must use the canonical terminology defined in `GLOSSARY.md` (all 31 canonical terms: the 18 inherited `rs-matter-controller` terms from `/home/gp/Projects/matter-rs/GLOSSARY.md` plus the 13 server and wire terms in `GLOSSARY.md`).
+- Do not introduce forbidden synonyms listed under the `_Avoid_` clauses in `GLOSSARY.md`:
+  1. **Controller** (`MatterController`): Never use `Server` (for the underlying Matter controller engine), `hub`, `bridge`, or `gateway` (`hub`, `bridge`, `gateway`).
+  2. **Fabric** (`FabricIdentity`, `fabric_id`): Never use `Network`, `mesh`, or `group` (`network`, `mesh`, `group`) to refer to a Matter Fabric security domain.
+  3. **Fabric Authority** (`FabricAuthority`, `SelfManagedAuthority`): Never use `Commissioner CA`, `PKI provider`, or `root signer` (`commissioner_ca`, `pki_provider`, `root_signer`).
+  4. **Operational Certificate (NOC)** (`Noc`, `issue_controller_noc`, `issue_node_noc`): Never use `Device certificate`, `client cert`, or `operational credential` (`device_certificate`, `client_cert`, `operational_credential`).
+  5. **Commissioned Node** (`CommissionedNode`, `CommissionedNodeRecord`, `MatterNodeData`): Never use `Accessory`, `peer`, `client`, or `thing` (`accessory`, `peer`, `client`, `thing`).
+  6. **Commissionable Node** (`CommissionableAnnouncement`, `CommissionableTransport`): Never use `Unpaired device` or `candidate node` (`unpaired_device`, `candidate_node`).
+  7. **Onboarding Payload** (`OnboardingPayload`, `OnboardingPayloadResult`): Never use `Pairing string` or `setup code` (`pairing_string`, `setup_code`).
+  8. **Commissioning Session** (`CommissioningSession`, `CommissionStage`): Never use `Pairing flow` or `onboarding job` (`pairing_flow`, `onboarding_job`).
+  9. **BTP (Bluetooth Transport Protocol)** (`BtpCentralTransport`, `BleCentral`, `BleGattConnection`, `BleBtpFrame`): Never use `BLE serial` or `GATT stream` (`ble_serial`, `gatt_stream`).
+  10. **DCL (Distributed Compliance Ledger)** (`DclClient`, `CompositePaaTrustStore`): Never use `Certificate store` or `device database` (`certificate_store`, `device_database`).
+  11. **OTA Provider** (`OtaProviderRegistry`, `OtaManager`, `OtaBlobStore`): Never use `Updater` or `firmware server` (`updater`, `firmware_server`).
+  12. **Endpoint Tree** (`EndpointTree`, `EndpointRef`, `EndpointDescriptorRecord`): Never use `Device tree`, `object model`, or `schema` (`device_tree`, `object_model`, `schema`).
+  13. **Thread Border Router** (`ThreadBorderRouter`, `BorderRouterRegistry`): Never use `Thread gateway` or `mesh router` (`thread_gateway`, `mesh_router`).
+  14. **ICD (Intermittently Connected Device)** (`IcdClientRecord`, `IcdKey`, `IcdCommandQueue`): Never use `Sleepy node`, `low-power device`, or `SED` (`sleepy_node`, `low_power_device`, `sed`).
+  15. **Exchange Actor** (`ExchangeActor`, `ExchangeCommand`): Never use `Event loop`, `IO thread`, or `protocol runner` (`event_loop`, `io_thread`, `protocol_runner`).
+  16. **Node Subscription** (`NodeSubscription`, `SubscribeConfig`): Never use `Polling job`, `attribute watcher`, or `listener` (`polling_job`, `attribute_watcher`, `listener`).
+  17. **Attribute Cache** (`AttributeCache`, `CachedAttributeRecord`, `AttributeCachePersistencePolicy`): Never use `State store`, `shadow`, or `property map` (`state_store`, `shadow`, `property_map`).
+  18. **Fabric Topology** (`FabricTopology`, `FabricTopologySnapshot`, `NetworkTopologyService`): Never use `Network map` or `mesh view` (`network_map`, `mesh_view`).
+  19. **Matter Server** (`MatterServer`, `WebServer`): Never use `Gateway daemon`, `bridge service`, or `coordinator server` (`gateway_daemon`, `bridge_service`, `coordinator_server`).
+  20. **WebSocket Session** (`WebSocketSession`, `WebSocketControllerHandler`): Never use `Socket client`, `peer channel`, or `subscriber connection` (`socket_client`, `peer_channel`, `subscriber_connection`).
+  21. **Server Info** (`ServerInfoMessage`): Never use `Handshake banner`, `hello packet`, or `server metadata` (`handshake_banner`, `hello_packet`, `server_metadata`).
+  22. **Command Message** (`CommandMessage`, `SuccessResultMessage`, `ErrorResultMessage`, `APICommands`, `ServerErrorCode`): Never use `RPC call`, `action request`, or `packet` (`rpc_call`, `action_request`, `packet`).
+  23. **Event Notification** (`EventMessage`): Never use `Push webhook`, `callback message`, or `alert` (`push_webhook`, `callback_message`, `alert`).
+  24. **Attribute Path** (`AttributePath`, `AttributesData`): Never use `Property key`, `attribute URI`, or `cluster key` (`property_key`, `attribute_uri`, `cluster_key`).
+  25. **Cluster Codec Registry** (`ClusterCodecRegistry`, `ClusterSchema`): Never use `TLV mapper`, `JSON converter`, or `attribute serializer` (`tlv_mapper`, `json_converter`, `attribute_serializer`).
+  26. **BLE Proxy** (`BleProxyHandler`, `BleProxyConnection`, `WebSocketBleProxy`): Never use `Remote HCI tunnel`, `Bluetooth relay`, or `GATT forwarder` (`remote_hci_tunnel`, `bluetooth_relay`, `gatt_forwarder`).
+  27. **OTA Upload Ticket** (`OtaUploadTicket`, `OtaUploadRegistry`, `OtaUploadHandler`): Never use `Upload token`, `firmware session`, or `staging handle` (`upload_token`, `firmware_session`, `staging_handle`).
+  28. **Legacy Data Store** (`LegacyDataLoader`, `LegacyDataInjector`, `LegacyDataWriter`, `ChipConfigData`): Never use `Old database`, `v1 config`, or `Python state file` (`old_database`, `v1_config`, `python_state_file`).
+  29. **Custom Cluster Poller** (`CustomClusterPoller`, `NodeProcessor`): Never use `Vendor scraper`, `attribute timer`, or `fallback reader` (`vendor_scraper`, `attribute_timer`, `fallback_reader`).
+  30. **Test Node** (`TestNodeCommandHandler`, `TEST_NODE_START`): Never use `Mock device`, `dummy node`, or `fake accessory` (`mock_device`, `dummy_node`, `fake_accessory`).
+  31. **Camera Stream Session** (`CameraStreamSession`, `CameraStreamSessionManager`): Never use `Video pipeline`, `RTSP stream`, or `media channel` (`video_pipeline`, `rtsp_stream`, `media_channel`).
+
+## 2. Workspace Lints, Typography Invariant, and Panic-Free Production Code
+
+- The root `Cargo.toml` must declare workspace-wide lint rules inherited by every crate via `[lints] workspace = true`:
+  ```toml
+  [workspace.lints.rust]
+  unsafe_code = "forbid"
+
+  [workspace.lints.clippy]
+  unwrap_used = "deny"
+  expect_used = "deny"
+  let_underscore_must_use = "deny"
+  dbg_macro = "deny"
+  todo = "deny"
+  ```
+- Production library and binary code under `crates/*/src/` must never call `.unwrap()`, `.expect()`, `dbg!()`, `todo!()`, `unimplemented!()`, `panic!()`, or `unreachable!()`, must never discard `#[must_use]` values via `let _ = ...`, and must never use `unsafe` blocks.
+- Propagate recoverable failures via typed `thiserror` error enums (`WsClientError`, `CodecError`, `ServerCommandError`, `ConfigStorageError`, `LegacyMigrationError`, `BleProxyError`, `OtaUploadError`, `CameraStreamError`, `ServerError`).
+- Poisoned `std::sync::Mutex` or `RwLock` locks must be handled explicitly (mapped to a typed error variant or recovered via `.unwrap_or_else(|e| e.into_inner())` where appropriate), never via `.unwrap()` or `.expect()`.
+- Integration and unit tests (`crates/*/tests/` or `#[cfg(test)]` modules) may opt out of `clippy::unwrap_used` and `clippy::expect_used` using `#[allow(clippy::unwrap_used, clippy::expect_used)]` or `#![allow(clippy::unwrap_used, clippy::expect_used)]`.
+- **Typography Invariant**: Never use em dashes (U+2014) or en dashes (U+2013) anywhere in documentation, ADRs, wiki entries, issues, comments, commit messages, or source strings. Use standard ASCII hyphens (`-`), colons, commas, or parentheses instead.
+
+## 3. Constrained APIs (Pit of Success)
+
+Guarded architectural invariants from `.scratch/matter-rs-server/spec.md` and `docs/adr/0001..0004.md` must be enforced by the Rust type system so invalid states cannot be constructed or deserialized:
+
+- **Strict Crate Layering and Zero Upstream Modifications (`ADR-0001`)**:
+  - `rs-matter-ws-client` must have zero dependency on `rs-matter` or `rs-matter-controller`; it is a standalone wire-protocol and async WebSocket client crate.
+  - `rs-matter-ws-controller` and `matter-rs-server` consume `/home/gp/Projects/matter-rs/crates/rs-matter-controller` directly as a downstream library with zero modifications to `rs-matter` or `rs-matter-controller`.
+- **Validated Constructors (`try_new` / `validate`) and `#[serde(try_from = "Raw...")]` + `#[serde(deny_unknown_fields)]` Boundary Structs**:
+  - **`AttributePath` (`ADR-0002`)**:
+    - Keeps its parsed endpoint, cluster, and attribute segment coordinates private and validates via `AttributePath::try_new`, `AttributePath::parse`, `AttributePath::validate`, and `#[serde(try_from = "RawAttributePath", into = "String")]`.
+    - Enforces `"<endpoint_id>/<cluster_id>/<attribute_id>"` slash-delimited syntax, rejecting empty segments, extra slashes, or wildcards (`"*"` / `0xFFFF` / `0xFFFF_FFFF`) in concrete `AttributesData` map keys while explicitly typing wildcard-capable read/subscribe path selectors.
+  - **WebSocket Wire Envelopes (`ServerInfoMessage`, `CommandMessage`, `SuccessResultMessage`, `ErrorResultMessage`, `MatterNodeData`, `ADR-0002`)**:
+    - `ServerInfoMessage` (`ServerInfoMessage::try_new` / `ServerInfoMessage::validate`, `#[serde(try_from = "RawServerInfoMessage")]`, `#[serde(deny_unknown_fields)]`): enforces non-zero `fabric_id`, `fabric_index` in `1..=254`, `schema_version >= min_supported_schema_version` (`schema_version = 14`, `min_supported_schema_version = 11`), non-empty `sdk_version`, and operational `controller_node_id`.
+    - `CommandMessage` (`CommandMessage::try_new` / `CommandMessage::validate`, `#[serde(try_from = "RawCommandMessage")]`, `#[serde(deny_unknown_fields)]`): enforces non-empty `message_id` and `command`, normalizing omitted or `null` `args` to `{}` and rejecting non-object `args` payloads with `ServerErrorCode::InvalidArguments` (`8`).
+    - `SuccessResultMessage` (`SuccessResultMessage::try_new` / `SuccessResultMessage::validate`, `#[serde(try_from = "RawSuccessResultMessage")]`, `#[serde(deny_unknown_fields)]`) and `ErrorResultMessage` (`ErrorResultMessage::try_new` / `ErrorResultMessage::validate`, `#[serde(try_from = "RawErrorResultMessage")]`, `#[serde(deny_unknown_fields)]`): enforce non-empty `message_id`, valid `ServerErrorCode` (`0..=11` and `100..=106`), and valid `CommissionFailureReason` (`"not-discovered"`, `"passcode-mismatch"`, `"invalid-payload"`, `"attestation-rejected"`, `"timeout"`, `"other"`).
+    - `MatterNodeData` (`MatterNodeData::try_new` / `MatterNodeData::validate`, `#[serde(try_from = "RawMatterNodeData")]`, `#[serde(deny_unknown_fields)]`): enforces non-zero `node_id`, `interview_version == 6`, and validated concrete `AttributePath` keys in `attributes`.
+  - **BLE Proxy Wire Protocol (`BleHelloMessage`, `BleBtpFrame`, `ADR-0004`)**:
+    - `BleHelloMessage` (`BleHelloMessage::try_new` / `BleHelloMessage::validate`, `#[serde(try_from = "RawBleHelloMessage")]`, `#[serde(deny_unknown_fields)]`): validates `"type": "hello"` and `version == 1` (mapping unsupported versions to close code `4003` and non-hello initial frames to `4002`).
+    - `BleBtpFrame` (`BleBtpFrame::try_new` / `BleBtpFrame::decode` / `BleBtpFrame::validate`): validates the 3-byte binary header (`[opcode: u8, connection_handle: u16 BE, payload..]`), restricting `opcode` to `0x01` (`WriteData`), `0x02` (`Notification`), or `0x03` (`ReadResponse`) and rejecting frames shorter than 3 bytes or with empty BTP payloads.
+  - **OTA Upload Tickets (`OtaUploadTicket`, `ADR-0004`)**:
+    - `OtaUploadTicket` (`OtaUploadTicket::try_new` / `OtaUploadTicket::validate`, `#[serde(try_from = "RawOtaUploadTicket")]`, `#[serde(deny_unknown_fields)]`): enforces a 32-character lowercase hexadecimal `upload_id`, non-empty normalized `peer_ip` (`"loopback"` for `127.0.0.1`, `::1`, `::ffff:127.0.0.1`, and Unix domain sockets), `expires_in_secs == 60`, `max_size_bytes > 0`, and single-use `consumed` state transitions.
+  - **Persistent Server Configuration (`ServerConfigRecord`, `NamedCredentialEntry`, `ADR-0003`)**:
+    - `ServerConfigRecord` (`ServerConfigRecord::try_new` / `ServerConfigRecord::validate`, `#[serde(try_from = "RawServerConfigRecord")]`, `#[serde(deny_unknown_fields)]`): enforces non-empty `fabric_label` (`<= 32` UTF-8 characters), operational `next_node_id >= 1`, and sealed default Wi-Fi/Thread credentials (`SealedSecret`).
+    - `NamedCredentialEntry` (`NamedCredentialEntry::try_new` / `NamedCredentialEntry::validate`, `#[serde(try_from = "RawNamedCredentialEntry")]`, `#[serde(deny_unknown_fields)]`): rejects empty credential IDs and the reserved IDs `"default"` and `"delete"`, and enforces Matter Spec Section 11.8 SSID (`1..=32` bytes), Wi-Fi password (`<= 64` bytes), and Thread operational dataset TLV (`1..=254` bytes) bounds.
+  - **Diagnostic Snapshot Structs (`WebSocketSessionSnapshot`, `WebSocketControllerSnapshot`, `BleProxyHubSnapshot`, `OtaUploadRegistrySnapshot`, `MatterServerSnapshot`)**:
+    - All diagnostic snapshot structs must enforce `::validate` (`#[serde(try_from = "Raw...")]`) and `#[serde(deny_unknown_fields)]` so serialized telemetry and `SIGUSR2` dumps fail closed on schema drift or invalid counter bounds (such as `high_water_bytes` outside `1 MiB..=50 MiB` or `active_in_flight_uploads > max_in_flight`).
+
+## 4. Point-in-Time Diagnostic Snapshots
+
+Expose deterministic, non-mutating point-in-time diagnostic snapshots across all server and subsystem boundaries so integration tests, health monitors, and `SIGUSR2` dumps can inspect internal state without log scraping:
+
+- **`MatterServer::diagnostic_snapshot() -> MatterServerSnapshot`**:
+  - Aggregates `server_id`, `listen_endpoints`, `shutting_down`, `controller: MatterControllerSnapshot` (via `MatterController::diagnostic_snapshot()`), `ws_controller: WebSocketControllerSnapshot`, `ble_proxy: Option<BleProxyHubSnapshot>`, and `ota_uploads: Option<OtaUploadRegistrySnapshot>`.
+- **`WebSocketControllerHandler::diagnostic_snapshot() -> WebSocketControllerSnapshot`**:
+  - Reports active session count, `auto_subscription_enabled`, `test_node_count`, pending `node_updated` debounce count, background service states (`custom_cluster_poller`, `time_sync`, `thread_diagnostics`, `network_topology`, `active_camera_sessions`), and `sessions: Vec<WebSocketSessionSnapshot>` (where each `WebSocketSessionSnapshot` reports `session_id`, `listening`, `backpressure_mode` `Direct | Queued`, `buffered_bytes`, `high_water_bytes`, `outbox_len`, `dropped_event_count`, `coalesced_event_count`, `in_flight_dedup_keys`, and `active_raw_subscriptions`).
+- **`BleProxyHandler::diagnostic_snapshot() -> BleProxyHubSnapshot`**:
+  - Reports connected proxy client count, `scan_active`, `owned_peripherals_count`, `active_btp_connections`, `handshake_timeouts`, `liveness_drops`, and `failover_count`.
+- **`OtaUploadRegistry::diagnostic_snapshot() -> OtaUploadRegistrySnapshot`**:
+  - Reports `active_reservations`, `active_in_flight_uploads`, `max_in_flight`, `max_size_bytes`, `total_committed_uploads`, `total_rejected_uploads`, and `expired_tickets_swept`.
+
+## 5. Primary Testing Seam
+
+- **Single Highest Testing Seam (`MatterServer` + `MatterWsClient` + `VirtualFabricNetwork` In-Process Harness)**:
+  - Integration tests must exercise observable external behavior through an in-process `MatterServer` bound to an ephemeral TCP port (`--port 0`) or temporary Unix domain socket (`--listen-address <temp_dir>/matter.sock`), backed by `rs-matter-controller`'s `VirtualFabricNetwork` (`VirtualCommissionableDevice`, `VirtualBorderRouter`), `MemoryControllerStore` / `RedbControllerStore`, and `FsOtaBlobStore`, and driven by `rs-matter-ws-client::MatterWsClient`, HTTP requests (`/health`, `/ota-upload/:ticket_id`, `/`), and a simulated `/ble` WebSocket **BLE Proxy** client.
+  - Every test runs completely in-process with zero physical Matter hardware, root privileges, or external internet access.
+  - Keep repository guardrail tests (`tests/repo_guardrails.rs`) passing in `cargo test --workspace` to enforce zero em/en dashes, zero production `.unwrap()` / `.expect()` / `unsafe`, zero forbidden `GLOSSARY.md` synonyms, constrained `#[serde(try_from = "Raw...")]` + `#[serde(deny_unknown_fields)]` coverage, and Schedule 1 Wiki Lint & Link Check rules on `.scratch/wiki/*.md`.

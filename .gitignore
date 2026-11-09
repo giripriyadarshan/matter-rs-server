@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+*.pdb
+.DS_Store
+*.swp
+.env
+.env.*
+*.db
+*.db-shm
+*.db-wal
+*.redb
+*.redb.lock
