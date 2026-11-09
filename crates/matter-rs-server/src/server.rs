@@ -643,406 +643,448 @@ impl MatterServerBuilder {
         let log_controller = init_dynamic_log_controller(
             self.options.log_level,
             file_logger.as_ref().map(|_| self.options.log_level),
+            file_logger.clone(),
         );
 
-        // Step 2: Legacy Data Store detection & `server_id` resolution
-        fs::create_dir_all(&self.options.storage_path)
-            .map_err(|e| ServerError::Io(e.to_string()))?;
-        let server_id = ServerIdResolver::resolve(
-            &self.options.storage_path,
-            self.options.fabric_id,
-            self.options.vendor_id,
-            None,
-        )?;
-        let legacy_loader = LegacyDataLoader::new(
-            &self.options.storage_path,
-            self.options.vendor_id,
-            self.options.fabric_id,
-        );
+        let mut cleanup_config_storage: Option<ConfigStorage> = None;
+        let mut cleanup_ble_proxy: Option<BleProxyHandler> = None;
+        let mut cleanup_controller: Option<MatterController> = None;
+        let mut cleanup_cert_task: Option<JoinHandle<Option<CertificateImportReport>>> = None;
+        let mut cleanup_legacy_writer: Option<LegacyDataWriter> = None;
 
-        // Step 3: `ConfigStorage` open, first-start legacy migration, and `fabric_label_locked` resolution
-        let seal: Arc<dyn SecretSeal> = match self.seal.take() {
-            Some(custom_seal) => custom_seal,
-            None => load_or_create_default_aead_seal(&self.options.storage_path)?,
-        };
+        let startup_res: Result<Arc<MatterServer>, ServerError> = async {
+            // Step 2: Legacy Data Store detection & `server_id` resolution
+            fs::create_dir_all(&self.options.storage_path)
+                .map_err(|e| ServerError::Io(e.to_string()))?;
+            let server_id = ServerIdResolver::resolve(
+                &self.options.storage_path,
+                self.options.fabric_id,
+                self.options.vendor_id,
+                None,
+            )?;
+            let legacy_loader = LegacyDataLoader::new(
+                &self.options.storage_path,
+                self.options.vendor_id,
+                self.options.fabric_id,
+            );
 
-        let server_storage_dir = self.options.storage_path.join(&server_id);
-        fs::create_dir_all(&server_storage_dir).map_err(|e| ServerError::Io(e.to_string()))?;
+            // Step 3: `ConfigStorage` open, first-start legacy migration, and `fabric_label_locked` resolution
+            let seal: Arc<dyn SecretSeal> = match self.seal.take() {
+                Some(custom_seal) => custom_seal,
+                None => load_or_create_default_aead_seal(&self.options.storage_path)?,
+            };
 
-        let store: Arc<dyn ControllerStore> = match self.store.take() {
-            Some(custom_store) => custom_store,
-            None => {
-                let redb_path = server_storage_dir.join("controller.redb");
-                match RedbControllerStore::open(&redb_path) {
-                    Ok(redb_store) => Arc::new(redb_store),
-                    Err(_) => Arc::new(DirControllerStore::open(&server_storage_dir)?),
+            let server_storage_dir = self.options.storage_path.join(&server_id);
+            fs::create_dir_all(&server_storage_dir).map_err(|e| ServerError::Io(e.to_string()))?;
+
+            let store: Arc<dyn ControllerStore> = match self.store.take() {
+                Some(custom_store) => custom_store,
+                None => {
+                    let redb_path = server_storage_dir.join("controller.redb");
+                    match RedbControllerStore::open(&redb_path) {
+                        Ok(redb_store) => Arc::new(redb_store),
+                        Err(_) => Arc::new(DirControllerStore::open(&server_storage_dir)?),
+                    }
+                }
+            };
+
+            let config_storage = ConfigStorage::open_with_seal(
+                &self.options.storage_path,
+                &server_id,
+                Arc::clone(&seal),
+            )?;
+            cleanup_config_storage = Some(config_storage.clone());
+
+            let legacy_migration_report = legacy_loader
+                .migrate_if_needed(&*store, &*seal, &config_storage, None)
+                .await?;
+
+            if let Some(ref cli_label) = self.options.default_fabric_label {
+                config_storage.lock_fabric_label(cli_label)?;
+            }
+
+            if self.options.disable_auto_subscription {
+                let _group_keys = ConfigStorage::load_cert_context_group_key_sets(
+                    &self.options.storage_path,
+                    true,
+                )?;
+            }
+
+            // Step 4: `BleProxyHandler` & `WebSocketBleProxy` creation (when `--ble-proxy`)
+            let ble_proxy_handler = if self.options.ble_proxy {
+                let proxy_cfg = self.ble_proxy_config.unwrap_or_default();
+                Some(BleProxyHandler::with_config(proxy_cfg))
+            } else {
+                None
+            };
+            cleanup_ble_proxy = ble_proxy_handler.clone();
+            let ws_ble_proxy: Option<Arc<dyn BleCentral>> = ble_proxy_handler
+                .as_ref()
+                .map(|h| Arc::new(h.proxy()) as Arc<dyn BleCentral>);
+
+            // Step 5: `MatterController` build & start
+            let ota_blob_store: Arc<dyn OtaBlobStore> = match self.ota_blob_store.take() {
+                Some(custom_blobs) => custom_blobs,
+                None => Arc::new(FsOtaBlobStore::open(server_storage_dir.join("ota-blobs"))?),
+            };
+
+            let dcl_client: Arc<DclClient> = match self.dcl_client.take() {
+                Some(custom_dcl) => custom_dcl,
+                None => {
+                    let dcl_cfg = build_dcl_source_config(&self.options, self.vnet.is_some())?;
+                    Arc::new(DclClient::new(dcl_cfg))
+                }
+            };
+
+            let auth_cfg = SelfManagedAuthorityConfig::try_new(
+                self.options.fabric_id,
+                DEFAULT_CONTROLLER_NODE_ID,
+                1u8,
+                self.options.vendor_id,
+                Vec::new(),
+                AuthorityTopology::DirectRoot,
+                CertValidity::default(),
+            )?;
+
+            let mut controller_builder =
+                MatterControllerBuilder::new(Arc::clone(&store), Arc::clone(&seal))
+                    .with_self_managed_authority(auth_cfg)
+                    .with_ota_blob_store(Arc::clone(&ota_blob_store))
+                    .with_dcl_client(dcl_client);
+
+            if let Some(ref vnet) = self.vnet {
+                controller_builder = controller_builder.with_virtual_network(Arc::clone(vnet));
+            }
+
+            if let Some(ble_c) = self.ble_central.take().or(ws_ble_proxy) {
+                controller_builder = controller_builder.with_ble_central(ble_c);
+            }
+
+            let controller = controller_builder.build().await?;
+            cleanup_controller = Some(controller.clone());
+
+            if legacy_migration_report.migrated {
+                for &nid in &legacy_migration_report.imported_node_ids {
+                    controller.attribute_cache().hydrate_node(nid).await.ok();
                 }
             }
-        };
 
-        let config_storage = ConfigStorage::open_with_seal(
-            &self.options.storage_path,
-            &server_id,
-            Arc::clone(&seal),
-        )?;
+            let initial_controller_snapshot = controller.diagnostic_snapshot().await?;
 
-        let legacy_migration_report = legacy_loader
-            .migrate_if_needed(&*store, &*seal, &config_storage, None)
-            .await?;
-
-        if let Some(ref cli_label) = self.options.default_fabric_label {
-            config_storage.lock_fabric_label(cli_label)?;
-        }
-
-        if self.options.disable_auto_subscription {
-            let _group_keys =
-                ConfigStorage::load_cert_context_group_key_sets(&self.options.storage_path, true)?;
-        }
-
-        // Step 4: `BleProxyHandler` & `WebSocketBleProxy` creation (when `--ble-proxy`)
-        let ble_proxy_handler = if self.options.ble_proxy {
-            let proxy_cfg = self.ble_proxy_config.unwrap_or_default();
-            Some(BleProxyHandler::with_config(proxy_cfg))
-        } else {
-            None
-        };
-        let ws_ble_proxy: Option<Arc<dyn BleCentral>> = ble_proxy_handler
-            .as_ref()
-            .map(|h| Arc::new(h.proxy()) as Arc<dyn BleCentral>);
-
-        // Step 5: `MatterController` build & start
-        let ota_blob_store: Arc<dyn OtaBlobStore> = match self.ota_blob_store.take() {
-            Some(custom_blobs) => custom_blobs,
-            None => Arc::new(FsOtaBlobStore::open(server_storage_dir.join("ota-blobs"))?),
-        };
-
-        let dcl_client: Arc<DclClient> = match self.dcl_client.take() {
-            Some(custom_dcl) => custom_dcl,
-            None => {
-                let dcl_cfg = build_dcl_source_config(&self.options, self.vnet.is_some())?;
-                Arc::new(DclClient::new(dcl_cfg))
-            }
-        };
-
-        let auth_cfg = SelfManagedAuthorityConfig::try_new(
-            self.options.fabric_id,
-            DEFAULT_CONTROLLER_NODE_ID,
-            1u8,
-            self.options.vendor_id,
-            Vec::new(),
-            AuthorityTopology::DirectRoot,
-            CertValidity::default(),
-        )?;
-
-        let mut controller_builder =
-            MatterControllerBuilder::new(Arc::clone(&store), Arc::clone(&seal))
-                .with_self_managed_authority(auth_cfg)
-                .with_ota_blob_store(Arc::clone(&ota_blob_store))
-                .with_dcl_client(dcl_client);
-
-        if let Some(ref vnet) = self.vnet {
-            controller_builder = controller_builder.with_virtual_network(Arc::clone(vnet));
-        }
-
-        if let Some(ble_c) = self.ble_central.take().or(ws_ble_proxy) {
-            controller_builder = controller_builder.with_ble_central(ble_c);
-        }
-
-        let controller = controller_builder.build().await?;
-
-        if legacy_migration_report.migrated {
-            for &nid in &legacy_migration_report.imported_node_ids {
-                controller.attribute_cache().hydrate_node(nid).await.ok();
-            }
-        }
-
-        let initial_controller_snapshot = controller.diagnostic_snapshot().await?;
-
-        // Step 6: Awaited `--revocation-sets-dir` load (`load_revocation_sets_dir`) before HTTP listen
-        let revocation_load_report = match self.options.revocation_sets_dir {
-            Some(ref rev_dir) => {
-                let report = load_revocation_sets_dir(rev_dir, &**controller.store()).await?;
-                Some(report)
-            }
-            None => None,
-        };
-
-        // Step 7: Background/async `--certificates-dir` import (`import_certificates_dir`)
-        let cert_import_slot: Arc<Mutex<Option<CertificateImportReport>>> =
-            Arc::new(Mutex::new(None));
-        let cert_import_task = match self.options.certificates_dir {
-            Some(ref certs_dir) => {
-                let dir_clone = certs_dir.clone();
-                let store_clone = Arc::clone(controller.store());
-                let slot_clone = Arc::clone(&cert_import_slot);
-                Some(tokio::spawn(async move {
-                    match import_certificates_dir(&dir_clone, &*store_clone).await {
-                        Ok(report) => {
-                            *slot_clone.lock().unwrap_or_else(|e| e.into_inner()) =
-                                Some(report.clone());
-                            Some(report)
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                dir = %dir_clone.display(),
-                                error = %err,
-                                "background PAA certificate import failed"
-                            );
-                            None
-                        }
-                    }
-                }))
-            }
-            None => None,
-        };
-
-        // Step 8: OTA orphan cleanup & `--ota-provider-dir` import
-        let ota_base_dir = self
-            .options
-            .ota_provider_dir
-            .clone()
-            .unwrap_or_else(|| self.options.storage_path.clone());
-        let ota_upload_cfg = OtaUploadConfig::try_new(
-            self.options.ota_upload_max_in_flight,
-            self.options.ota_upload_max_size_mb,
-            DEFAULT_OTA_UPLOAD_TTL_SECS,
-        )?
-        .with_ota_enabled(!self.options.disable_ota);
-        let ota_uploads = OtaUploadRegistry::new(&ota_base_dir, ota_upload_cfg);
-
-        let ota_import_report = if !self.options.disable_ota {
-            ota_uploads.cleanup_orphan_uploads()?;
-            match self.options.ota_provider_dir {
-                Some(ref provider_dir) => {
-                    let report = import_ota_provider_dir(
-                        provider_dir,
-                        (Arc::clone(&ota_blob_store), Arc::clone(controller.store())),
-                        self.options.enable_test_net_dcl,
-                    )
-                    .await?;
+            // Step 6: Awaited `--revocation-sets-dir` load (`load_revocation_sets_dir`) before HTTP listen
+            let revocation_load_report = match self.options.revocation_sets_dir {
+                Some(ref rev_dir) => {
+                    let report = load_revocation_sets_dir(rev_dir, &**controller.store()).await?;
                     Some(report)
                 }
                 None => None,
-            }
-        } else {
-            None
-        };
+            };
 
-        // Step 9: `LegacyDataWriter` attach (when legacy Python/matterjs files were migrated)
-        let legacy_data_writer = if legacy_migration_report.migrated {
-            let compressed_fabric_id = legacy_migration_report
-                .compressed_fabric_id
-                .unwrap_or_else(|| controller.identity().compressed_fabric_id());
-            let mut writer = LegacyDataWriter::new(
-                &self.options.storage_path,
-                compressed_fabric_id,
-                legacy_migration_report.loaded_from_main_file,
+            // Step 7: Background/async `--certificates-dir` import (`import_certificates_dir`)
+            let cert_import_slot: Arc<Mutex<Option<CertificateImportReport>>> =
+                Arc::new(Mutex::new(None));
+            cleanup_cert_task = match self.options.certificates_dir {
+                Some(ref certs_dir) => {
+                    let dir_clone = certs_dir.clone();
+                    let store_clone = Arc::clone(controller.store());
+                    let slot_clone = Arc::clone(&cert_import_slot);
+                    Some(tokio::spawn(async move {
+                        match import_certificates_dir(&dir_clone, &*store_clone).await {
+                            Ok(report) => {
+                                *slot_clone.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(report.clone());
+                                Some(report)
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    dir = %dir_clone.display(),
+                                    error = %err,
+                                    "background PAA certificate import failed"
+                                );
+                                None
+                            }
+                        }
+                    }))
+                }
+                None => None,
+            };
+
+            // Step 8: OTA orphan cleanup & `--ota-provider-dir` import
+            let ota_base_dir = self
+                .options
+                .ota_provider_dir
+                .clone()
+                .unwrap_or_else(|| self.options.storage_path.clone());
+            let ota_upload_cfg = OtaUploadConfig::try_new(
+                self.options.ota_upload_max_in_flight,
+                self.options.ota_upload_max_size_mb,
+                DEFAULT_OTA_UPLOAD_TTL_SECS,
+            )?
+            .with_ota_enabled(!self.options.disable_ota);
+            let ota_uploads = OtaUploadRegistry::new(&ota_base_dir, ota_upload_cfg);
+
+            let ota_import_report = if !self.options.disable_ota {
+                ota_uploads.cleanup_orphan_uploads()?;
+                match self.options.ota_provider_dir {
+                    Some(ref provider_dir) => {
+                        let report = import_ota_provider_dir(
+                            provider_dir,
+                            (Arc::clone(&ota_blob_store), Arc::clone(controller.store())),
+                            self.options.enable_test_net_dcl,
+                        )
+                        .await?;
+                        Some(report)
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+
+            // Step 9: `LegacyDataWriter` attach (when legacy Python/matterjs files were migrated or exist and `--write-legacy-data` is enabled)
+            let legacy_data_writer = if self.options.write_legacy_data
+                && (legacy_migration_report.migrated || legacy_loader.has_legacy_files())
+            {
+                let compressed_fabric_id = legacy_migration_report
+                    .compressed_fabric_id
+                    .unwrap_or_else(|| controller.identity().compressed_fabric_id());
+                let loaded_from_main_file = if legacy_migration_report.migrated {
+                    legacy_migration_report.loaded_from_main_file
+                } else {
+                    matches!(
+                        legacy_loader.load_server_file_by_compressed_fabric_id(compressed_fabric_id),
+                        Ok(Some((_, true)))
+                    )
+                };
+                let mut writer = LegacyDataWriter::new(
+                    &self.options.storage_path,
+                    compressed_fabric_id,
+                    loaded_from_main_file,
+                );
+                if let Some(delay) = self.legacy_debounce_delay {
+                    writer = writer.with_debounce_delay(delay);
+                }
+                let writer_for_events = writer.clone();
+                let mut node_ev_rx = controller.subscribe_node_events();
+                let writer_task = tokio::spawn(async move {
+                    while let Ok(ev) = node_ev_rx.recv().await {
+                        match ev {
+                            NodeEvent::Commissioned { node_id } => {
+                                let date_str = get_date_as_string(SystemTime::now());
+                                writer_for_events.queue_addition(node_id, date_str);
+                            }
+                            NodeEvent::Decommissioned { node_id } => {
+                                writer_for_events.queue_removal(node_id);
+                            }
+                            NodeEvent::IcdCheckedIn { .. } => {}
+                        }
+                    }
+                });
+                background_tasks.push(writer_task);
+                Some(writer)
+            } else {
+                None
+            };
+            cleanup_legacy_writer = legacy_data_writer.clone();
+
+            // Step 10: Build `WebSocketControllerHandler`, `StaticFileHandler`, and bind multi-listener HTTP/WebSocket server
+            let default_scan_timeout = if self.vnet.is_some() {
+                Duration::from_millis(120)
+            } else {
+                Duration::from_millis(DEFAULT_DISCOVERY_SCAN_TIMEOUT_MS)
+            };
+            let ver = env!("CARGO_PKG_VERSION");
+            let ws_config = WebSocketControllerConfig {
+                sdk_version: format!("matter-server/{ver} (rs-matter-controller/{ver})"),
+                auto_subscription_enabled: !self.options.disable_auto_subscription,
+                ota_enabled: !self.options.disable_ota,
+                bluetooth_enabled: self.options.bluetooth_enabled(),
+                ble_proxy_enabled: self.options.ble_proxy,
+                fabric_label_cli_locked: self.options.default_fabric_label.is_some(),
+                time_sync_enabled: self.options.enable_time_sync,
+                thread_diagnostics_enabled: !self.options.disable_thread_diagnostics,
+                custom_cluster_poll_interval: Duration::from_secs(
+                    self.options.custom_cluster_poll_interval,
+                ),
+                discovery_scan_timeout: self.discovery_scan_timeout.unwrap_or(default_scan_timeout),
+                case_connection_timeout: Duration::from_millis(DEFAULT_CASE_CONNECTION_TIMEOUT_MS),
+            };
+
+            let ws_controller = WebSocketControllerHandler::new(
+                controller.clone(),
+                config_storage.clone(),
+                ota_uploads.clone(),
+                ble_proxy_handler.clone(),
+                ws_config,
             );
-            if let Some(delay) = self.legacy_debounce_delay {
-                writer = writer.with_debounce_delay(delay);
+            if let Some(ref writer) = legacy_data_writer {
+                ws_controller.set_legacy_data_writer(writer.clone());
             }
-            let writer_for_events = writer.clone();
-            let mut node_ev_rx = controller.subscribe_node_events();
-            let writer_task = tokio::spawn(async move {
-                while let Ok(ev) = node_ev_rx.recv().await {
-                    match ev {
-                        NodeEvent::Commissioned { node_id } => {
-                            let date_str = get_date_as_string(SystemTime::now());
-                            writer_for_events.queue_addition(node_id, date_str);
-                        }
-                        NodeEvent::Decommissioned { node_id } => {
-                            writer_for_events.queue_removal(node_id);
-                        }
-                        NodeEvent::IcdCheckedIn { .. } => {}
+
+            if let Some(ref bph) = ble_proxy_handler {
+                let mut ble_state_rx = bph.subscribe_connection_state();
+                let ws_ctrl_clone = Arc::clone(&ws_controller);
+                let ble_bridge_task = tokio::spawn(async move {
+                    while ble_state_rx.recv().await.is_ok() {
+                        ws_ctrl_clone.broadcast_server_info_updated();
                     }
-                }
+                });
+                background_tasks.push(ble_bridge_task);
+            }
+
+            let dashboard = StaticFileHandler::from_cli_options(
+                &self.options,
+                self.dashboard_override_dir.clone(),
+            );
+            let shutting_down = Arc::new(AtomicBool::new(false));
+            let stopping = Arc::new(AtomicBool::new(false));
+            let (stop_tx, stop_rx) = watch::channel(false);
+
+            let health_handler = HealthHandler::new(ver, Arc::clone(&ws_controller));
+            let ota_upload_handler = OtaUploadHandler::new(
+                ota_uploads.clone(),
+                Arc::clone(&ota_blob_store),
+                controller.clone(),
+                Arc::clone(&shutting_down),
+            );
+
+            let bound_listeners = bind_all_listeners(&self.options).await?;
+
+            let bound_tcp_addrs = bound_listeners.bound_tcp_addrs.clone();
+            let bound_unix_paths = bound_listeners.bound_unix_paths.clone();
+            let listen_endpoints = bound_listeners.listen_endpoints.clone();
+
+            let active_connection_tasks: Arc<Mutex<Vec<JoinHandle<()>>>> =
+                Arc::new(Mutex::new(Vec::new()));
+            let mut listener_tasks: Vec<JoinHandle<()>> = Vec::new();
+
+            let shared_http_ctx = Arc::new(HttpConnectionContext {
+                options: self.options.clone(),
+                ws_controller: Arc::clone(&ws_controller),
+                ble_proxy: ble_proxy_handler.clone(),
+                health_handler: health_handler.clone(),
+                ota_upload_handler: ota_upload_handler.clone(),
+                dashboard: dashboard.clone(),
+                log_controller: log_controller.clone(),
+                file_logger: file_logger.clone(),
+                shutting_down: Arc::clone(&shutting_down),
+                stop_rx: stop_rx.clone(),
             });
-            background_tasks.push(writer_task);
-            Some(writer)
-        } else {
-            None
-        };
 
-        // Step 10: Build `WebSocketControllerHandler`, `StaticFileHandler`, and bind multi-listener HTTP/WebSocket server
-        let default_scan_timeout = if self.vnet.is_some() {
-            Duration::from_millis(120)
-        } else {
-            Duration::from_millis(DEFAULT_DISCOVERY_SCAN_TIMEOUT_MS)
-        };
-        let ver = env!("CARGO_PKG_VERSION");
-        let ws_config = WebSocketControllerConfig {
-            sdk_version: format!("matter-server/{ver} (rs-matter-controller/{ver})"),
-            auto_subscription_enabled: !self.options.disable_auto_subscription,
-            ota_enabled: !self.options.disable_ota,
-            bluetooth_enabled: self.options.bluetooth_enabled(),
-            ble_proxy_enabled: self.options.ble_proxy,
-            fabric_label_cli_locked: self.options.default_fabric_label.is_some(),
-            time_sync_enabled: self.options.enable_time_sync,
-            thread_diagnostics_enabled: !self.options.disable_thread_diagnostics,
-            custom_cluster_poll_interval: Duration::from_secs(
-                self.options.custom_cluster_poll_interval,
-            ),
-            discovery_scan_timeout: self.discovery_scan_timeout.unwrap_or(default_scan_timeout),
-            case_connection_timeout: Duration::from_millis(DEFAULT_CASE_CONNECTION_TIMEOUT_MS),
-        };
+            for tcp_listener in bound_listeners.tcp_listeners {
+                let ctx = Arc::clone(&shared_http_ctx);
+                let mut listener_stop_rx = stop_rx.clone();
+                let conn_tasks_reg = Arc::clone(&active_connection_tasks);
+                listener_tasks.push(tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = listener_stop_rx.changed() => {
+                                if *listener_stop_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            accept_res = tcp_listener.accept() => {
+                                let Ok((stream, peer_sock)) = accept_res else {
+                                    break;
+                                };
+                                stream.set_nodelay(true).ok();
+                                let peer_str = peer_sock.ip().to_string();
+                                let ctx_conn = Arc::clone(&ctx);
+                                let h = tokio::spawn(async move {
+                                    handle_incoming_stream(stream, peer_str, ctx_conn).await;
+                                });
+                                let mut guard = conn_tasks_reg.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.retain(|t| !t.is_finished());
+                                guard.push(h);
+                            }
+                        }
+                    }
+                }));
+            }
 
-        let ws_controller = WebSocketControllerHandler::new(
-            controller.clone(),
-            config_storage.clone(),
-            ota_uploads.clone(),
-            ble_proxy_handler.clone(),
-            ws_config,
-        );
+            #[cfg(unix)]
+            for unix_listener in bound_listeners.unix_listeners {
+                let ctx = Arc::clone(&shared_http_ctx);
+                let mut listener_stop_rx = stop_rx.clone();
+                let conn_tasks_reg = Arc::clone(&active_connection_tasks);
+                listener_tasks.push(tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = listener_stop_rx.changed() => {
+                                if *listener_stop_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            accept_res = unix_listener.accept() => {
+                                let Ok((stream, _peer_addr)) = accept_res else {
+                                    break;
+                                };
+                                let ctx_conn = Arc::clone(&ctx);
+                                let h = tokio::spawn(async move {
+                                    handle_incoming_stream(stream, "unix".to_string(), ctx_conn).await;
+                                });
+                                let mut guard = conn_tasks_reg.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.retain(|t| !t.is_finished());
+                                guard.push(h);
+                            }
+                        }
+                    }
+                }));
+            }
 
-        if let Some(ref bph) = ble_proxy_handler {
-            let mut ble_state_rx = bph.subscribe_connection_state();
-            let ws_ctrl_clone = Arc::clone(&ws_controller);
-            let ble_bridge_task = tokio::spawn(async move {
-                while ble_state_rx.recv().await.is_ok() {
-                    ws_ctrl_clone.broadcast_server_info_updated();
-                }
-            });
-            background_tasks.push(ble_bridge_task);
+            let cert_import_task = cleanup_cert_task.take();
+            let remaining_bg_tasks = std::mem::take(&mut background_tasks);
+
+            Ok(Arc::new(MatterServer {
+                options: self.options,
+                server_id,
+                bound_tcp_addrs,
+                bound_unix_paths: Mutex::new(bound_unix_paths),
+                listen_endpoints,
+                shutting_down,
+                stopping,
+                stop_tx,
+                controller,
+                last_controller_snapshot: Mutex::new(initial_controller_snapshot),
+                ws_controller,
+                config_storage,
+                ota_uploads,
+                ota_blob_store,
+                ble_proxy: ble_proxy_handler,
+                dashboard,
+                health_handler,
+                ota_upload_handler,
+                log_controller: log_controller.clone(),
+                file_logger: file_logger.clone(),
+                legacy_migration_report,
+                legacy_data_writer,
+                revocation_load_report,
+                ota_import_report,
+                cert_import_slot,
+                cert_import_task: AsyncMutex::new(cert_import_task),
+                listener_tasks: AsyncMutex::new(listener_tasks),
+                active_connection_tasks,
+                background_tasks: Mutex::new(remaining_bg_tasks),
+            }))
         }
+        .await;
 
-        let dashboard =
-            StaticFileHandler::from_cli_options(&self.options, self.dashboard_override_dir.clone());
-        let shutting_down = Arc::new(AtomicBool::new(false));
-        let stopping = Arc::new(AtomicBool::new(false));
-        let (stop_tx, stop_rx) = watch::channel(false);
-
-        let health_handler = HealthHandler::new(ver, Arc::clone(&ws_controller));
-        let ota_upload_handler = OtaUploadHandler::new(
-            ota_uploads.clone(),
-            Arc::clone(&ota_blob_store),
-            controller.clone(),
-            Arc::clone(&shutting_down),
-        );
-
-        let bound_listeners = match bind_all_listeners(&self.options).await {
-            Ok(bound) => bound,
+        match startup_res {
+            Ok(server) => Ok(server),
             Err(err) => {
-                controller.shutdown();
-                if let Some(ref fl) = file_logger {
-                    fl.shutdown().ok();
-                }
-                return Err(err);
+                cleanup_after_start_failure(
+                    cleanup_controller.as_ref(),
+                    cleanup_ble_proxy.as_ref(),
+                    background_tasks,
+                    cleanup_cert_task,
+                    cleanup_legacy_writer.as_ref(),
+                    cleanup_config_storage.as_ref(),
+                    file_logger.as_ref(),
+                )
+                .await;
+                Err(err)
             }
-        };
-
-        let bound_tcp_addrs = bound_listeners.bound_tcp_addrs.clone();
-        let bound_unix_paths = bound_listeners.bound_unix_paths.clone();
-        let listen_endpoints = bound_listeners.listen_endpoints.clone();
-
-        let active_connection_tasks: Arc<Mutex<Vec<JoinHandle<()>>>> =
-            Arc::new(Mutex::new(Vec::new()));
-        let mut listener_tasks: Vec<JoinHandle<()>> = Vec::new();
-
-        let shared_http_ctx = Arc::new(HttpConnectionContext {
-            options: self.options.clone(),
-            ws_controller: Arc::clone(&ws_controller),
-            ble_proxy: ble_proxy_handler.clone(),
-            health_handler: health_handler.clone(),
-            ota_upload_handler: ota_upload_handler.clone(),
-            dashboard: dashboard.clone(),
-            log_controller: log_controller.clone(),
-            file_logger: file_logger.clone(),
-            shutting_down: Arc::clone(&shutting_down),
-            stop_rx: stop_rx.clone(),
-        });
-
-        for tcp_listener in bound_listeners.tcp_listeners {
-            let ctx = Arc::clone(&shared_http_ctx);
-            let mut listener_stop_rx = stop_rx.clone();
-            let conn_tasks_reg = Arc::clone(&active_connection_tasks);
-            listener_tasks.push(tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = listener_stop_rx.changed() => {
-                            if *listener_stop_rx.borrow() {
-                                break;
-                            }
-                        }
-                        accept_res = tcp_listener.accept() => {
-                            let Ok((stream, peer_sock)) = accept_res else {
-                                break;
-                            };
-                            stream.set_nodelay(true).ok();
-                            let peer_str = peer_sock.ip().to_string();
-                            let ctx_conn = Arc::clone(&ctx);
-                            let h = tokio::spawn(async move {
-                                handle_incoming_stream(stream, peer_str, ctx_conn).await;
-                            });
-                            let mut guard = conn_tasks_reg.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.retain(|t| !t.is_finished());
-                            guard.push(h);
-                        }
-                    }
-                }
-            }));
         }
-
-        #[cfg(unix)]
-        for unix_listener in bound_listeners.unix_listeners {
-            let ctx = Arc::clone(&shared_http_ctx);
-            let mut listener_stop_rx = stop_rx.clone();
-            let conn_tasks_reg = Arc::clone(&active_connection_tasks);
-            listener_tasks.push(tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        _ = listener_stop_rx.changed() => {
-                            if *listener_stop_rx.borrow() {
-                                break;
-                            }
-                        }
-                        accept_res = unix_listener.accept() => {
-                            let Ok((stream, _peer_addr)) = accept_res else {
-                                break;
-                            };
-                            let ctx_conn = Arc::clone(&ctx);
-                            let h = tokio::spawn(async move {
-                                handle_incoming_stream(stream, "unix".to_string(), ctx_conn).await;
-                            });
-                            let mut guard = conn_tasks_reg.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.retain(|t| !t.is_finished());
-                            guard.push(h);
-                        }
-                    }
-                }
-            }));
-        }
-
-        Ok(Arc::new(MatterServer {
-            options: self.options,
-            server_id,
-            bound_tcp_addrs,
-            bound_unix_paths: Mutex::new(bound_unix_paths),
-            listen_endpoints,
-            shutting_down,
-            stopping,
-            stop_tx,
-            controller,
-            last_controller_snapshot: Mutex::new(initial_controller_snapshot),
-            ws_controller,
-            config_storage,
-            ota_uploads,
-            ota_blob_store,
-            ble_proxy: ble_proxy_handler,
-            dashboard,
-            health_handler,
-            ota_upload_handler,
-            log_controller,
-            file_logger,
-            legacy_migration_report,
-            legacy_data_writer,
-            revocation_load_report,
-            ota_import_report,
-            cert_import_slot,
-            cert_import_task: AsyncMutex::new(cert_import_task),
-            listener_tasks: AsyncMutex::new(listener_tasks),
-            active_connection_tasks,
-            background_tasks: Mutex::new(background_tasks),
-        }))
     }
 }
 
@@ -1451,17 +1493,27 @@ impl MatterServer {
         let snapshot = self.diagnostic_snapshot().await;
         let serialized =
             serde_json::to_string(&snapshot).unwrap_or_else(|_| format!("{snapshot:?}"));
+        let already_logged_to_file = self.log_controller.should_log_file(LogLevelValue::Info)
+            && self
+                .log_controller
+                .file_logger()
+                .as_ref()
+                .zip(self.file_logger.as_ref())
+                .is_some_and(|(a, b)| a.path() == b.path() && !a.is_closed());
         tracing::info!(
             server_id = %snapshot.server_id,
             active_sessions = snapshot.ws_controller.active_session_count,
             shutting_down = snapshot.shutting_down,
+            snapshot_json = %serialized,
             "SIGUSR2 MatterServer diagnostic snapshot"
         );
         if let Some(ref fl) = self.file_logger {
-            fl.write_line(&format!(
-                "SIGUSR2 MatterServer diagnostic snapshot: {serialized}"
-            ))
-            .ok();
+            if !already_logged_to_file {
+                fl.write_line(&format!(
+                    "SIGUSR2 MatterServer diagnostic snapshot: {serialized}"
+                ))
+                .ok();
+            }
             fl.flush().ok();
         }
         snapshot
@@ -1508,27 +1560,77 @@ impl MatterServer {
 fn init_dynamic_log_controller(
     console_level: LogLevelValue,
     file_level: Option<LogLevelValue>,
+    file_logger: Option<RotatingFileLogger>,
 ) -> DynamicLogController {
-    use tracing_subscriber::layer::SubscriberExt as _;
-    use tracing_subscriber::util::SubscriberInitExt as _;
+    let controller = DynamicLogController::new(console_level, file_level);
+    controller.set_file_logger(file_logger);
+    controller
+}
 
-    let max_level = match file_level {
-        Some(f) if f > console_level => f,
-        _ => console_level,
+async fn cleanup_after_start_failure(
+    controller: Option<&MatterController>,
+    ble_proxy_handler: Option<&BleProxyHandler>,
+    mut background_tasks: Vec<JoinHandle<()>>,
+    cert_import_task: Option<JoinHandle<Option<CertificateImportReport>>>,
+    legacy_data_writer: Option<&LegacyDataWriter>,
+    config_storage: Option<&ConfigStorage>,
+    file_logger: Option<&RotatingFileLogger>,
+) {
+    let cleanup_fut = async {
+        for handle in background_tasks.drain(..) {
+            handle.abort();
+        }
+        if let Some(cert_handle) = cert_import_task {
+            cert_handle.abort();
+        }
+        if let Some(bph) = ble_proxy_handler {
+            bph.close_all().await;
+        }
+        if let Some(ctrl) = controller {
+            ctrl.shutdown();
+        }
+        if let Some(writer) = legacy_data_writer {
+            if let Err(err) = writer.flush().await {
+                tracing::warn!(
+                    error = %err,
+                    "LegacyDataWriter flush failed during startup error cleanup"
+                );
+            }
+        }
+        if let Some(cfg) = config_storage {
+            if let Err(err) = cfg.flush() {
+                tracing::warn!(
+                    error = %err,
+                    "ConfigStorage flush failed during startup error cleanup"
+                );
+            }
+        }
+        if let Some(ctrl) = controller {
+            if let Err(err) = ctrl.store().flush().await {
+                tracing::warn!(
+                    error = %err,
+                    "ControllerStore flush failed during startup error cleanup"
+                );
+            }
+        }
+        if let Some(fl) = file_logger {
+            if let Err(err) = fl.shutdown() {
+                tracing::warn!(
+                    error = %err,
+                    "RotatingFileLogger shutdown failed during startup error cleanup"
+                );
+            }
+        }
     };
-    let (filter_layer, reload_handle) =
-        tracing_subscriber::reload::Layer::new(max_level.to_level_filter());
-    let fmt_layer = tracing_subscriber::fmt::layer().with_target(false);
 
-    if tracing_subscriber::registry()
-        .with(filter_layer)
-        .with(fmt_layer)
-        .try_init()
-        .is_ok()
+    if tokio::time::timeout(SHUTDOWN_AFTER_START_FAILURE_TIMEOUT, cleanup_fut)
+        .await
+        .is_err()
     {
-        DynamicLogController::new(console_level, file_level).with_reload_handle(reload_handle)
-    } else {
-        DynamicLogController::new(console_level, file_level)
+        tracing::error!(
+            timeout_secs = SHUTDOWN_AFTER_START_FAILURE_TIMEOUT.as_secs(),
+            "startup failure cleanup timed out"
+        );
     }
 }
 

@@ -9,10 +9,10 @@ pub mod server;
 
 pub use crate::cli::{
     discover_host_network_interfaces, format_deprecated_warning, is_ipv6_link_local,
-    merge_ip_o_addr_output, merge_proc_if_inet6, parse_bool_flag, parse_bool_str,
-    prepare_unix_socket_path, resolve_listen_addresses, CliError, CliOptions, ListenTarget,
-    NetworkInterfaceInfo, RawCliOptions, ResolvedBindTarget, BINARY_DESCRIPTION, BINARY_NAME,
-    BLE_PROXY_ADAPTER_MUTUAL_EXCLUSION_WARNING, BLUETOOTH_ADAPTER_ID_REQUIRED_MSG,
+    merge_ifconfig_output, merge_ip_o_addr_output, merge_proc_if_inet6, parse_bool_flag,
+    parse_bool_str, prepare_unix_socket_path, resolve_listen_addresses, CliError, CliOptions,
+    ListenTarget, NetworkInterfaceInfo, RawCliOptions, ResolvedBindTarget, BINARY_DESCRIPTION,
+    BINARY_NAME, BLE_PROXY_ADAPTER_MUTUAL_EXCLUSION_WARNING, BLUETOOTH_ADAPTER_ID_REQUIRED_MSG,
     DCL_OFFLINE_SEED_CONFLICT_MSG, DEFAULT_CUSTOM_CLUSTER_POLL_INTERVAL, DEFAULT_FABRIC_ID,
     DEFAULT_OTA_UPLOAD_MAX_IN_FLIGHT, DEFAULT_OTA_UPLOAD_MAX_SIZE_MB, DEFAULT_PORT,
     DEFAULT_THREAD_REST_PROBE_PORT, DEFAULT_VENDOR_ID, MAX_CUSTOM_CLUSTER_POLL_INTERVAL,
@@ -26,8 +26,8 @@ pub use crate::dashboard::{
 };
 pub use crate::logging::{
     validate_log_file_path, DynamicLogController, IntoLogLevelUpdate, LogLevelValue, LoggingError,
-    RawLogLevelValue, RotatingFileLogger, RotatingFileWriter, ServerLogLevel, SettableLogLevel,
-    DEFAULT_LOG_LEVEL, LOG_BACKUP_COUNT, LOG_ROTATION_INTERVAL,
+    MatterTracingLayer, RawLogLevelValue, RotatingFileLogger, RotatingFileWriter, ServerLogLevel,
+    SettableLogLevel, DEFAULT_LOG_LEVEL, LOG_BACKUP_COUNT, LOG_ROTATION_INTERVAL,
 };
 pub use crate::server::{
     HealthHandler, HealthStatusResponse, MatterServer, MatterServerBuilder, MatterServerSnapshot,
@@ -53,7 +53,24 @@ pub async fn run_cli_daemon() -> Result<(), ServerError> {
     }
 
     let options = CliOptions::parse_env()?;
-    let server = MatterServer::start(options).await?;
+    let start_fut = MatterServer::start(options);
+    tokio::pin!(start_fut);
+
+    let server = tokio::select! {
+        start_res = &mut start_fut => start_res?,
+        () = wait_for_shutdown_signal() => {
+            tracing::info!("Shutdown signal received during startup; cleaning up");
+            if let Ok(Ok(server)) =
+                tokio::time::timeout(SHUTDOWN_AFTER_START_FAILURE_TIMEOUT, start_fut).await
+            {
+                server.initiate_shutdown();
+                tokio::time::timeout(SHUTDOWN_AFTER_START_FAILURE_TIMEOUT, server.stop())
+                    .await
+                    .ok();
+            }
+            return Ok(());
+        }
+    };
 
     #[cfg(unix)]
     let sigusr2_task = server.spawn_sigusr2_handler().ok();

@@ -8,12 +8,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use matter_rs_server::cli::{
-    merge_ip_o_addr_output, merge_proc_if_inet6, parse_bool_flag, parse_bool_str,
-    prepare_unix_socket_path, resolve_listen_addresses, CliError, CliOptions, ListenTarget,
-    NetworkInterfaceInfo, ResolvedBindTarget, BLE_PROXY_ADAPTER_MUTUAL_EXCLUSION_WARNING,
-    DCL_OFFLINE_SEED_CONFLICT_MSG, DEFAULT_CUSTOM_CLUSTER_POLL_INTERVAL, DEFAULT_FABRIC_ID,
-    DEFAULT_OTA_UPLOAD_MAX_IN_FLIGHT, DEFAULT_OTA_UPLOAD_MAX_SIZE_MB, DEFAULT_PORT,
-    DEFAULT_THREAD_REST_PROBE_PORT, DEFAULT_VENDOR_ID,
+    merge_ifconfig_output, merge_ip_o_addr_output, merge_proc_if_inet6, parse_bool_flag,
+    parse_bool_str, prepare_unix_socket_path, resolve_listen_addresses, CliError, CliOptions,
+    ListenTarget, NetworkInterfaceInfo, ResolvedBindTarget,
+    BLE_PROXY_ADAPTER_MUTUAL_EXCLUSION_WARNING, DCL_OFFLINE_SEED_CONFLICT_MSG,
+    DEFAULT_CUSTOM_CLUSTER_POLL_INTERVAL, DEFAULT_FABRIC_ID, DEFAULT_OTA_UPLOAD_MAX_IN_FLIGHT,
+    DEFAULT_OTA_UPLOAD_MAX_SIZE_MB, DEFAULT_PORT, DEFAULT_THREAD_REST_PROBE_PORT,
+    DEFAULT_VENDOR_ID, MAX_DEFAULT_FABRIC_LABEL_CHARS,
 };
 use matter_rs_server::dashboard::{
     inject_production_mode_script, DashboardConfig, StaticFileHandler, EMBEDDED_APP_JS,
@@ -332,6 +333,43 @@ fn cli_options_defaults_and_all_flags_and_env_vars() {
     let unknown_field_err =
         serde_json::from_str::<CliOptions>(r#"{"unknown_option": true}"#).unwrap_err();
     assert!(unknown_field_err.to_string().contains("unknown field"));
+
+    // Multi-byte UTF-8 fabric label truncation at 32 characters (not 32 bytes)
+    let utf8_label_40_chars = "äöüß🏠🌐🔒⚡".repeat(5);
+    assert_eq!(utf8_label_40_chars.chars().count(), 40);
+    let utf8_opts = CliOptions::parse_from(["--default-fabric-label", &utf8_label_40_chars])
+        .expect("parse multi-byte UTF-8 default-fabric-label");
+    let truncated_label = utf8_opts
+        .default_fabric_label
+        .as_deref()
+        .expect("default_fabric_label present");
+    assert_eq!(
+        truncated_label.chars().count(),
+        MAX_DEFAULT_FABRIC_LABEL_CHARS
+    );
+    assert!(
+        truncated_label.len() > MAX_DEFAULT_FABRIC_LABEL_CHARS,
+        "multi-byte UTF-8 label must truncate by character count, not byte count"
+    );
+
+    // Empty / whitespace / comma-only --listen-address rejection in parse_from and validate()
+    for bad_listen in ["", "   ", ",", " , , "] {
+        let err = CliOptions::parse_from(["--listen-address", bad_listen])
+            .expect_err("empty or whitespace --listen-address must fail validation");
+        assert!(
+            matches!(err, CliError::InvalidListenAddress { .. }),
+            "expected InvalidListenAddress for `{bad_listen}`, got: {err:?}"
+        );
+
+        let mut direct_opts = CliOptions {
+            listen_address: vec![bad_listen.to_string()],
+            ..CliOptions::default()
+        };
+        let val_err = direct_opts
+            .validate()
+            .expect_err("CliOptions::validate must reject empty listen_address entry");
+        assert!(matches!(val_err, CliError::InvalidListenAddress { .. }));
+    }
 }
 
 #[test]
@@ -522,6 +560,69 @@ fn resolved_bind_target_interface_expansion_ipv6_scopes_and_deduplication() {
     // ListenTarget alias check
     let alias_target: ListenTarget = targets[0].clone();
     assert_eq!(alias_target, expected[0]);
+
+    // Non-empty entries slice that resolves to zero targets fails with InvalidListenAddress
+    let zero_targets_err = resolve_listen_addresses(&[" , "], 5580, &interfaces)
+        .expect_err("whitespace/comma-only listen address slice must fail");
+    assert!(matches!(
+        zero_targets_err,
+        CliError::InvalidListenAddress { .. }
+    ));
+
+    // Portable `ifconfig` parser fallback (macOS/BSD and Linux net-tools formats)
+    let mut ifconfig_map = BTreeMap::new();
+    merge_ifconfig_output(
+        &mut ifconfig_map,
+        "lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384\n\
+         \tinet 127.0.0.1 netmask 0xff000000\n\
+         \tinet6 ::1 prefixlen 128\n\
+         \tinet6 fe80::1%lo0 prefixlen 64 scopeid 0x1\n\
+         en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\
+         \tinet6 fe80::aede:48ff:fe00:1122%en0 prefixlen 64 secured scopeid 0x4\n\
+         \tinet 192.168.1.50 netmask 0xffffff00 broadcast 192.168.1.255\n\
+         \tinet6 2001:db8::50 prefixlen 64 autoconf secured\n\
+         wlan0     Link encap:Ethernet  HWaddr 00:11:22:33:44:55\n\
+         \tinet addr:10.0.0.5  Bcast:10.0.0.255  Mask:255.255.255.0\n\
+         \tinet6 addr: fe80::2/64 Scope:Link\n",
+    );
+    let ifconfig_interfaces: Vec<NetworkInterfaceInfo> = ifconfig_map.into_values().collect();
+    let en0_targets = resolve_listen_addresses(
+        &["en0", "fe80::aede:48ff:fe00:1122%en0", "wlan0"],
+        5580,
+        &ifconfig_interfaces,
+    )
+    .expect("resolve macOS/BSD and net-tools ifconfig interfaces");
+    assert_eq!(
+        en0_targets,
+        vec![
+            ResolvedBindTarget::Tcp(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::new(192, 168, 1, 50),
+                5580,
+            ))),
+            ResolvedBindTarget::Tcp(SocketAddr::V6(SocketAddrV6::new(
+                "fe80::aede:48ff:fe00:1122".parse::<Ipv6Addr>().unwrap(),
+                5580,
+                0,
+                4,
+            ))),
+            ResolvedBindTarget::Tcp(SocketAddr::V6(SocketAddrV6::new(
+                "2001:db8::50".parse::<Ipv6Addr>().unwrap(),
+                5580,
+                0,
+                0,
+            ))),
+            ResolvedBindTarget::Tcp(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::new(10, 0, 0, 5),
+                5580,
+            ))),
+            ResolvedBindTarget::Tcp(SocketAddr::V6(SocketAddrV6::new(
+                "fe80::2".parse::<Ipv6Addr>().unwrap(),
+                5580,
+                0,
+                3,
+            ))),
+        ]
+    );
 }
 
 #[test]
@@ -793,6 +894,55 @@ fn log_level_value_normalization_and_dynamic_log_controller_atomic_updates() {
         .expect("set_loglevel_from_json");
     assert_eq!(via_json.console_loglevel, "warning");
     assert_eq!(via_json.file_loglevel.as_deref(), Some("critical"));
+    assert!(controller.should_log_console(LogLevelValue::Warning));
+    assert!(!controller.should_log_console(LogLevelValue::Info));
+    assert!(controller.should_log_file(LogLevelValue::Critical));
+    assert!(!controller.should_log_file(LogLevelValue::Error));
+
+    // Verify real `tracing::info!` / `tracing::debug!` / `tracing::warn!` events written to
+    // `RotatingFileLogger` respect independent `console_loglevel` and `file_loglevel` changes
+    let scratch = ScopedScratchDir::new("tracing-file-logger");
+    let trace_log_path = scratch.path().join("tracing-events.log");
+    let file_logger = RotatingFileLogger::open(&trace_log_path).expect("open tracing log file");
+    let trace_ctrl = DynamicLogController::new(LogLevelValue::Info, Some(LogLevelValue::Info))
+        .with_file_logger(file_logger.clone());
+
+    tracing::info!("unit-trace-info-initial");
+    tracing::debug!("unit-trace-debug-suppressed-initially");
+
+    // Set console=debug, file=warning -> debug & info must NOT be written to file, warn MUST be written
+    trace_ctrl
+        .set_loglevel(Some("debug"), Some("warn"))
+        .expect("set console=debug, file=warn");
+    assert!(trace_ctrl.should_log_console(tracing::Level::DEBUG));
+    assert!(!trace_ctrl.should_log_file(tracing::Level::DEBUG));
+    assert!(!trace_ctrl.should_log_file(tracing::Level::INFO));
+    assert!(trace_ctrl.should_log_file(tracing::Level::WARN));
+
+    tracing::debug!("unit-trace-debug-console-only");
+    tracing::info!("unit-trace-info-console-only");
+    tracing::warn!("unit-trace-warn-written-to-file");
+
+    // Set console=error, file=debug -> debug & info MUST be written to file even though console is error
+    trace_ctrl
+        .set_loglevel(Some("error"), Some("debug"))
+        .expect("set console=error, file=debug");
+    assert!(!trace_ctrl.should_log_console(tracing::Level::INFO));
+    assert!(trace_ctrl.should_log_file(tracing::Level::DEBUG));
+
+    tracing::debug!("unit-trace-debug-file-only");
+    tracing::info!("unit-trace-info-file-only");
+    file_logger.flush().expect("flush file logger");
+
+    let file_contents = fs::read_to_string(&trace_log_path).expect("read tracing log file");
+    assert!(file_contents.contains("unit-trace-info-initial"));
+    assert!(!file_contents.contains("unit-trace-debug-suppressed-initially"));
+    assert!(!file_contents.contains("unit-trace-debug-console-only"));
+    assert!(!file_contents.contains("unit-trace-info-console-only"));
+    assert!(file_contents.contains("unit-trace-warn-written-to-file"));
+    assert!(file_contents.contains("unit-trace-debug-file-only"));
+    assert!(file_contents.contains("unit-trace-info-file-only"));
+    file_logger.shutdown().expect("shutdown file logger");
 }
 
 #[test]

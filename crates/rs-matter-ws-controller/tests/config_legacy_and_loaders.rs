@@ -198,10 +198,52 @@ fn config_storage_fabric_label_locking_node_id_and_credentials_lifecycle() {
     assert_eq!(reopened.fabric_label(), "LivingRoomFabric");
     assert!(reopened.fabric_label_locked());
 
+    // 32-character multibyte UTF-8 `fabric_label` is accepted, >32 characters is rejected in
+    // `ServerConfigRecord::try_new` and truncated to 32 characters in `set_default_fabric_label`
+    let label_32_emoji = "🏠".repeat(32);
+    assert_eq!(label_32_emoji.chars().count(), 32);
+    assert!(label_32_emoji.len() > 32);
+    let rec_32 = ServerConfigRecord::try_new(label_32_emoji.clone(), true, 1).unwrap();
+    assert_eq!(rec_32.fabric_label, label_32_emoji);
+
+    let label_33_emoji = "🏠".repeat(33);
+    assert!(matches!(
+        ServerConfigRecord::try_new(label_33_emoji.clone(), true, 1),
+        Err(ConfigStorageError::InvalidFabricLabel(_))
+    ));
+    let truncated_emoji = reopened.set_default_fabric_label(&label_33_emoji).unwrap();
+    assert_eq!(truncated_emoji.chars().count(), 32);
+    assert_eq!(truncated_emoji, label_32_emoji);
+    reopened
+        .set_default_fabric_label("LivingRoomFabric")
+        .unwrap();
+
     // Node ID allocation skips in-use IDs and persists monotonically
     let allocated_1 = reopened.allocate_node_id(|id| id == 1 || id == 2).unwrap();
     assert_eq!(allocated_1, 3);
     assert_eq!(reopened.next_node_id(), 4);
+
+    // Upper-bound `MAX_OPERATIONAL_NODE_ID` allocation and exhaustion handling
+    let max_node_temp = ScopedProjectTempDir::new("config-storage-max-node");
+    let max_storage = ConfigStorage::open(max_node_temp.path(), "server-max").unwrap();
+    max_storage
+        .advance_next_node_id(rs_matter_controller::domain::MAX_OPERATIONAL_NODE_ID)
+        .unwrap();
+    assert_eq!(
+        max_storage
+            .allocate_node_id(|id| id == rs_matter_controller::domain::MAX_OPERATIONAL_NODE_ID),
+        Err(ConfigStorageError::NodeIdExhausted)
+    );
+    let allocated_max = max_storage.allocate_node_id(|_| false).unwrap();
+    assert_eq!(
+        allocated_max,
+        rs_matter_controller::domain::MAX_OPERATIONAL_NODE_ID
+    );
+    assert_eq!(
+        max_storage.allocate_node_id(|_| false),
+        Err(ConfigStorageError::NodeIdExhausted)
+    );
+    assert!(max_storage.diagnostic_snapshot().is_ok());
 
     // Default Wi-Fi credentials readiness tracking and same-SSID blank password preservation
     let err_empty_initial = reopened.set_wifi_credentials(None, "MainWiFi", "");
@@ -812,9 +854,11 @@ async fn startup_loaders_revocations_paa_certs_and_ota_provider_dir() {
 
     let valid_ota_file = ota_dir.join("device-v2.ota");
     let invalid_ota_file = ota_dir.join("corrupt.ota");
+    let non_ota_file = ota_dir.join("readme.txt");
     let metadata_json_file = ota_dir.join("index.json");
     fs::write(&valid_ota_file, &valid_ota_bytes).unwrap();
     fs::write(&invalid_ota_file, b"corrupt-ota-bytes").unwrap();
+    fs::write(&non_ota_file, &valid_ota_bytes).unwrap();
     fs::write(&metadata_json_file, b"{}").unwrap();
 
     // When `enable_test_net_dcl == false`, directory is ignored and files stay on disk
@@ -825,7 +869,8 @@ async fn startup_loaders_revocations_paa_certs_and_ota_provider_dir() {
     assert!(disabled_report.imported_files.is_empty());
     assert!(valid_ota_file.is_file());
 
-    // When `enable_test_net_dcl == true`, valid `.ota` is imported and unlinked; invalid `.ota` and `.json` stay
+    // When `enable_test_net_dcl == true`, valid `.ota` is imported and unlinked; invalid `.ota`,
+    // non-`.ota` files (`readme.txt`), and `.json` sidecars stay on disk
     let enabled_report = import_ota_provider_dir(&ota_dir, (&*blob_store, &*store), true)
         .await
         .unwrap();
@@ -833,7 +878,7 @@ async fn startup_loaders_revocations_paa_certs_and_ota_provider_dir() {
     assert_eq!(enabled_report.imported_files, vec![valid_ota_file.clone()]);
     assert_eq!(
         enabled_report.skipped_invalid_files,
-        vec![invalid_ota_file.clone()]
+        vec![invalid_ota_file.clone(), non_ota_file.clone()]
     );
     assert_eq!(enabled_report.imported_records.len(), 1);
     assert_eq!(
@@ -842,6 +887,7 @@ async fn startup_loaders_revocations_paa_certs_and_ota_provider_dir() {
     );
     assert!(!valid_ota_file.exists());
     assert!(invalid_ota_file.is_file());
+    assert!(non_ota_file.is_file());
     assert!(metadata_json_file.is_file());
 
     let stored_ota = store
@@ -956,6 +1002,7 @@ async fn matterjs_server_json_migration_cert_context_and_writer_backup_preservat
         .unwrap());
 
     let loader = LegacyDataLoader::new(storage_dir, 0xFFF1, 1);
+    assert!(loader.has_legacy_files());
     let report = loader
         .migrate_if_needed(&*store, &*seal, &config_storage, None)
         .await
@@ -964,6 +1011,26 @@ async fn matterjs_server_json_migration_cert_context_and_writer_backup_preservat
     assert_eq!(report.imported_node_ids, vec![12]);
     assert_eq!(report.next_node_id, 50);
     assert_eq!(config_storage.fabric_label(), "SharedLabel");
+
+    // Verify `LegacyDataWriter` preserves `pending_tasks` when a flush fails (e.g. target path
+    // obstructed by a directory) and succeeds on a subsequent flush once cleared
+    let retry_compressed_id = 1_234_567_890u64;
+    let retry_writer = LegacyDataWriter::new(storage_dir, retry_compressed_id, false)
+        .with_debounce_delay(Duration::from_secs(60));
+    fs::create_dir_all(retry_writer.main_file_path()).unwrap();
+    retry_writer.queue_addition(88, "2024-09-01T00:00:00.000000");
+    assert_eq!(retry_writer.pending_task_count(), 1);
+    assert!(retry_writer.flush().await.is_err());
+    assert_eq!(retry_writer.pending_task_count(), 1);
+    assert_eq!(retry_writer.flush_count(), 0);
+
+    fs::remove_dir_all(retry_writer.main_file_path()).unwrap();
+    retry_writer.flush().await.unwrap();
+    assert_eq!(retry_writer.pending_task_count(), 0);
+    assert_eq!(retry_writer.flush_count(), 1);
+    let retried_file: LegacyServerFile =
+        serde_json::from_slice(&fs::read(retry_writer.main_file_path()).unwrap()).unwrap();
+    assert!(retried_file.nodes.contains_key("88"));
 
     // Verify `LegacyDataWriter` when `loaded_from_main_file == false` preserves `.json.backup`
     // and auto-flushes via the background debounce timer

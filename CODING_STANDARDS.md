@@ -54,7 +54,7 @@ This document defines the enforceable coding standards for the `matter-rs-server
   ```
 - Production library and binary code under `crates/*/src/` must never call `.unwrap()`, `.expect()`, `dbg!()`, `todo!()`, `unimplemented!()`, `panic!()`, or `unreachable!()`, must never discard `#[must_use]` values via `let _ = ...`, and must never use `unsafe` blocks.
 - Propagate recoverable failures via typed `thiserror` error enums (`WsClientError`, `CodecError`, `ServerCommandError`, `ConfigStorageError`, `LegacyMigrationError`, `BleProxyError`, `OtaUploadError`, `CameraStreamError`, `ServerError`).
-- Poisoned `std::sync::Mutex` or `RwLock` locks must be handled explicitly (mapped to a typed error variant or recovered via `.unwrap_or_else(|e| e.into_inner())` where appropriate), never via `.unwrap()` or `.expect()`.
+- Poisoned `std::sync::Mutex` / `RwLock` locks must be recovered explicitly via `.unwrap_or_else(PoisonError::into_inner)` or `.unwrap_or_else(|e| e.into_inner())` (or mapped to a typed error variant where appropriate) rather than `.unwrap()` or `.expect()`.
 - Integration and unit tests (`crates/*/tests/` or `#[cfg(test)]` modules) may opt out of `clippy::unwrap_used` and `clippy::expect_used` using `#[allow(clippy::unwrap_used, clippy::expect_used)]` or `#![allow(clippy::unwrap_used, clippy::expect_used)]`.
 - **Typography Invariant**: Never use em dashes (U+2014) or en dashes (U+2013) anywhere in documentation, ADRs, wiki entries, issues, comments, commit messages, or source strings. Use standard ASCII hyphens (`-`), colons, commas, or parentheses instead.
 
@@ -82,7 +82,9 @@ Guarded architectural invariants from `.scratch/matter-rs-server/spec.md` and `d
   - **Persistent Server Configuration (`ServerConfigRecord`, `NamedCredentialEntry`, `ADR-0003`)**:
     - `ServerConfigRecord` (`ServerConfigRecord::try_new` / `ServerConfigRecord::validate`, `#[serde(try_from = "RawServerConfigRecord")]`, `#[serde(deny_unknown_fields)]`): enforces non-empty `fabric_label` (`<= 32` UTF-8 characters), operational `next_node_id >= 1`, and sealed default Wi-Fi/Thread credentials (`SealedSecret`).
     - `NamedCredentialEntry` (`NamedCredentialEntry::try_new` / `NamedCredentialEntry::validate`, `#[serde(try_from = "RawNamedCredentialEntry")]`, `#[serde(deny_unknown_fields)]`): rejects empty credential IDs and the reserved IDs `"default"` and `"delete"`, and enforces Matter Spec Section 11.8 SSID (`1..=32` bytes), Wi-Fi password (`<= 64` bytes), and Thread operational dataset TLV (`1..=254` bytes) bounds.
-  - **Diagnostic Snapshot Structs (`WebSocketSessionSnapshot`, `WebSocketControllerSnapshot`, `BleProxyHubSnapshot`, `OtaUploadRegistrySnapshot`, `MatterServerSnapshot`)**:
+  - **CLI Options (`CliOptions`, `ADR-0001`)**:
+    - `CliOptions` (`CliOptions::try_new` / `CliOptions::validate`, `#[serde(try_from = "RawCliOptions")]`, `#[serde(deny_unknown_fields)]`): enforces non-empty `storage_path`, non-zero `vendor_id` and `fabric_id`, `ota_upload_max_in_flight > 0`, `ota_upload_max_size_mb > 0`, `thread_rest_probe_port > 0`, `custom_cluster_poll_interval` in `5..=86_400`, and non-empty `listen_address` entries when specified.
+  - **Diagnostic Snapshot Structs (`WebSocketSessionSnapshot`, `WebSocketControllerSnapshot`, `BleProxyHubSnapshot`, `OtaUploadRegistrySnapshot`, `ClusterCodecRegistrySnapshot`, `ConfigStorageSnapshot`, `MatterServerSnapshot`)**:
     - All diagnostic snapshot structs must enforce `::validate` (`#[serde(try_from = "Raw...")]`) and `#[serde(deny_unknown_fields)]` so serialized telemetry and `SIGUSR2` dumps fail closed on schema drift or invalid counter bounds (such as `high_water_bytes` outside `1 MiB..=50 MiB` or `active_in_flight_uploads > max_in_flight`).
 
 ## 4. Point-in-Time Diagnostic Snapshots
@@ -97,6 +99,10 @@ Expose deterministic, non-mutating point-in-time diagnostic snapshots across all
   - Reports connected proxy client count, `scan_active`, `owned_peripherals_count`, `active_btp_connections`, `handshake_timeouts`, `liveness_drops`, and `failover_count`.
 - **`OtaUploadRegistry::diagnostic_snapshot() -> OtaUploadRegistrySnapshot`**:
   - Reports `active_reservations`, `active_in_flight_uploads`, `max_in_flight`, `max_size_bytes`, `total_committed_uploads`, `total_rejected_uploads`, and `expired_tickets_swept`.
+- **`ClusterCodecRegistry::diagnostic_snapshot() -> ClusterCodecRegistrySnapshot`**:
+  - Reports `standard_cluster_count`, `custom_vendor_cluster_count`, `wago_window_covering_extension_registered`, and `total_registered_clusters`.
+- **`ConfigStorage::diagnostic_snapshot() -> ConfigStorageSnapshot`**:
+  - Reports `server_id`, `config_path`, `fabric_label`, `fabric_label_locked`, `next_node_id`, `wifi_ssid`, `has_default_wifi_credentials`, `has_default_thread_credentials`, `named_wifi_ids`, `named_thread_ids`, and `peer_settings_repaired_for`.
 
 ## 5. Primary Testing Seam
 

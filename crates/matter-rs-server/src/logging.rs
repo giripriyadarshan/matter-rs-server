@@ -6,13 +6,18 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use rs_matter_ws_client::LogLevelResponse;
 use serde::{Deserialize, Serialize};
+use tracing::field::{Field, Visit};
 use tracing::metadata::LevelFilter;
+use tracing::subscriber::Interest;
+use tracing::{Event, Metadata, Subscriber};
+use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
 use tracing_subscriber::reload;
+use tracing_subscriber::util::SubscriberInitExt as _;
 use tracing_subscriber::Registry;
 
 /// Number of daily rotated log backup files retained on disk (`.1` through `.7`).
@@ -134,10 +139,33 @@ impl LogLevelValue {
         }
     }
 
+    /// Map a `tracing::Level` to the corresponding [`LogLevelValue`].
+    #[must_use]
+    pub const fn from_tracing_level(level: tracing::Level) -> Self {
+        match level {
+            tracing::Level::ERROR => Self::Error,
+            tracing::Level::WARN => Self::Warning,
+            tracing::Level::INFO => Self::Info,
+            tracing::Level::DEBUG | tracing::Level::TRACE => Self::Debug,
+        }
+    }
+
     /// Check whether an event at `event_level` passes this threshold.
     #[must_use]
     pub const fn allows(self, event_level: Self) -> bool {
         (event_level as u8) <= (self as u8)
+    }
+}
+
+impl From<tracing::Level> for LogLevelValue {
+    fn from(level: tracing::Level) -> Self {
+        Self::from_tracing_level(level)
+    }
+}
+
+impl From<&tracing::Level> for LogLevelValue {
+    fn from(level: &tracing::Level) -> Self {
+        Self::from_tracing_level(*level)
     }
 }
 
@@ -234,10 +262,11 @@ struct LogLevelState {
 /// Runtime controller for console and file log levels (`get_loglevel` / `set_loglevel`).
 ///
 /// Updates `console_loglevel` and `file_loglevel` atomically so invalid inputs leave
-/// both levels unchanged.
+/// both levels unchanged, and filters console and [`RotatingFileLogger`] sinks independently.
 #[derive(Clone)]
 pub struct DynamicLogController {
     state: Arc<RwLock<LogLevelState>>,
+    file_logger: Arc<RwLock<Option<RotatingFileLogger>>>,
     reload_handle: Option<reload::Handle<LevelFilter, Registry>>,
 }
 
@@ -264,16 +293,87 @@ impl DynamicLogController {
     /// Create a new [`DynamicLogController`] with the given initial console and optional file log levels.
     #[must_use]
     pub fn new(console_loglevel: LogLevelValue, file_loglevel: Option<LogLevelValue>) -> Self {
-        Self {
+        ensure_global_tracing_layer_installed();
+        let controller = Self {
             state: Arc::new(RwLock::new(LogLevelState {
                 console_loglevel,
                 file_loglevel,
             })),
+            file_logger: Arc::new(RwLock::new(None)),
             reload_handle: None,
-        }
+        };
+        controller.install_global();
+        controller
     }
 
-    /// Attach a `tracing_subscriber::reload::Handle` so runtime updates also adjust the global filter.
+    /// Attach a [`RotatingFileLogger`] to this [`DynamicLogController`] and register both with
+    /// the global `tracing` dispatch layer.
+    #[must_use]
+    pub fn with_file_logger(self, file_logger: RotatingFileLogger) -> Self {
+        self.set_file_logger(Some(file_logger));
+        self
+    }
+
+    /// Update the [`RotatingFileLogger`] attached to this [`DynamicLogController`].
+    pub fn set_file_logger(&self, file_logger: Option<RotatingFileLogger>) {
+        if file_logger.is_some() {
+            let mut state_guard = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state_guard.file_loglevel.is_none() {
+                state_guard.file_loglevel = Some(state_guard.console_loglevel);
+            }
+        }
+        {
+            let mut logger_guard = self
+                .file_logger
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *logger_guard = file_logger;
+        }
+        self.install_global();
+    }
+
+    /// Return the currently attached [`RotatingFileLogger`], if any.
+    #[must_use]
+    pub fn file_logger(&self) -> Option<RotatingFileLogger> {
+        self.file_logger
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Install this [`DynamicLogController`] on the process-wide `tracing` bridge.
+    pub fn install_global(&self) {
+        ensure_global_tracing_layer_installed();
+        let self_path = self.file_logger().map(|fl| fl.path().to_path_buf());
+        let mut guard = global_tracing_bridge()
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.controllers.retain(|c| {
+            if Arc::ptr_eq(&c.state, &self.state) {
+                return false;
+            }
+            match c.file_logger() {
+                Some(fl) => {
+                    if fl.is_closed() {
+                        return false;
+                    }
+                    if self_path.as_deref() == Some(fl.path()) {
+                        return false;
+                    }
+                    true
+                }
+                None => false,
+            }
+        });
+        guard.controllers.push(self.clone());
+        drop(guard);
+        tracing::callsite::rebuild_interest_cache();
+    }
+
+    /// Attach a `tracing_subscriber::reload::Handle` so runtime updates also adjust an external reload filter.
     #[must_use]
     pub fn with_reload_handle(
         mut self,
@@ -299,6 +399,21 @@ impl DynamicLogController {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .file_loglevel
+    }
+
+    /// Return whether an event at `level` passes the current console log level threshold.
+    #[must_use]
+    pub fn should_log_console(&self, level: impl Into<LogLevelValue>) -> bool {
+        let event_level = level.into();
+        self.console_loglevel().allows(event_level)
+    }
+
+    /// Return whether an event at `level` passes the current file log level threshold.
+    #[must_use]
+    pub fn should_log_file(&self, level: impl Into<LogLevelValue>) -> bool {
+        let event_level = level.into();
+        self.file_loglevel()
+            .is_some_and(|file_level| file_level.allows(event_level))
     }
 
     /// Return the wire [`LogLevelResponse`] (`{"console_loglevel": ..., "file_loglevel": ...}`).
@@ -336,33 +451,38 @@ impl DynamicLogController {
         let parsed_console = console.into_log_level_update()?;
         let parsed_file = file.into_log_level_update()?;
 
-        let mut guard = self
-            .state
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let next_console = parsed_console.unwrap_or(guard.console_loglevel);
-        let next_file = match parsed_file {
-            Some(lvl) => Some(lvl),
-            None => guard.file_loglevel,
+        let resp = {
+            let mut guard = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let next_console = parsed_console.unwrap_or(guard.console_loglevel);
+            let next_file = match parsed_file {
+                Some(lvl) => Some(lvl),
+                None => guard.file_loglevel,
+            };
+
+            if let Some(handle) = &self.reload_handle {
+                let max_level = match next_file {
+                    Some(file_lvl) if file_lvl > next_console => file_lvl,
+                    _ => next_console,
+                };
+                handle
+                    .modify(|filter| *filter = max_level.to_level_filter())
+                    .map_err(|err| LoggingError::Reload(err.to_string()))?;
+            }
+
+            guard.console_loglevel = next_console;
+            guard.file_loglevel = next_file;
+
+            LogLevelResponse {
+                console_loglevel: guard.console_loglevel.as_str().to_string(),
+                file_loglevel: guard.file_loglevel.map(|lvl| lvl.as_str().to_string()),
+            }
         };
 
-        if let Some(handle) = &self.reload_handle {
-            let max_level = match next_file {
-                Some(file_lvl) if file_lvl > next_console => file_lvl,
-                _ => next_console,
-            };
-            handle
-                .modify(|filter| *filter = max_level.to_level_filter())
-                .map_err(|err| LoggingError::Reload(err.to_string()))?;
-        }
-
-        guard.console_loglevel = next_console;
-        guard.file_loglevel = next_file;
-
-        Ok(LogLevelResponse {
-            console_loglevel: guard.console_loglevel.as_str().to_string(),
-            file_loglevel: guard.file_loglevel.map(|lvl| lvl.as_str().to_string()),
-        })
+        self.install_global();
+        Ok(resp)
     }
 
     /// Handle a JSON `set_loglevel` command payload (`{"console_loglevel"?: ..., "file_loglevel"?: ...}`).
@@ -463,7 +583,7 @@ impl RotatingFileLogger {
             .open(&path)
             .map_err(|err| LoggingError::Io(err.to_string()))?;
 
-        Ok(Self {
+        let logger = Self {
             path,
             state: Arc::new(Mutex::new(RotatingFileState {
                 active_file: Some(file),
@@ -473,7 +593,19 @@ impl RotatingFileLogger {
                 closed: false,
             })),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
-        })
+        };
+
+        ensure_global_tracing_layer_installed();
+        Ok(logger)
+    }
+
+    /// Return whether this logger has been shut down.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .closed
     }
 
     /// Return the configured base log file path.
@@ -726,6 +858,8 @@ impl RotatingFileLogger {
                 .map_err(|err| LoggingError::Io(err.to_string()))?;
         }
         guard.closed = true;
+        drop(guard);
+        prune_closed_controllers();
         Ok(())
     }
 
@@ -783,5 +917,172 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for RotatingFileLogger {
         RotatingFileWriter {
             logger: self.clone(),
         }
+    }
+}
+
+#[derive(Default)]
+struct GlobalTracingBridge {
+    controllers: Vec<DynamicLogController>,
+}
+
+fn global_tracing_bridge() -> &'static RwLock<GlobalTracingBridge> {
+    static BRIDGE: OnceLock<RwLock<GlobalTracingBridge>> = OnceLock::new();
+    BRIDGE.get_or_init(|| RwLock::new(GlobalTracingBridge::default()))
+}
+
+fn prune_closed_controllers() {
+    let mut guard = global_tracing_bridge()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .controllers
+        .retain(|c| !c.file_logger().is_some_and(|fl| fl.is_closed()));
+}
+
+fn ensure_global_tracing_layer_installed() {
+    static INSTALLED: OnceLock<()> = OnceLock::new();
+    INSTALLED.get_or_init(|| {
+        tracing_subscriber::registry()
+            .with(MatterTracingLayer)
+            .try_init()
+            .ok();
+    });
+}
+
+/// Custom [`tracing_subscriber::Layer`] that independently filters console and [`RotatingFileLogger`]
+/// output according to the active [`DynamicLogController`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MatterTracingLayer;
+
+#[derive(Default)]
+struct EventFieldVisitor {
+    message: String,
+    fields: Vec<String>,
+}
+
+impl Visit for EventFieldVisitor {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "message" {
+            self.message = value.to_string();
+        } else {
+            self.fields.push(format!("{}={value}", field.name()));
+        }
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        if field.name() == "message" {
+            self.message = format!("{value:?}");
+        } else {
+            self.fields.push(format!("{}={value:?}", field.name()));
+        }
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.fields.push(format!("{}={value}", field.name()));
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.fields.push(format!("{}={value}", field.name()));
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        self.fields.push(format!("{}={value}", field.name()));
+    }
+}
+
+impl<S: Subscriber> Layer<S> for MatterTracingLayer {
+    fn register_callsite(&self, _metadata: &'static Metadata<'static>) -> Interest {
+        Interest::sometimes()
+    }
+
+    fn enabled(&self, metadata: &Metadata<'_>, _ctx: Context<'_, S>) -> bool {
+        if metadata.is_span() {
+            return true;
+        }
+        let event_level = LogLevelValue::from_tracing_level(*metadata.level());
+        let controllers = global_tracing_bridge()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .controllers
+            .clone();
+        if controllers.is_empty() {
+            return true;
+        }
+        let console_enabled = controllers
+            .last()
+            .is_some_and(|ctrl| ctrl.should_log_console(event_level));
+        let file_enabled = controllers.iter().any(|ctrl| {
+            ctrl.file_logger().is_some_and(|fl| !fl.is_closed())
+                && ctrl.should_log_file(event_level)
+        });
+        console_enabled || file_enabled
+    }
+
+    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        let event_level = LogLevelValue::from_tracing_level(*event.metadata().level());
+        let controllers = global_tracing_bridge()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .controllers
+            .clone();
+
+        let log_console = controllers
+            .last()
+            .is_none_or(|ctrl| ctrl.should_log_console(event_level));
+
+        let mut seen_paths: Vec<PathBuf> = Vec::new();
+        let mut matching_file_loggers: Vec<RotatingFileLogger> = Vec::new();
+        for ctrl in controllers.iter().rev() {
+            if let Some(fl) = ctrl.file_logger() {
+                if !fl.is_closed() {
+                    let path = fl.path().to_path_buf();
+                    if !seen_paths.contains(&path) {
+                        seen_paths.push(path);
+                        if ctrl.should_log_file(event_level) {
+                            matching_file_loggers.push(fl);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !log_console && matching_file_loggers.is_empty() {
+            return;
+        }
+
+        let mut visitor = EventFieldVisitor::default();
+        event.record(&mut visitor);
+
+        let level_str = event_level.as_str().to_ascii_uppercase();
+        let target = event.metadata().target();
+        let mut line = if visitor.message.is_empty() {
+            format!("{level_str} {target}")
+        } else {
+            format!("{level_str} {target}: {}", visitor.message)
+        };
+        for field_kv in &visitor.fields {
+            line.push(' ');
+            line.push_str(field_kv);
+        }
+
+        if log_console {
+            eprintln!("{line}");
+        }
+
+        for logger in matching_file_loggers {
+            logger.write_line(&line).ok();
+            logger.flush().ok();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_log_controller_without_attached_file_logger_never_inherits_fallback() {
+        let ctrl = DynamicLogController::new(LogLevelValue::Info, Some(LogLevelValue::Debug));
+        assert!(ctrl.file_logger().is_none());
     }
 }

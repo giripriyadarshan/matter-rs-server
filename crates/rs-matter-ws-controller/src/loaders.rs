@@ -1026,7 +1026,8 @@ pub async fn import_ota_provider_dir<T: OtaImportTarget>(
         if file_name == "ota-uploads" || file_name.starts_with('.') {
             continue;
         }
-        if file_name.to_ascii_lowercase().ends_with(".json") {
+        let lower_name = file_name.to_ascii_lowercase();
+        if lower_name.ends_with(".json") {
             continue;
         }
         let Ok(meta) = fs::metadata(&path) else {
@@ -1034,6 +1035,14 @@ pub async fn import_ota_provider_dir<T: OtaImportTarget>(
             continue;
         };
         if !meta.is_file() {
+            continue;
+        }
+        if !lower_name.ends_with(".ota") {
+            tracing::warn!(
+                path = %path.display(),
+                "skipping non-.ota file in OTA provider directory"
+            );
+            report.skipped_invalid_files.push(path);
             continue;
         }
 

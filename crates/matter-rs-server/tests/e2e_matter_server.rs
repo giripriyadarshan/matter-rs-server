@@ -472,6 +472,9 @@ async fn e2e_multi_listener_ws_greeting_health_dashboard_and_dynamic_logging() {
         })
     );
 
+    tracing::info!("e2e-trace-info-at-initial-level");
+    tracing::debug!("e2e-trace-debug-suppressed-at-initial-level");
+
     let updated_log = client_tcp
         .send_command(
             ApiCommand::SetLoglevel,
@@ -489,6 +492,22 @@ async fn e2e_multi_listener_ws_greeting_health_dashboard_and_dynamic_logging() {
             "file_loglevel": "warning"
         })
     );
+    assert!(server
+        .log_controller()
+        .should_log_console(tracing::Level::DEBUG));
+    assert!(!server
+        .log_controller()
+        .should_log_file(tracing::Level::DEBUG));
+    assert!(!server
+        .log_controller()
+        .should_log_file(tracing::Level::INFO));
+    assert!(server
+        .log_controller()
+        .should_log_file(tracing::Level::WARN));
+
+    tracing::debug!("e2e-trace-debug-suppressed-when-file-warn");
+    tracing::info!("e2e-trace-info-suppressed-when-file-warn");
+    tracing::warn!("e2e-trace-warn-recorded-when-file-warn");
 
     // Invalid log level leaves current levels untouched
     let invalid_log_err = client_tcp
@@ -512,8 +531,45 @@ async fn e2e_multi_listener_ws_greeting_health_dashboard_and_dynamic_logging() {
         })
     );
 
+    // Flip levels: console=error, file=debug, and verify debug/info events write to RotatingFileLogger
+    let flipped_log = client_tcp
+        .send_command(
+            ApiCommand::SetLoglevel,
+            Some(serde_json::json!({
+                "console_loglevel": "error",
+                "file_loglevel": "debug"
+            })),
+        )
+        .await
+        .expect("set_loglevel console=error, file=debug");
+    assert_eq!(
+        flipped_log,
+        serde_json::json!({
+            "console_loglevel": "error",
+            "file_loglevel": "debug"
+        })
+    );
+    assert!(!server
+        .log_controller()
+        .should_log_console(tracing::Level::INFO));
+    assert!(server
+        .log_controller()
+        .should_log_file(tracing::Level::DEBUG));
+
+    tracing::debug!("e2e-trace-debug-recorded-when-file-debug");
+    tracing::info!("e2e-trace-info-recorded-when-file-debug");
+
     server.stop().await.expect("stop server");
     assert!(!sock_path.exists());
+
+    let log_text = fs::read_to_string(&log_path).expect("read server log file");
+    assert!(log_text.contains("e2e-trace-info-at-initial-level"));
+    assert!(!log_text.contains("e2e-trace-debug-suppressed-at-initial-level"));
+    assert!(!log_text.contains("e2e-trace-debug-suppressed-when-file-warn"));
+    assert!(!log_text.contains("e2e-trace-info-suppressed-when-file-warn"));
+    assert!(log_text.contains("e2e-trace-warn-recorded-when-file-warn"));
+    assert!(log_text.contains("e2e-trace-debug-recorded-when-file-debug"));
+    assert!(log_text.contains("e2e-trace-info-recorded-when-file-debug"));
 }
 
 // ============================================================================
@@ -1929,4 +1985,92 @@ async fn e2e_graceful_shutdown_broadcast_503_refusal_unix_unlink_and_diagnostic_
     let final_snap = server.diagnostic_snapshot().await;
     assert!(final_snap.shutting_down);
     assert_eq!(final_snap.ws_controller.active_session_count, 0);
+}
+
+#[tokio::test]
+async fn e2e_startup_failure_cleanup_after_controller_start() {
+    let scratch = ScopedE2eDir::new("s7");
+    let storage_dir = scratch.path().join("storage");
+    let bad_rev_dir = scratch.path().join("not-a-directory.json");
+    let log_path = scratch.path().join("logs").join("failed-start.log");
+    fs::write(&bad_rev_dir, b"regular-file-not-a-dir").unwrap();
+
+    // 1. Fail at Step 6 (`load_revocation_sets_dir`) after `MatterController` has started in Step 5
+    let fail_rev_opts = CliOptions::parse_from([
+        "matter-server",
+        "--storage-path",
+        storage_dir.to_str().unwrap(),
+        "--port",
+        "0",
+        "--listen-address",
+        "127.0.0.1",
+        "--log-file",
+        log_path.to_str().unwrap(),
+        "--revocation-sets-dir",
+        bad_rev_dir.to_str().unwrap(),
+        "--ble-proxy",
+    ])
+    .expect("parse CLI options");
+
+    let vnet = Arc::new(VirtualFabricNetwork::new());
+    let rev_err = MatterServerBuilder::new(fail_rev_opts)
+        .with_virtual_network(Arc::clone(&vnet))
+        .start()
+        .await
+        .expect_err("non-directory revocation_sets_dir must fail startup at Step 6");
+    assert!(
+        rev_err.to_string().contains("not-a-directory.json")
+            || rev_err.to_string().contains("revocation")
+            || rev_err.to_string().contains("I/O")
+    );
+
+    // 2. Fail at Step 10 (`bind_all_listeners`) when Unix socket path is a regular file
+    let occupied_sock = scratch.path().join("occupied.sock");
+    fs::write(&occupied_sock, b"regular-file").unwrap();
+    let fail_bind_opts = CliOptions::parse_from([
+        "matter-server",
+        "--storage-path",
+        storage_dir.to_str().unwrap(),
+        "--port",
+        "0",
+        "--listen-address",
+        occupied_sock.to_str().unwrap(),
+    ])
+    .expect("parse CLI options");
+
+    let bind_err = MatterServerBuilder::new(fail_bind_opts)
+        .with_virtual_network(Arc::clone(&vnet))
+        .start()
+        .await
+        .expect_err("occupied Unix socket path must fail startup");
+    assert!(bind_err.to_string().contains("already in use"));
+
+    // 3. Because startup failure cleanup shut down the previous MatterController and released
+    //    the RedbControllerStore lock, starting a valid server on the same `storage_dir` succeeds!
+    let valid_opts = CliOptions::parse_from([
+        "matter-server",
+        "--storage-path",
+        storage_dir.to_str().unwrap(),
+        "--port",
+        "0",
+        "--listen-address",
+        "127.0.0.1",
+        "--write-legacy-data",
+        "false",
+    ])
+    .expect("parse valid CLI options");
+    assert!(!valid_opts.write_legacy_data);
+
+    let recovered_server = MatterServerBuilder::new(valid_opts)
+        .with_virtual_network(vnet)
+        .start()
+        .await
+        .expect(
+            "server must start cleanly on same storage_path after prior startup failure cleanup",
+        );
+    assert!(recovered_server.legacy_data_writer().is_none());
+    recovered_server
+        .stop()
+        .await
+        .expect("stop recovered server");
 }

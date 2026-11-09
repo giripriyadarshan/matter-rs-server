@@ -22,8 +22,11 @@ pub const LEGACY_DEFAULT_FABRIC_LABEL: &str = "HomeAssistant";
 /// Default legacy single-fabric server storage identifier.
 pub const DEFAULT_SERVER_ID: &str = "server";
 
-/// Maximum UTF-8 byte length for a Matter `fabric_label` (32 bytes per Matter Spec).
-pub const MAX_FABRIC_LABEL_BYTES: usize = 32;
+/// Maximum UTF-8 character length for a Matter `fabric_label` (32 characters per Matter Spec and `ADR-0003`).
+pub const MAX_FABRIC_LABEL_CHARS: usize = 32;
+
+/// Legacy alias for [`MAX_FABRIC_LABEL_CHARS`].
+pub const MAX_FABRIC_LABEL_BYTES: usize = MAX_FABRIC_LABEL_CHARS;
 
 /// Maximum byte length for a Wi-Fi SSID per Matter Core Specification Section 11.8.
 pub const MAX_WIFI_SSID_BYTES: usize = 32;
@@ -89,21 +92,23 @@ pub enum ConfigStorageError {
     InvalidSnapshot(String),
 }
 
-/// Truncate a UTF-8 string to at most `max_bytes` bytes at a valid character boundary.
+/// Truncate a UTF-8 string to at most `max_chars` Unicode scalar values (`char`s).
 #[must_use]
-pub fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
-    if input.len() <= max_bytes {
-        return input;
+pub fn truncate_utf8_chars(input: &str, max_chars: usize) -> &str {
+    match input.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &input[..byte_idx],
+        None => input,
     }
-    let mut end = 0;
-    for (idx, ch) in input.char_indices() {
-        let next = idx + ch.len_utf8();
-        if next > max_bytes {
-            break;
-        }
-        end = next;
-    }
-    &input[..end]
+}
+
+/// Truncate a UTF-8 string to at most `max_chars` UTF-8 characters at a valid character boundary.
+#[must_use]
+pub fn truncate_utf8_bytes(input: &str, max_chars: usize) -> &str {
+    truncate_utf8_chars(input, max_chars)
+}
+
+fn is_valid_next_node_id_cursor(node_id: u64) -> bool {
+    is_valid_operational_node_id(node_id) || node_id == MAX_OPERATIONAL_NODE_ID.saturating_add(1)
 }
 
 fn is_reserved_credential_id(id: &str) -> bool {
@@ -719,13 +724,13 @@ impl ServerConfigRecord {
                 "fabric_label must not be empty".to_string(),
             ));
         }
-        if self.fabric_label.len() > MAX_FABRIC_LABEL_BYTES {
+        let label_char_count = self.fabric_label.chars().count();
+        if label_char_count > MAX_FABRIC_LABEL_CHARS {
             return Err(ConfigStorageError::InvalidFabricLabel(format!(
-                "fabric_label length {} exceeds maximum {MAX_FABRIC_LABEL_BYTES} UTF-8 bytes",
-                self.fabric_label.len()
+                "fabric_label length {label_char_count} exceeds maximum {MAX_FABRIC_LABEL_CHARS} UTF-8 characters",
             )));
         }
-        if !is_valid_operational_node_id(self.next_node_id) {
+        if !is_valid_next_node_id_cursor(self.next_node_id) {
             return Err(ConfigStorageError::InvalidNextNodeId(self.next_node_id));
         }
         if let Some(ref ssid) = self.wifi_ssid {
@@ -910,12 +915,14 @@ impl ConfigStorageSnapshot {
                 "ConfigStorageSnapshot server_id must not be empty".to_string(),
             ));
         }
-        if self.fabric_label.trim().is_empty() || self.fabric_label.len() > MAX_FABRIC_LABEL_BYTES {
+        if self.fabric_label.trim().is_empty()
+            || self.fabric_label.chars().count() > MAX_FABRIC_LABEL_CHARS
+        {
             return Err(ConfigStorageError::InvalidFabricLabel(
                 self.fabric_label.clone(),
             ));
         }
-        if !is_valid_operational_node_id(self.next_node_id) {
+        if !is_valid_next_node_id_cursor(self.next_node_id) {
             return Err(ConfigStorageError::InvalidNextNodeId(self.next_node_id));
         }
         if let Some(ref ssid) = self.wifi_ssid {
@@ -1421,13 +1428,16 @@ impl ConfigStorage {
     {
         let mut guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
         let mut candidate = guard.next_node_id.max(MIN_OPERATIONAL_NODE_ID);
-        while !is_valid_operational_node_id(candidate) || is_in_use(candidate) {
+        if !is_valid_operational_node_id(candidate) {
+            return Err(ConfigStorageError::NodeIdExhausted);
+        }
+        while is_in_use(candidate) {
             candidate = candidate
                 .checked_add(1)
                 .filter(|&id| is_valid_operational_node_id(id))
                 .ok_or(ConfigStorageError::NodeIdExhausted)?;
         }
-        guard.next_node_id = candidate.saturating_add(1).min(MAX_OPERATIONAL_NODE_ID);
+        guard.next_node_id = candidate.saturating_add(1);
         atomic_write_json(&self.config_path, &*guard)?;
         Ok(candidate)
     }

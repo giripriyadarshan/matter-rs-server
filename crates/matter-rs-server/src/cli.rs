@@ -221,6 +221,10 @@ const fn default_custom_cluster_poll_interval() -> u64 {
     DEFAULT_CUSTOM_CLUSTER_POLL_INTERVAL
 }
 
+const fn default_write_legacy_data() -> bool {
+    true
+}
+
 /// Raw serde carrier for [`CliOptions`] enforcing `#[serde(deny_unknown_fields)]`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -283,6 +287,8 @@ pub struct RawCliOptions {
     pub custom_cluster_poll_interval: u64,
     #[serde(default)]
     pub disable_auto_subscription: bool,
+    #[serde(default = "default_write_legacy_data")]
+    pub write_legacy_data: bool,
     #[serde(default)]
     pub deprecated_warnings: Vec<String>,
 }
@@ -349,6 +355,8 @@ pub struct CliOptions {
     pub custom_cluster_poll_interval: u64,
     /// Disable automatic node subscriptions and background polling (`--disable-auto-subscription` / `DISABLE_AUTO_SUBSCRIPTION`).
     pub disable_auto_subscription: bool,
+    /// Maintain backward-compatible `<compressed_fabric_id>.json` writes after legacy migration (`--write-legacy-data` / `WRITE_LEGACY_DATA`, default `true`).
+    pub write_legacy_data: bool,
     /// Recorded deprecation and flag precedence warnings emitted during CLI parsing.
     pub deprecated_warnings: Vec<String>,
 }
@@ -385,6 +393,7 @@ impl Default for CliOptions {
             thread_rest_probe_port: DEFAULT_THREAD_REST_PROBE_PORT,
             custom_cluster_poll_interval: DEFAULT_CUSTOM_CLUSTER_POLL_INTERVAL,
             disable_auto_subscription: false,
+            write_legacy_data: true,
             deprecated_warnings: Vec::new(),
         }
     }
@@ -424,6 +433,7 @@ impl TryFrom<RawCliOptions> for CliOptions {
             thread_rest_probe_port: raw.thread_rest_probe_port,
             custom_cluster_poll_interval: raw.custom_cluster_poll_interval,
             disable_auto_subscription: raw.disable_auto_subscription,
+            write_legacy_data: raw.write_legacy_data,
             deprecated_warnings: raw.deprecated_warnings,
         };
         options.validate()?;
@@ -463,12 +473,20 @@ impl From<CliOptions> for RawCliOptions {
             thread_rest_probe_port: options.thread_rest_probe_port,
             custom_cluster_poll_interval: options.custom_cluster_poll_interval,
             disable_auto_subscription: options.disable_auto_subscription,
+            write_legacy_data: options.write_legacy_data,
             deprecated_warnings: options.deprecated_warnings,
         }
     }
 }
 
 impl CliOptions {
+    /// Construct default [`CliOptions`] and validate all invariants.
+    pub fn try_new() -> Result<Self, CliError> {
+        let mut opts = Self::default();
+        opts.validate()?;
+        Ok(opts)
+    }
+
     /// Parse [`CliOptions`] from process CLI arguments (`std::env::args()`) and `std::env::vars()`.
     pub fn parse_env() -> Result<Self, CliError> {
         Self::parse_from_with_env(std::env::args(), std::env::vars())
@@ -548,7 +566,12 @@ impl CliOptions {
             options.port = parse_u16("PORT", val)?;
         }
         if let Some(val) = env_map.get("LISTEN_ADDRESS") {
-            options.listen_address = split_comma_list(val);
+            let parts = split_comma_list(val);
+            if parts.is_empty() {
+                options.listen_address = vec![val.clone()];
+            } else {
+                options.listen_address = parts;
+            }
         }
         if let Some(val) = env_map.get("PRIMARY_INTERFACE") {
             let trimmed = val.trim();
@@ -653,6 +676,9 @@ impl CliOptions {
         if let Some(val) = env_map.get("DISABLE_AUTO_SUBSCRIPTION") {
             options.disable_auto_subscription = parse_bool_str(val)?;
         }
+        if let Some(val) = env_map.get("WRITE_LEGACY_DATA") {
+            options.write_legacy_data = parse_bool_str(val)?;
+        }
 
         // Deprecated environment variables
         for (env_key, flag_name) in [
@@ -703,7 +729,12 @@ impl CliOptions {
                 "--listen-address" => {
                     let val = take_required_value(flag, inline_val, &raw_args, &mut idx)?;
                     let list = cli_listen_addresses.get_or_insert_with(Vec::new);
-                    list.extend(split_comma_list(&val));
+                    let parts = split_comma_list(&val);
+                    if parts.is_empty() {
+                        list.push(val);
+                    } else {
+                        list.extend(parts);
+                    }
                 }
                 "--primary-interface" => {
                     let val = take_required_value(flag, inline_val, &raw_args, &mut idx)?;
@@ -833,8 +864,12 @@ impl CliOptions {
                     let opt_val = take_optional_value(inline_val, &raw_args, &mut idx);
                     options.disable_auto_subscription = parse_bool_flag(opt_val.as_deref())?;
                 }
+                "--write-legacy-data" => {
+                    let opt_val = take_optional_value(inline_val, &raw_args, &mut idx);
+                    options.write_legacy_data = parse_bool_flag(opt_val.as_deref())?;
+                }
                 "--log-level-sdk" | "--paa-root-cert-dir" => {
-                    let _ = take_optional_value(inline_val, &raw_args, &mut idx);
+                    let _ignored = take_optional_value(inline_val, &raw_args, &mut idx);
                     let warning = format_deprecated_warning(flag);
                     eprintln!("{warning}");
                     options.deprecated_warnings.push(warning);
@@ -883,6 +918,14 @@ impl CliOptions {
 
     /// Validate all cross-field and range invariants on [`CliOptions`].
     pub fn validate(&mut self) -> Result<(), CliError> {
+        if self.storage_path.as_os_str().is_empty()
+            || self.storage_path.to_string_lossy().trim().is_empty()
+        {
+            return Err(CliError::InvalidValue {
+                flag: "--storage-path".to_string(),
+                reason: "storage_path must not be empty".to_string(),
+            });
+        }
         if self.vendor_id == 0 {
             return Err(CliError::InvalidValue {
                 flag: "--vendorid".to_string(),
@@ -928,6 +971,14 @@ impl CliOptions {
                 flag: "--log-file".to_string(),
                 reason: err.to_string(),
             })?;
+        }
+        for entry in &self.listen_address {
+            if !entry.split(',').any(|part| !part.trim().is_empty()) {
+                return Err(CliError::InvalidListenAddress {
+                    address: entry.clone(),
+                    reason: "listen address must not be empty".to_string(),
+                });
+            }
         }
         if let Some(label) = self.default_fabric_label.take() {
             self.default_fabric_label = normalize_fabric_label(&label);
@@ -1337,6 +1388,17 @@ pub fn resolve_listen_addresses<S: AsRef<str>>(
         }
     }
 
+    if !entries.is_empty() && out.is_empty() {
+        let first = entries
+            .first()
+            .map(|s| s.as_ref().to_string())
+            .unwrap_or_default();
+        return Err(CliError::InvalidListenAddress {
+            address: first,
+            reason: "listen address must not be empty".to_string(),
+        });
+    }
+
     Ok(out)
 }
 
@@ -1428,7 +1490,8 @@ fn try_parse_scoped_ipv6(
     ))))
 }
 
-/// Discover host network interfaces by combining `/proc/net/if_inet6`, `ip -o addr show`, and `/sys/class/net`.
+/// Discover host network interfaces by combining `/proc/net/if_inet6`, `ip -o addr show`, `/sys/class/net`,
+/// and a portable `ifconfig` fallback (for macOS/BSD or environments without `iproute2`).
 #[must_use]
 pub fn discover_host_network_interfaces() -> Vec<NetworkInterfaceInfo> {
     let mut map: BTreeMap<String, NetworkInterfaceInfo> = BTreeMap::new();
@@ -1457,6 +1520,18 @@ pub fn discover_host_network_interfaces() -> Vec<NetworkInterfaceInfo> {
 
     if let Ok(inet6_content) = fs::read_to_string("/proc/net/if_inet6") {
         merge_proc_if_inet6(&mut map, &inet6_content);
+    }
+
+    let has_addresses = map
+        .values()
+        .any(|iface| !iface.ipv4_addrs.is_empty() || !iface.ipv6_addrs.is_empty());
+    if map.is_empty() || !has_addresses {
+        if let Ok(output) = Command::new("ifconfig").output() {
+            if output.status.success() {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                merge_ifconfig_output(&mut map, &stdout);
+            }
+        }
     }
 
     map.into_values().collect()
@@ -1550,6 +1625,150 @@ pub fn merge_ip_o_addr_output(map: &mut BTreeMap<String, NetworkInterfaceInfo>, 
     }
 }
 
+/// Parse portable `ifconfig` output (macOS, BSD, and Linux net-tools) into `NetworkInterfaceInfo` entries.
+pub fn merge_ifconfig_output(map: &mut BTreeMap<String, NetworkInterfaceInfo>, content: &str) {
+    let mut current_ifname: Option<String> = None;
+    let mut next_ordinal_scope_id: u32 = u32::try_from(map.len()).unwrap_or(0).saturating_add(1);
+
+    for line in content.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let Some(&first) = tokens.first() else {
+            continue;
+        };
+
+        let starts_with_ws = line.chars().next().is_some_and(char::is_whitespace);
+        let is_body_keyword = matches!(
+            first,
+            "inet"
+                | "inet6"
+                | "ether"
+                | "lladdr"
+                | "options"
+                | "media:"
+                | "status:"
+                | "nd6"
+                | "RX"
+                | "TX"
+                | "UP"
+                | " collisions:"
+        ) || first.starts_with("options=");
+
+        if !starts_with_ws && !is_body_keyword {
+            let raw_name = first.trim_end_matches(':');
+            let ifname = raw_name.split('@').next().unwrap_or(raw_name);
+            if ifname.is_empty() {
+                continue;
+            }
+
+            let mut explicit_index: Option<u32> = None;
+            for pair in tokens.windows(2) {
+                if pair[0] == "index" {
+                    if let Ok(idx) = pair[1].parse::<u32>() {
+                        if idx > 0 {
+                            explicit_index = Some(idx);
+                        }
+                    }
+                }
+            }
+
+            let assigned_scope = explicit_index.unwrap_or_else(|| {
+                let id = next_ordinal_scope_id;
+                next_ordinal_scope_id = next_ordinal_scope_id.saturating_add(1);
+                id
+            });
+
+            let entry = map
+                .entry(ifname.to_string())
+                .or_insert_with(|| NetworkInterfaceInfo {
+                    name: ifname.to_string(),
+                    scope_id: assigned_scope,
+                    ipv4_addrs: Vec::new(),
+                    ipv6_addrs: Vec::new(),
+                });
+            if let Some(exp_idx) = explicit_index {
+                entry.scope_id = exp_idx;
+            } else if entry.scope_id == 0 {
+                entry.scope_id = assigned_scope;
+            }
+
+            current_ifname = Some(ifname.to_string());
+            continue;
+        }
+
+        let Some(ref ifname) = current_ifname else {
+            continue;
+        };
+        let family = first;
+
+        match family {
+            "inet" => {
+                let raw_ip_token = match tokens.get(1) {
+                    Some(&"addr:") => tokens.get(2).copied(),
+                    Some(tok) => Some(tok.strip_prefix("addr:").unwrap_or(tok)),
+                    None => None,
+                };
+                let Some(raw_ip_token) = raw_ip_token else {
+                    continue;
+                };
+                let ip_candidate = raw_ip_token.split('/').next().unwrap_or(raw_ip_token);
+                if let Ok(v4) = ip_candidate.parse::<Ipv4Addr>() {
+                    if let Some(entry) = map.get_mut(ifname) {
+                        if !entry.ipv4_addrs.contains(&v4) {
+                            entry.ipv4_addrs.push(v4);
+                        }
+                    }
+                }
+            }
+            "inet6" => {
+                let raw_ip_token = match tokens.get(1) {
+                    Some(&"addr:") => tokens.get(2).copied(),
+                    Some(tok) => Some(tok.strip_prefix("addr:").unwrap_or(tok)),
+                    None => None,
+                };
+                let Some(raw_ip_token) = raw_ip_token else {
+                    continue;
+                };
+                let without_cidr = raw_ip_token.split('/').next().unwrap_or(raw_ip_token);
+                let without_zone = without_cidr.split('%').next().unwrap_or(without_cidr);
+
+                let mut explicit_scope_id: Option<u32> = None;
+                for pair in tokens.windows(2) {
+                    if pair[0] == "scopeid" && !pair[1].contains('<') {
+                        let raw_scope = pair[1]
+                            .strip_prefix("0x")
+                            .or_else(|| pair[1].strip_prefix("0X"));
+                        let parsed_scope = match raw_scope {
+                            Some(hex_str) => u32::from_str_radix(hex_str, 16).ok(),
+                            None => pair[1].parse::<u32>().ok(),
+                        };
+                        if let Some(sid) = parsed_scope {
+                            if sid > 0 {
+                                explicit_scope_id = Some(sid);
+                            }
+                        }
+                    }
+                }
+
+                if let Ok(v6) = without_zone.parse::<Ipv6Addr>() {
+                    if let Some(entry) = map.get_mut(ifname) {
+                        if let Some(sid) = explicit_scope_id {
+                            entry.scope_id = sid;
+                        }
+                        if !entry.ipv6_addrs.contains(&v6) {
+                            entry.ipv6_addrs.push(v6);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn read_sysfs_ifindex(ifname: &str) -> Option<u32> {
     if ifname.contains('/') || ifname.contains('\0') || ifname == "." || ifname == ".." {
         return None;
@@ -1594,7 +1813,36 @@ pub fn prepare_unix_socket_path(path: impl AsRef<Path>) -> Result<(), CliError> 
 
     #[cfg(not(unix))]
     {
-        let _ = meta;
+        let _meta = meta;
         Err(CliError::UnixSocketInUse(path.to_path_buf()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_options_try_new_and_rejects_empty_or_whitespace_storage_path() {
+        let mut opts = CliOptions::try_new().unwrap_or_else(|e| panic!("try_new failed: {e}"));
+        assert!(!opts.storage_path.as_os_str().is_empty());
+
+        opts.storage_path = PathBuf::new();
+        assert_eq!(
+            opts.validate(),
+            Err(CliError::InvalidValue {
+                flag: "--storage-path".to_string(),
+                reason: "storage_path must not be empty".to_string(),
+            })
+        );
+
+        opts.storage_path = PathBuf::from("   ");
+        assert_eq!(
+            opts.validate(),
+            Err(CliError::InvalidValue {
+                flag: "--storage-path".to_string(),
+                reason: "storage_path must not be empty".to_string(),
+            })
+        );
     }
 }

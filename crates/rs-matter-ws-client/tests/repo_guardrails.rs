@@ -43,16 +43,33 @@ fn zero_em_or_en_dashes_across_repository() {
     collect_files(&root, &mut files);
     files.sort();
 
+    let binary_extensions = [
+        "png", "jpg", "jpeg", "gif", "ico", "webp", "woff", "woff2", "ttf", "otf", "ota", "bin",
+        "der", "redb", "db", "sqlite", "gz", "tar", "zip", "wasm", "pdf",
+    ];
+
     let mut violations = Vec::new();
     for file in files {
-        let Ok(content) = fs::read_to_string(&file) else {
+        let ext = file
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if binary_extensions.contains(&ext.as_str()) {
             continue;
-        };
+        }
+        let rel = file.strip_prefix(&root).unwrap_or(&file);
+        let content = fs::read_to_string(&file).unwrap_or_else(|err| {
+            panic!(
+                "non-binary repository file `{}` failed UTF-8 decoding: {err}",
+                rel.display()
+            )
+        });
         for (line_idx, line) in content.lines().enumerate() {
             if line.contains('\u{2014}') || line.contains('\u{2013}') {
                 violations.push(format!(
                     "{}:{}: found forbidden em/en dash",
-                    file.strip_prefix(&root).unwrap_or(&file).display(),
+                    rel.display(),
                     line_idx + 1
                 ));
             }
@@ -110,11 +127,15 @@ fn zero_panic_macros_unwrap_expect_or_unsafe_in_production_sources() {
     let forbidden_substrings = [
         ".unwrap()",
         ".expect(",
+        ".lock().unwrap()",
+        ".read().unwrap()",
+        ".write().unwrap()",
         "dbg!(",
         "todo!(",
         "unimplemented!(",
         "panic!(",
         "unreachable!(",
+        "let _ =",
     ];
     let forbidden_allow_lints = [
         "unsafe_code",
@@ -336,6 +357,8 @@ fn serde_boundary_and_layering_invariants_enforced() {
     let required_boundary_structs = [
         "ServerInfoMessage",
         "CommandMessage",
+        "SuccessResultMessage",
+        "ErrorResultMessage",
         "MatterNodeData",
         "BleHelloMessage",
         "OtaUploadTicket",
@@ -350,6 +373,7 @@ fn serde_boundary_and_layering_invariants_enforced() {
         "ConfigStorageSnapshot",
         "MatterServerSnapshot",
     ];
+    assert_eq!(required_boundary_structs.len(), 17);
 
     for struct_name in required_boundary_structs {
         let pub_struct_decl = format!("pub struct {struct_name}");
@@ -371,6 +395,30 @@ fn serde_boundary_and_layering_invariants_enforced() {
             "missing #[serde(try_from = \"Raw{struct_name}\")] + #[serde(deny_unknown_fields)] boundary struct for `{struct_name}`"
         );
     }
+
+    let has_attribute_path_serde = source_contents.iter().any(|(_, content)| {
+        let normalized = content.replace("\r\n", "\n");
+        normalized.contains(
+            "#[serde(try_from = \"RawAttributePath\", into = \"String\")]\npub struct AttributePath",
+        )
+    });
+    assert!(
+        has_attribute_path_serde,
+        "AttributePath must have #[serde(try_from = \"RawAttributePath\", into = \"String\")]"
+    );
+
+    let has_ble_btp_frame_validation = source_contents.iter().any(|(_, content)| {
+        let normalized = content.replace("\r\n", "\n");
+        normalized.contains("pub struct BleBtpFrame")
+            && normalized.contains("impl BleBtpFrame")
+            && normalized.contains("pub fn try_new")
+            && normalized.contains("pub fn decode")
+            && normalized.contains("pub fn validate")
+    });
+    assert!(
+        has_ble_btp_frame_validation,
+        "BleBtpFrame must define `pub fn try_new`, `pub fn decode`, and `pub fn validate`"
+    );
 
     let issues_dir = root
         .join(".scratch")

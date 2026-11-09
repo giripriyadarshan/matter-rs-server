@@ -77,6 +77,7 @@ use crate::config::{
     parse_thread_dataset_hex, truncate_utf8_bytes, ConfigStorage, ConfigStorageError,
     ConfigStorageSnapshot, LEGACY_DEFAULT_FABRIC_LABEL, MAX_FABRIC_LABEL_BYTES,
 };
+use crate::legacy::LegacyDataWriter;
 use crate::ota_upload::{
     MatterSoftwareVersion, OtaUploadError, OtaUploadRegistry, OtaUploadRegistrySnapshot,
 };
@@ -971,7 +972,7 @@ impl CameraDeviceIo for ControllerCameraDeviceIo {
         envelope: VideoAllocateEnvelope,
     ) -> BoxServiceFuture<'a, Result<u16, CameraStreamError>> {
         Box::pin(async move {
-            let _ = self.get_or_init_camera_state(node_id, endpoint_id).await?;
+            let _camera_state = self.get_or_init_camera_state(node_id, endpoint_id).await?;
             let raw_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
             let stream_id = u16::try_from(raw_id % 60_000).unwrap_or(1).max(1);
             let mut guard = self
@@ -1037,7 +1038,7 @@ impl CameraDeviceIo for ControllerCameraDeviceIo {
         envelope: AudioAllocateEnvelope,
     ) -> BoxServiceFuture<'a, Result<u16, CameraStreamError>> {
         Box::pin(async move {
-            let _ = self.get_or_init_camera_state(node_id, endpoint_id).await?;
+            let _camera_state = self.get_or_init_camera_state(node_id, endpoint_id).await?;
             let raw_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
             let stream_id = u16::try_from(raw_id % 60_000).unwrap_or(1).max(1);
             let mut guard = self
@@ -1098,7 +1099,7 @@ impl CameraDeviceIo for ControllerCameraDeviceIo {
         envelope: SnapshotAllocateEnvelope,
     ) -> BoxServiceFuture<'a, Result<u16, CameraStreamError>> {
         Box::pin(async move {
-            let _ = self.get_or_init_camera_state(node_id, endpoint_id).await?;
+            let _camera_state = self.get_or_init_camera_state(node_id, endpoint_id).await?;
             let raw_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
             let stream_id = u16::try_from(raw_id % 60_000).unwrap_or(1).max(1);
             let mut guard = self
@@ -1165,7 +1166,7 @@ impl CameraDeviceIo for ControllerCameraDeviceIo {
         requested_resolution: CameraResolution,
     ) -> BoxServiceFuture<'a, Result<CapturedSnapshotFrame, CameraStreamError>> {
         Box::pin(async move {
-            let _ = self.get_or_init_camera_state(node_id, endpoint_id).await?;
+            let _camera_state = self.get_or_init_camera_state(node_id, endpoint_id).await?;
             Ok(CapturedSnapshotFrame {
                 data: vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9],
                 image_codec: IMAGE_CODEC_JPEG,
@@ -1594,6 +1595,7 @@ pub struct WebSocketControllerHandler {
     camera_io: Arc<ControllerCameraDeviceIo>,
     camera_manager: CameraStreamSessionManager<ControllerCameraDeviceIo>,
     log_controller: Arc<dyn LogLevelController>,
+    legacy_data_writer: Mutex<Option<LegacyDataWriter>>,
     fabric_label_sem: Arc<Semaphore>,
     shutting_down: Arc<AtomicBool>,
     next_session_seq: Arc<AtomicU64>,
@@ -1694,6 +1696,7 @@ impl WebSocketControllerHandler {
             camera_io,
             camera_manager,
             log_controller: Arc::new(AtomicLogLevelController::default()),
+            legacy_data_writer: Mutex::new(None),
             fabric_label_sem: Arc::new(Semaphore::new(MAX_FABRIC_LABEL_CONCURRENCY)),
             shutting_down: Arc::new(AtomicBool::new(false)),
             next_session_seq: Arc::new(AtomicU64::new(1)),
@@ -1715,6 +1718,38 @@ impl WebSocketControllerHandler {
     /// Replace the [`LogLevelController`] used by `get_loglevel` and `set_loglevel`.
     pub fn set_log_level_controller(&mut self, controller: Arc<dyn LogLevelController>) {
         self.log_controller = controller;
+    }
+
+    /// Attach a [`LegacyDataWriter`] so node additions (`commission_with_code`,
+    /// `commission_on_network`, `set_node_id`) and removals (`remove_node`) are synchronized
+    /// back to `<storage_path>/<compressed_fabric_id>.json` (`ADR-0003`).
+    pub fn set_legacy_data_writer(&self, writer: LegacyDataWriter) {
+        *self
+            .legacy_data_writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(writer);
+    }
+
+    /// Return the attached [`LegacyDataWriter`], if any.
+    #[must_use]
+    pub fn legacy_data_writer(&self) -> Option<LegacyDataWriter> {
+        self.legacy_data_writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Record a commissioned `node_id` in [`ConfigStorage`] and queue its addition to the
+    /// attached [`LegacyDataWriter`], if present.
+    pub fn set_node_id(&self, node_id: u64) {
+        let next = node_id
+            .saturating_add(1)
+            .min(rs_matter_controller::domain::MAX_OPERATIONAL_NODE_ID);
+        self.config_storage.advance_next_node_id(next).ok();
+        if let Some(writer) = self.legacy_data_writer() {
+            let now_str = get_date_as_string(SystemTime::now());
+            writer.queue_addition(node_id, now_str);
+        }
     }
 
     /// Return a reference to the underlying [`MatterController`].
@@ -3562,6 +3597,9 @@ impl WebSocketControllerHandler {
                     if let Some(ref td_poller) = self.thread_details_poller {
                         td_poller.register_node(nid, &node_data.attributes);
                     }
+                    if let Some(writer) = self.legacy_data_writer() {
+                        writer.queue_addition(nid, node_data.date_commissioned.clone());
+                    }
                     if let Ok(ev) = EventMessage::node_added(&node_data) {
                         self.broadcast_event(&ev);
                     }
@@ -4030,6 +4068,10 @@ impl WebSocketControllerHandler {
             .await
             .map_err(ServerCommandError::from_controller_error)?;
 
+        if let Some(writer) = self.legacy_data_writer() {
+            writer.queue_removal(node_id);
+        }
+
         let ev = EventMessage::node_removed(node_id);
         self.broadcast_event(&ev);
         Ok(serde_json::Value::Null)
@@ -4252,7 +4294,7 @@ impl WebSocketControllerHandler {
         };
 
         if is_test_node_id(node_id) {
-            let _ = self.test_nodes.get_node(node_id)?;
+            let _test_node = self.test_nodes.get_node(node_id)?;
             return Ok(serde_json::json!({}));
         }
 
@@ -4685,7 +4727,7 @@ impl WebSocketControllerHandler {
                     "Group device_command must not specify timeouts",
                 ));
             }
-            let _ = self
+            let _encoded = self
                 .codec
                 .encode_command_request(cluster_id, command_name, &payload)?;
             return Ok(serde_json::Value::Null);
@@ -5170,7 +5212,7 @@ impl WebSocketControllerHandler {
         let node_id = Self::require_node_id(args)?;
 
         if is_test_node_id(node_id) {
-            let _ = self.test_nodes.get_node(node_id)?;
+            let _test_node = self.test_nodes.get_node(node_id)?;
             self.state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -5214,7 +5256,7 @@ impl WebSocketControllerHandler {
         let node_id = Self::require_node_id(args)?;
 
         if is_test_node_id(node_id) {
-            let _ = self.test_nodes.get_node(node_id)?;
+            let _test_node = self.test_nodes.get_node(node_id)?;
         } else {
             let exists = self
                 .controller
@@ -5780,7 +5822,7 @@ impl WebSocketControllerHandler {
     ) -> Result<serde_json::Value, ServerCommandError> {
         let node_id = Self::require_node_id(args)?;
         if is_test_node_id(node_id) {
-            let _ = self.test_nodes.get_node(node_id)?;
+            let _test_node = self.test_nodes.get_node(node_id)?;
             return Ok(serde_json::Value::Null);
         }
 
@@ -6184,7 +6226,7 @@ impl WebSocketControllerHandler {
         if let Ok(fab_snap) = self.controller.topology_snapshot().await {
             self.network_topology.update_fabric_snapshot(fab_snap);
         }
-        let _ = self.collect_all_nodes(false).await?;
+        let _nodes = self.collect_all_nodes(false).await?;
         self.network_topology
             .update_test_nodes(self.test_nodes.topology_records());
 

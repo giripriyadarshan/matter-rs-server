@@ -2493,6 +2493,21 @@ impl LegacyDataLoader {
         &self.storage_path
     }
 
+    /// Return `true` if `storage_path` contains legacy Python Matter Server (`chip.json`)
+    /// or `matterjs-server` (`<server_id>.json` / `server.json`) migration files.
+    #[must_use]
+    pub fn has_legacy_files(&self) -> bool {
+        if self.storage_path.join("chip.json").is_file()
+            || self.storage_path.join("server.json").is_file()
+        {
+            return true;
+        }
+        let server_id = ServerIdResolver::compute_server_id(self.fabric_id, self.vendor_id);
+        self.storage_path
+            .join(format!("{server_id}.json"))
+            .is_file()
+    }
+
     /// Parse `chip.json` in `storage_path` if present.
     pub fn load_chip_config(&self) -> Result<Option<ChipConfigData>, LegacyMigrationError> {
         let chip_path = self.storage_path.join("chip.json");
@@ -2841,28 +2856,35 @@ impl LegacyDataWriter {
     }
 
     fn enqueue_task(&self, task: LegacyWriteTask) {
-        let should_spawn = {
+        let runtime_handle = tokio::runtime::Handle::try_current().ok();
+        let handle = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.pending_tasks.push(task);
             if guard.timer_active {
-                false
-            } else {
+                None
+            } else if let Some(handle) = runtime_handle {
                 guard.timer_active = true;
-                true
+                Some(handle)
+            } else {
+                None
             }
         };
 
-        if should_spawn {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let writer = self.clone();
-                let delay = self.debounce_delay;
-                let join = handle.spawn(async move {
-                    tokio::time::sleep(delay).await;
-                    writer.apply_pending_tasks().ok();
-                });
-                let mut timer_guard = self.active_timer.lock().unwrap_or_else(|e| e.into_inner());
-                *timer_guard = Some(join);
-            }
+        if let Some(handle) = handle {
+            let writer = self.clone();
+            let delay = self.debounce_delay;
+            let join = handle.spawn(async move {
+                tokio::time::sleep(delay).await;
+                if let Err(err) = writer.apply_pending_tasks() {
+                    tracing::warn!(
+                        compressed_fabric_id = writer.compressed_fabric_id,
+                        error = %err,
+                        "failed to flush legacy server file in background debounce task"
+                    );
+                }
+            });
+            let mut timer_guard = self.active_timer.lock().unwrap_or_else(|e| e.into_inner());
+            *timer_guard = Some(join);
         }
     }
 
@@ -2889,8 +2911,36 @@ impl LegacyDataWriter {
             (drained, guard.loaded_from_main_file)
         };
 
+        if let Err(err) = self.write_tasks_to_disk(&tasks, loaded_from_main) {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut restored = tasks;
+            restored.append(&mut guard.pending_tasks);
+            guard.pending_tasks = restored;
+            return Err(err);
+        }
+
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.flush_count = guard.flush_count.saturating_add(1);
+        }
+        self.flush_notify.notify_waiters();
+        Ok(())
+    }
+
+    fn write_tasks_to_disk(
+        &self,
+        tasks: &[LegacyWriteTask],
+        loaded_from_main: bool,
+    ) -> Result<(), LegacyMigrationError> {
         let main_path = self.main_file_path();
         let backup_path = self.backup_file_path();
+
+        if fs::metadata(&main_path).is_ok_and(|m| m.is_dir()) {
+            return Err(LegacyMigrationError::Io(format!(
+                "legacy server file path `{}` is a directory",
+                main_path.display()
+            )));
+        }
 
         let loader = LegacyDataLoader::new(&self.storage_path, 0xFFF1, 1);
         let mut server_file =
@@ -2909,9 +2959,9 @@ impl LegacyDataWriter {
                     server_file.nodes.insert(
                         key,
                         LegacyNodeData {
-                            node_id,
+                            node_id: *node_id,
                             date_commissioned: date_commissioned.clone(),
-                            last_interview: date_commissioned,
+                            last_interview: date_commissioned.clone(),
                             interview_version: LEGACY_INTERVIEW_VERSION,
                             available: false,
                             is_aggregator_node: false,
@@ -2919,8 +2969,8 @@ impl LegacyDataWriter {
                             attribute_subscriptions: Vec::new(),
                         },
                     );
-                    if node_id > server_file.last_node_id {
-                        server_file.last_node_id = node_id;
+                    if *node_id > server_file.last_node_id {
+                        server_file.last_node_id = *node_id;
                     }
                 }
                 LegacyWriteTask::Remove { node_id } => {
@@ -2934,16 +2984,6 @@ impl LegacyDataWriter {
             fs::create_dir_all(parent).map_err(|e| LegacyMigrationError::Io(e.to_string()))?;
         }
 
-        // Rotate `<compressed_fabric_id>.json` -> `<compressed_fabric_id>.json.backup` only when
-        // the initial load succeeded from the main `.json` file (`loaded_from_main_file == true`).
-        if loaded_from_main && main_path.is_file() {
-            if backup_path.exists() {
-                fs::remove_file(&backup_path).ok();
-            }
-            fs::rename(&main_path, &backup_path)
-                .map_err(|e| LegacyMigrationError::Io(e.to_string()))?;
-        }
-
         let payload = serde_json::to_vec_pretty(&server_file)
             .map_err(|e| LegacyMigrationError::Codec(e.to_string()))?;
         let tmp_path = main_path.with_file_name(format!(".{}.json.tmp", self.compressed_fabric_id));
@@ -2954,13 +2994,67 @@ impl LegacyDataWriter {
         file.sync_all()
             .map_err(|e| LegacyMigrationError::Io(e.to_string()))?;
         drop(file);
-        fs::rename(&tmp_path, &main_path).map_err(|e| LegacyMigrationError::Io(e.to_string()))?;
 
-        {
-            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            guard.flush_count = guard.flush_count.saturating_add(1);
+        // Rotate `<compressed_fabric_id>.json` -> `<compressed_fabric_id>.json.backup` only when
+        // the initial load succeeded from the main `.json` file (`loaded_from_main_file == true`).
+        if loaded_from_main && main_path.is_file() {
+            if backup_path.exists() {
+                fs::remove_file(&backup_path).ok();
+            }
+            fs::rename(&main_path, &backup_path)
+                .map_err(|e| LegacyMigrationError::Io(e.to_string()))?;
         }
-        self.flush_notify.notify_waiters();
+
+        fs::rename(&tmp_path, &main_path).map_err(|e| LegacyMigrationError::Io(e.to_string()))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_data_writer_queue_outside_runtime_does_not_wedge_timer_active() {
+        let writer = LegacyDataWriter::new("unused-legacy-writer-path", 0x1234, false)
+            .with_debounce_delay(Duration::from_secs(3600));
+
+        writer.queue_addition(1, "2026-11-09T00:00:00Z");
+        writer.queue_removal(1);
+        assert_eq!(writer.pending_task_count(), 2);
+        assert!(
+            !writer
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .timer_active
+        );
+
+        let rt_res = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        assert!(rt_res.is_ok());
+        if let Ok(rt) = rt_res {
+            rt.block_on(async {
+                writer.queue_addition(2, "2026-11-09T00:00:01Z");
+                assert_eq!(writer.pending_task_count(), 3);
+                assert!(
+                    writer
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .timer_active
+                );
+                let timer_handle = writer
+                    .active_timer
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                assert!(timer_handle.is_some());
+                if let Some(handle) = timer_handle {
+                    handle.abort();
+                }
+            });
+        }
     }
 }
