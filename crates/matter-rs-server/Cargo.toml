@@ -1,0 +1,38 @@
+[package]
+name = "matter-rs-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Matter Controller Server daemon and CLI binary"
+
+[lints]
+workspace = true
+
+[lib]
+name = "matter_rs_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "matter-server"
+path = "src/main.rs"
+
+[[bin]]
+name = "matter-rs-server"
+path = "src/bin/matter-rs-server.rs"
+
+[dependencies]
+rs-matter-ws-client = { path = "../rs-matter-ws-client" }
+rs-matter-ws-controller = { path = "../rs-matter-ws-controller" }
+rs-matter-controller = { path = "../../../matter-rs/crates/rs-matter-controller" }
+base64 = "0.22"
+bytes = "1.11"
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["arbitrary_precision", "raw_value"] }
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.50", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "registry"] }

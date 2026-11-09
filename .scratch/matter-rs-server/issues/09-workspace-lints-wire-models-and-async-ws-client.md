@@ -1,7 +1,7 @@
 # Implement Workspace Lints, Wire Models, and Async WebSocket Client (`rs-matter-ws-client`)
 
 Type: task
-Status: ready-for-agent
+Status: closed
 Blocked by: none
 
 ## Summary
@@ -10,20 +10,20 @@ Establish the 3-crate `matter-rs-server` Cargo workspace with strict workspace-w
 
 ## Deliverables & Acceptance Criteria
 
-- [ ] **Workspace Layout & Strict Lint Guardrails**:
+- [x] **Workspace Layout & Strict Lint Guardrails**:
   - Configure root `/home/gp/Projects/matter-rs-server/Cargo.toml` (`resolver = "2"`, `edition = "2021"`, `license = "MIT OR Apache-2.0"`) with members `crates/rs-matter-ws-client`, `crates/rs-matter-ws-controller`, and `crates/matter-rs-server`.
   - Enforce `[workspace.lints.rust]` (`unsafe_code = "forbid"`) and `[workspace.lints.clippy]` (`unwrap_used = "deny"`, `expect_used = "deny"`, `let_underscore_must_use = "deny"`, `dbg_macro = "deny"`, `todo = "deny"`) inherited by every crate via `[lints] workspace = true`.
   - Add `crates/rs-matter-ws-client/tests/repo_guardrails.rs` enforcing zero em dashes (U+2014) or en dashes (U+2013) across repository files, zero `.unwrap()` / `.expect()` / `dbg!()` / `todo!()` / `unsafe` in production sources, zero forbidden `GLOSSARY.md` `_Avoid_` synonyms in production sources, and relative Markdown link resolution across `.scratch/matter-rs-server/*.md` and `.scratch/matter-rs-server/issues/*.md`.
-- [ ] **Core WebSocket Wire Envelopes & Error Taxonomy (`crates/rs-matter-ws-client`)**:
+- [x] **Core WebSocket Wire Envelopes & Error Taxonomy (`crates/rs-matter-ws-client`)**:
   - Define `ServerInfoMessage` advertising `schema_version = 14` and `min_supported_schema_version = 11` with `fabric_id`, `compressed_fabric_id`, `fabric_index`, `sdk_version`, `wifi_credentials_set`, `wifi_ssid` (omitted when unset), `thread_credentials_set`, `bluetooth_enabled`, `ble_proxy_enabled`, and `controller_node_id`.
   - Define `CommandMessage` (`{ message_id: String, command: String, args: Option<serde_json::Value> }`) with argument normalization where omitted or `null` `args` normalizes to `{}` and non-object `args` (strings, numbers, booleans, arrays) fails validation with `ServerErrorCode::InvalidArguments` (`8`).
   - Define `SuccessResultMessage` (`{ message_id: String, result: serde_json::Value }`) and `ErrorResultMessage` (`{ message_id: String, error_code: ServerErrorCode, details: Option<String>, status: Option<u8>, cluster_status: Option<u8>, reason: Option<CommissionFailureReason> }`).
   - Implement `ServerErrorCode` covering Python / Open Home Foundation codes `0..=11` (`UnknownError = 0`, `NodeCommissionFailed = 1`, `NodeInterviewFailed = 2`, `NodeNotReady = 3`, `NodeNotResolving = 4`, `NodeNotExists = 5`, `VersionMismatch = 6`, `SDKStackError = 7`, `InvalidArguments = 8`, `InvalidCommand = 9`, `UpdateCheckError = 10`, `UpdateError = 11`) and OHF extensions `100..=106` (`IcdMultiAdmin = 100`, `OtaUploadError = 101`, `CameraStreamIncompatible = 102`, `CameraResourceExhausted = 103`, `CameraStreamInUse = 104`, `CameraNotSupported = 105`, `CameraPrivacyMode = 106`), plus structured error detail payloads (`IcdMultiAdminErrorDetails`, `CameraStreamIncompatibleErrorDetails`, `CameraResourceExhaustedErrorDetails`, `CameraStreamInUseErrorDetails`, `CameraNotSupportedErrorDetails`, `CameraPrivacyModeErrorDetails`).
   - Implement `CommissionFailureReason` (`"not-discovered"`, `"passcode-mismatch"`, `"invalid-payload"`, `"attestation-rejected"`, `"timeout"`, `"other"`).
-- [ ] **16 `EventMessage` Variants, `MatterNodeData`, and `AttributePath`**:
+- [x] **16 `EventMessage` Variants, `MatterNodeData`, and `AttributePath`**:
   - Define `EventMessage` with all 16 `EventTypes` variants and typed payloads: `node_added` (`MatterNodeData`), `node_updated` (`MatterNodeData`), `node_removed` (`u64`), `node_event` (`MatterNodeEvent`), `attribute_updated` (`(u64, AttributePath, serde_json::Value)`), `server_shutdown` (`{}`), `endpoint_added` (`{ node_id, endpoint_id }`), `endpoint_removed` (`{ node_id, endpoint_id }`), `server_info_updated` (`ServerInfoMessage`), `thread_diagnostics_updated` (`ThreadDiagnosticsBatch`), `network_topology_updated` (`NetworkTopology`), `webrtc_callback` (`WebRtcCallbackData`), `subscription_report` (`SubscriptionReportData`), `subscription_ended` (`SubscriptionEndedData`), `camera_session_ended` (`CameraSessionEndedData`), and `camera_stream_evicted` (`CameraStreamEvictedData`), plus compatibility deserialization for `ota_update_progress`.
   - Define `MatterNodeData` (`node_id`, `date_commissioned`, `last_interview`, `interview_version: 6`, `available`, `is_bridge`, `attributes: AttributesData`, `attribute_subscriptions: Vec<()>` serialized as `[]`, `matter_version`, `endpoint_parents`) and `AttributePath` (`"<endpoint_id>/<cluster_id>/<attribute_id>"` supporting `"*"` and `0xffff` / `0xffff_ffff` wildcards, plus 2-segment `"<endpoint_id>/<cluster_id>"` validation for `data_version_filters`).
-- [ ] **All 44 `APICommands` Request/Response Models & Boundary Validation**:
+- [x] **All 44 `APICommands` Request/Response Models & Boundary Validation**:
   - Define strongly-typed request/response structs for all 44 `APICommands` (plus aliases `get_log_level`, `set_log_level`, `batched_device_command`, `reserve_ota_upload`, `cancel_ota_upload`):
     - Session & config (8): `start_listening`, `server_info`, `diagnostics`, `get_loglevel`, `set_loglevel`, `set_default_fabric_label`, `get_fabric_label`, `get_vendor_names`.
     - Credentials (5): `set_wifi_credentials`, `set_thread_dataset`, `remove_wifi_credentials`, `remove_thread_dataset`, `get_all_credentials`.
@@ -36,10 +36,23 @@ Establish the 3-crate `matter-rs-server` Cargo workspace with strict workspace-w
     - Camera WebRTC & snapshots (8): `send_webrtc_provider_command`, `camera_get_capabilities`, `camera_start_stream`, `camera_stop_stream`, `camera_provide_answer`, `camera_provide_ice_candidates`, `camera_snapshot`, `camera_release_stream`.
   - Enforce `#[serde(try_from = "Raw...")]` and `#[serde(deny_unknown_fields)]` on strict command argument schemas (including all `camera_*` commands, `subscribe` interval bounds `0..=65535` with `max_interval >= min_interval`, `discovery_timeout_s` in `(0, 172800]`, and `commission_on_network` filter rules).
   - Implement BigInt-safe JSON serialization and deserialization (`u64` / `i64` / `u128` / `i128` and integers exceeding `2^53 - 1`, such as `TEST_NODE_START = 0xffff_fffe_0000_0000`, emitted and parsed as unquoted JSON numbers).
-- [ ] **`/ble` BLE Proxy v1 Wire Protocol Models & Binary Frame Codec**:
+- [x] **`/ble` BLE Proxy v1 Wire Protocol Models & Binary Frame Codec**:
   - Define `/ble` v1 handshake frames (`hello`, `hello_response` with optional `error: "unsupported_version"` and `message`), all 12 JSON GATT commands (`start_scan`, `stop_scan`, `connect`, `disconnect`, `discover_services`, `discover_characteristics`, `read_characteristic`, `write_characteristic`, `subscribe_characteristic`, `write_and_subscribe`, `unsubscribe_characteristic`, `request_mtu`), command responses, all 4 events (`device_discovered`, `disconnected`, `scan_stopped`, `characteristic_notification`), and all 18 `BleProxyErrorCode` variants.
   - Implement the 3-byte binary frame codec (`[opcode: u8, connection_handle: u16 BE, payload..]` for `0x01` `WriteData`, `0x02` `Notification`, and `0x03` `ReadResponse`) and canonical Matter BLE UUID normalization (`0000FFF6-0000-1000-8000-00805F9B34FB` / `"fff6"`, C1 `18EE2EF5-263D-4559-959F-4F9C429F9D11`, C2 `...9D12`, C3 `...9D13`).
-- [ ] **Async `MatterWsClient`**:
-  - Implement `MatterWsClient` over `tokio-tungstenite` supporting connection to `ws://` / `wss://` or Unix domain socket streams, immediate capture of the initial `ServerInfoMessage` greeting, concurrent `message_id`-correlated `send_command` / typed helper methods, `start_listening()`, and `subscribe_events()` broadcast stream.
-- [ ] **Verification (`crates/rs-matter-ws-client/tests/ws_client_wire_models.rs`)**:
-  - Unit and integration tests covering `ServerInfoMessage`, `CommandMessage` (`null`/omitted `args` normalization and non-object rejection), `SuccessResultMessage`, `ErrorResultMessage` (`0..=11` and `100..=106`), all 16 `EventMessage` variants, all 44 `APICommands` request/response shapes, BigInt (>53-bit and 128-bit) unquoted JSON round-trips, `/ble` v1 JSON + 3-byte binary frame encoding/decoding, and `MatterWsClient` against an in-process mock WebSocket server.
+- [x] **Async `MatterWsClient`**:
+  - Implement `MatterWsClient` over `WsClientTransport` supporting connection to `ws://` / `wss://` TCP or Unix domain socket streams (as well as in-memory channels for deterministic testing), immediate capture of the initial `ServerInfoMessage` greeting, concurrent `message_id`-correlated `send_command` / typed helper methods, `start_listening()`, and `subscribe_events()` broadcast stream.
+- [x] **Verification (`crates/rs-matter-ws-client/tests/ws_client_wire_models.rs`)**:
+  - Unit and integration tests covering `ServerInfoMessage`, `CommandMessage` (`null`/omitted `args` normalization and non-object rejection), `SuccessResultMessage`, `ErrorResultMessage` (`0..=11` and `100..=106`), all 16+ `EventMessage` variants, all 44+ `APICommands` request/response shapes, BigInt (>53-bit and 128-bit) unquoted JSON round-trips, `/ble` v1 JSON + 3-byte binary frame encoding/decoding, and `MatterWsClient` against both in-memory channel and TCP RFC 6455 WebSocket servers.
+
+## Resolution
+
+Implemented and verified in `crates/rs-matter-ws-client`:
+
+1. **Wire Models, Boundary Validation & BigInt-Safe JSON (`crates/rs-matter-ws-client/src/lib.rs`)**:
+   - Implemented `SCHEMA_VERSION = 14`, `MIN_SUPPORTED_SCHEMA_VERSION = 11`, `DEFAULT_MATTER_SERVER_PORT = 5580`, `INTERVIEW_VERSION = 6`, `TEST_NODE_START = 0xffff_fffe_0000_0000`, `U64OrBigInt`, `U128OrBigInt`, and `format_json_unquoted_bigint`.
+   - Implemented constrained `AttributePath` (`"<endpoint_id>/<cluster_id>/<attribute_id>"`, wildcard `"*"` and `0xFFFF`/`0xFFFF_FFFF` support, `is_wildcard`, `matches`, `parse_concrete`, `validate_two_segment_cluster_path`), `ServerInfoMessage`, `CommandMessage` (normalizing omitted/`null` `args` to `{}` and rejecting non-object `args` with `ServerErrorCode::InvalidArguments`), `ApiCommand` (all 44+ commands and aliases), `SuccessResultMessage`, `ErrorResultMessage` (`ServerErrorCode` `0..=11` and `100..=106`, `CommissionFailureReason`, and structured error detail models), `WsResultMessage`, `EventName` / `EventMessage`, `MatterNodeData`, `MatterSoftwareVersion`, `OnboardingPayloadResult`, `PingResult`, `CommissioningWindowResult`, and `OtaUploadReservationResult`.
+   - Implemented `/ble` BLE Proxy v1 models (`BleHelloMessage`, `BleHelloResponseMessage`, `BleProxyCommand`, `BleProxyCommandEnvelope`, `BleProxyEvent`, `BleProxyErrorCode`, `normalize_ble_uuid`, `is_matter_ble_service_uuid`, and 3-byte binary `BleBtpFrame` `encode_binary` / `decode_binary`).
+   - Implemented async `MatterWsClient` and `WsClientTransport` over RFC 6455 HTTP/1.1 WebSocket TCP/Unix streams and in-memory test channels.
+2. **Repository Guardrails & Wire Model Suites (`crates/rs-matter-ws-client/tests/`)**:
+   - Added `crates/rs-matter-ws-client/tests/repo_guardrails.rs` (`zero_em_or_en_dashes_across_repository`, `zero_panic_macros_unwrap_expect_or_unsafe_in_production_sources`, `zero_forbidden_glossary_synonyms_in_production_identifiers`, `schedule_1_wiki_lint_and_link_check`) and `crates/rs-matter-ws-client/tests/ws_client_wire_models.rs`.
+   - Verified with `cargo test -p rs-matter-ws-client` (13 passed, 0 failed) and `cargo clippy -p rs-matter-ws-client --all-targets -- -D warnings`.

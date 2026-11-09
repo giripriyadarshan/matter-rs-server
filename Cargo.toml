@@ -1,0 +1,22 @@
+[workspace]
+members = [
+    "crates/rs-matter-ws-client",
+    "crates/rs-matter-ws-controller",
+    "crates/matter-rs-server",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+let_underscore_must_use = "deny"
+dbg_macro = "deny"
+todo = "deny"
