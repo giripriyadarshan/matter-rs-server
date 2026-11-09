@@ -3,33 +3,32 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write as _;
-use std::num::{NonZeroU64, NonZeroU8};
+use std::num::{NonZeroU8, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use rs_matter_controller::authority::{CertValidity, SelfManagedAuthority};
 use rs_matter_controller::domain::{
-    is_valid_operational_node_id, FabricIdentity, MAX_OPERATIONAL_NODE_ID,
+    FabricIdentity, MAX_OPERATIONAL_NODE_ID, is_valid_operational_node_id,
 };
 use rs_matter_controller::error::{AuthorityError, ControllerError, SealError, StorageError};
 use rs_matter_controller::rs_matter::cert::{
-    convert_x509_der_to_matter_tlv,
+    DecodedMatterCert, MAX_CERT_TLV_LEN, MatterCertSubject, convert_x509_der_to_matter_tlv,
     gen::{CertBuilder, MatterCertType},
-    DecodedMatterCert, MatterCertSubject, MAX_CERT_TLV_LEN,
 };
 use rs_matter_controller::rs_matter::crypto::{
-    compute_key_identifier, derive_compressed_fabric_id, public_key_from_secret, CanonPkcPublicKey,
-    CanonPkcPublicKeyRef, CanonPkcSecretKey, PKC_PRIVKEY_LEN, PKC_PUBKEY_LEN, PKC_SIGNATURE_LEN,
+    CanonPkcPublicKey, CanonPkcPublicKeyRef, CanonPkcSecretKey, PKC_PRIVKEY_LEN, PKC_PUBKEY_LEN,
+    PKC_SIGNATURE_LEN, compute_key_identifier, derive_compressed_fabric_id, public_key_from_secret,
 };
 use rs_matter_controller::rs_matter::onboard::{cac::Cac, noc::Noc};
 use rs_matter_controller::rs_matter::tlv::TlvValue;
 use rs_matter_controller::seal::{
-    SecretSeal, AAD_FABRIC_CAC, AAD_FABRIC_ICAC, AAD_FABRIC_IPK, AAD_FABRIC_NOC,
+    AAD_FABRIC_CAC, AAD_FABRIC_ICAC, AAD_FABRIC_IPK, AAD_FABRIC_NOC, SecretSeal,
 };
 use rs_matter_controller::store::{
     AttributeCachePersistencePolicy, AuthorityModeTag, CachedAttributeRecord,
@@ -37,8 +36,8 @@ use rs_matter_controller::store::{
     FabricMetadataRecord, NodeLifecycleState, PersistedBasicInfo, SemanticTag,
 };
 use rs_matter_controller::subscription::{
-    AttributeCache, OwnedTlv, DESCRIPTOR_ATTR_CLIENT_LIST, DESCRIPTOR_ATTR_DEVICE_TYPE_LIST,
-    DESCRIPTOR_ATTR_PARTS_LIST, DESCRIPTOR_ATTR_SERVER_LIST, DESCRIPTOR_CLUSTER_ID,
+    AttributeCache, DESCRIPTOR_ATTR_CLIENT_LIST, DESCRIPTOR_ATTR_DEVICE_TYPE_LIST,
+    DESCRIPTOR_ATTR_PARTS_LIST, DESCRIPTOR_ATTR_SERVER_LIST, DESCRIPTOR_CLUSTER_ID, OwnedTlv,
 };
 
 use crate::config::{ConfigStorage, ConfigStorageError, ServerIdResolver};

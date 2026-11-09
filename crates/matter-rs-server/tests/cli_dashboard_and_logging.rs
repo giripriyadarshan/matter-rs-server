@@ -8,24 +8,24 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use matter_rs_server::cli::{
+    BLE_PROXY_ADAPTER_MUTUAL_EXCLUSION_WARNING, CliError, CliOptions,
+    DCL_OFFLINE_SEED_CONFLICT_MSG, DEFAULT_CUSTOM_CLUSTER_POLL_INTERVAL, DEFAULT_FABRIC_ID,
+    DEFAULT_OTA_UPLOAD_MAX_IN_FLIGHT, DEFAULT_OTA_UPLOAD_MAX_SIZE_MB, DEFAULT_PORT,
+    DEFAULT_THREAD_REST_PROBE_PORT, DEFAULT_VENDOR_ID, ListenTarget,
+    MAX_DEFAULT_FABRIC_LABEL_CHARS, NetworkInterfaceInfo, ResolvedBindTarget,
     merge_ifconfig_output, merge_ip_o_addr_output, merge_proc_if_inet6, parse_bool_flag,
-    parse_bool_str, prepare_unix_socket_path, resolve_listen_addresses, CliError, CliOptions,
-    ListenTarget, NetworkInterfaceInfo, ResolvedBindTarget,
-    BLE_PROXY_ADAPTER_MUTUAL_EXCLUSION_WARNING, DCL_OFFLINE_SEED_CONFLICT_MSG,
-    DEFAULT_CUSTOM_CLUSTER_POLL_INTERVAL, DEFAULT_FABRIC_ID, DEFAULT_OTA_UPLOAD_MAX_IN_FLIGHT,
-    DEFAULT_OTA_UPLOAD_MAX_SIZE_MB, DEFAULT_PORT, DEFAULT_THREAD_REST_PROBE_PORT,
-    DEFAULT_VENDOR_ID, MAX_DEFAULT_FABRIC_LABEL_CHARS,
+    parse_bool_str, prepare_unix_socket_path, resolve_listen_addresses,
 };
 use matter_rs_server::dashboard::{
-    inject_production_mode_script, DashboardConfig, StaticFileHandler, EMBEDDED_APP_JS,
-    EMBEDDED_FAVICON_ICO, EMBEDDED_STYLES_CSS, PRODUCTION_MODE_SCRIPT,
-    UNCLAIMED_WEBSOCKET_UPGRADE_HTTP_RESPONSE,
+    DashboardConfig, EMBEDDED_APP_JS, EMBEDDED_FAVICON_ICO, EMBEDDED_STYLES_CSS,
+    PRODUCTION_MODE_SCRIPT, StaticFileHandler, UNCLAIMED_WEBSOCKET_UPGRADE_HTTP_RESPONSE,
+    inject_production_mode_script,
 };
 use matter_rs_server::logging::{
-    DynamicLogController, LogLevelValue, LoggingError, RotatingFileLogger, LOG_BACKUP_COUNT,
+    DynamicLogController, LOG_BACKUP_COUNT, LogLevelValue, LoggingError, RotatingFileLogger,
 };
 use matter_rs_server::server::{
-    load_or_create_default_aead_seal, DEFAULT_SEAL_KEY_FILE, DEFAULT_SEAL_KEY_ID,
+    DEFAULT_SEAL_KEY_FILE, DEFAULT_SEAL_KEY_ID, load_or_create_default_aead_seal,
 };
 use rs_matter_controller::seal::{SCHEME_CHACHA20_POLY1305_V1, SCHEME_PLAINTEXT_TEST_V1};
 
@@ -456,9 +456,11 @@ fn cli_deprecated_flags_and_conflict_validation() {
     assert!(ble_opts.ble_proxy);
     assert_eq!(ble_opts.bluetooth_adapter, None);
     assert!(ble_opts.bluetooth_enabled());
-    assert!(ble_opts
-        .deprecated_warnings
-        .contains(&BLE_PROXY_ADAPTER_MUTUAL_EXCLUSION_WARNING.to_string()));
+    assert!(
+        ble_opts
+            .deprecated_warnings
+            .contains(&BLE_PROXY_ADAPTER_MUTUAL_EXCLUSION_WARNING.to_string())
+    );
 
     // Bare --bluetooth-adapter on Linux without --ble-proxy fails, but on macOS/Windows resolves to Some(0)
     let linux_bt_err =

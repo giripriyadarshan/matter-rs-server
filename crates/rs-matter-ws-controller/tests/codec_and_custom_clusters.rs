@@ -3,38 +3,39 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, UNIX_EPOCH};
 
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde_json::json;
 
 use rs_matter_controller::clusters::EndpointTree;
 use rs_matter_controller::rs_matter::tlv::TlvValue;
 use rs_matter_controller::store::{DeviceTypeEntry, EndpointDescriptorRecord};
 use rs_matter_ws_controller::codec::{
-    canonical_key, compute_endpoint_parents, determine_matter_version,
+    ClusterCodecRegistry, ClusterCodecRegistrySnapshot, CodecError, FIELD_NAME_OVERRIDES,
+    GLOBAL_ATTR_CLUSTER_REVISION, GLOBAL_ATTR_FEATURE_MAP, MATTER_EPOCH_OFFSET_S,
+    MATTER_EPOCH_OFFSET_US, canonical_key, compute_endpoint_parents, determine_matter_version,
     expand_wildcard_attribute_path, expand_wildcard_attribute_paths, get_date_as_string,
-    is_bridge_node, matter_name_to_property_field, matter_name_to_wire_field, ClusterCodecRegistry,
-    ClusterCodecRegistrySnapshot, CodecError, FIELD_NAME_OVERRIDES, GLOBAL_ATTR_CLUSTER_REVISION,
-    GLOBAL_ATTR_FEATURE_MAP, MATTER_EPOCH_OFFSET_S, MATTER_EPOCH_OFFSET_US,
+    is_bridge_node, matter_name_to_property_field, matter_name_to_wire_field,
 };
 use rs_matter_ws_controller::custom_clusters::{
-    all_custom_cluster_schemas, custom_cluster_extensions, custom_cluster_schemas,
-    ClusterFieldSchema, ClusterFieldType, CustomAttributeDef, CustomClusterSchema,
-    CustomCommandDef, CustomEventDef, AQARA_AMBIENT_SENSING_CONFIGURATION_CLUSTER_ID,
-    AQARA_CUSTOM_CLUSTER_ID, AQARA_LED_STRIP_CLUSTER_ID, AQARA_OCCUPANT_LOCATION_CLUSTER_ID,
+    AQARA_AMBIENT_SENSING_CONFIGURATION_CLUSTER_ID, AQARA_CUSTOM_CLUSTER_ID,
+    AQARA_LED_STRIP_CLUSTER_ID, AQARA_OCCUPANT_LOCATION_CLUSTER_ID,
     AQARA_RADAR_SENSING_UNION_CLUSTER_ID, CAMERA_AV_STREAM_MANAGEMENT_CLUSTER_ID, CHIME_CLUSTER_ID,
-    DOOR_LOCK_CLUSTER_ID, DRAFT_ELECTRICAL_MEASUREMENT_CLUSTER_ID, EVE_ATTR_CURRENT,
-    EVE_ATTR_VOLTAGE, EVE_ATTR_WATT, EVE_ATTR_WATT_ACCUMULATED, EVE_CLUSTER_ID,
-    EVE_WEATHER_CLUSTER_ID, FAULT_INJECTION_CLUSTER_ID, HEIMAN_CLUSTER_ID, IKEA_CUSTOM_CLUSTER_ID,
-    IKEA_VALVE_CALIBRATION_CLUSTER_ID, INOVELLI_ALT_CLUSTER_ID, INOVELLI_CLUSTER_ID,
-    NEO_ALT_CLUSTER_ID, NEO_CLUSTER_ID, SAMPLE_MEI_CLUSTER_ID, TCL_ALT_CLUSTER_ID,
-    TCL_DEHUMIDIFIER_CLUSTER_ID, THIRD_REALITY_ALT_CLUSTER_ID, THIRD_REALITY_METERING_CLUSTER_ID,
+    ClusterFieldSchema, ClusterFieldType, CustomAttributeDef, CustomClusterSchema,
+    CustomCommandDef, CustomEventDef, DOOR_LOCK_CLUSTER_ID,
+    DRAFT_ELECTRICAL_MEASUREMENT_CLUSTER_ID, EVE_ATTR_CURRENT, EVE_ATTR_VOLTAGE, EVE_ATTR_WATT,
+    EVE_ATTR_WATT_ACCUMULATED, EVE_CLUSTER_ID, EVE_WEATHER_CLUSTER_ID, FAULT_INJECTION_CLUSTER_ID,
+    HEIMAN_CLUSTER_ID, IKEA_CUSTOM_CLUSTER_ID, IKEA_VALVE_CALIBRATION_CLUSTER_ID,
+    INOVELLI_ALT_CLUSTER_ID, INOVELLI_CLUSTER_ID, NEO_ALT_CLUSTER_ID, NEO_CLUSTER_ID,
+    SAMPLE_MEI_CLUSTER_ID, TCL_ALT_CLUSTER_ID, TCL_DEHUMIDIFIER_CLUSTER_ID,
+    THIRD_REALITY_ALT_CLUSTER_ID, THIRD_REALITY_METERING_CLUSTER_ID,
     THIRD_REALITY_RADAR_CLUSTER_ID, UNIT_TESTING_CLUSTER_ID, WAGO_ALT_CLUSTER_ID,
     WAGO_ATTR_BLIND_TYPE, WAGO_ATTR_MANUAL_MODE, WAGO_ATTR_SLAT_ROTATION_TIME,
     WAGO_ATTR_TRAVEL_TIME_DOWN, WAGO_ATTR_TRAVEL_TIME_UP, WAGO_CLUSTER_ID,
     WEBRTC_TRANSPORT_PROVIDER_CLUSTER_ID, WEBRTC_TRANSPORT_REQUESTOR_CLUSTER_ID,
     WINDOW_COVERING_CLUSTER_ID, YEELIGHT_BASIC_CLUSTER_ID, YEELIGHT_BASIC_CONFIG_CLUSTER_ID,
     YEELIGHT_CUBE_CONTROL_CLUSTER_ID, YEELIGHT_ENHANCED_COLOR_EFFECT_CONFIG_V2_CLUSTER_ID,
-    YEELIGHT_OVER_THE_AIR_CLUSTER_ID,
+    YEELIGHT_OVER_THE_AIR_CLUSTER_ID, all_custom_cluster_schemas, custom_cluster_extensions,
+    custom_cluster_schemas,
 };
 
 #[test]
@@ -112,9 +113,11 @@ fn registry_indexes_all_standard_and_custom_clusters() {
         assert_eq!(by_name.id, id);
         // Every cluster also exposes global attributes
         assert!(registry.attribute(id, GLOBAL_ATTR_FEATURE_MAP).is_some());
-        assert!(registry
-            .attribute(id, GLOBAL_ATTR_CLUSTER_REVISION)
-            .is_some());
+        assert!(
+            registry
+                .attribute(id, GLOBAL_ATTR_CLUSTER_REVISION)
+                .is_some()
+        );
     }
 
     // All custom vendor/draft clusters (canonical + alternative vendor cluster IDs)
@@ -173,9 +176,11 @@ fn registry_indexes_all_standard_and_custom_clusters() {
     }
 
     // Aqara DoorLock (0x0101) extension attributes
-    assert!(registry
-        .attribute(DOOR_LOCK_CLUSTER_ID, 0x115f_0001)
-        .is_some());
+    assert!(
+        registry
+            .attribute(DOOR_LOCK_CLUSTER_ID, 0x115f_0001)
+            .is_some()
+    );
     assert_eq!(custom_cluster_extensions().len(), 2);
     assert!(all_custom_cluster_schemas().len() >= 18);
 }

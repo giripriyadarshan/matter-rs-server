@@ -9,10 +9,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rs_matter_controller::clusters::{AttrId, ClusterId, CmdId, EndpointId};
-use rs_matter_controller::rs_matter::tlv::{decode_tlv, encode_tlv, TlvValue};
+use rs_matter_controller::rs_matter::tlv::{TlvValue, decode_tlv, encode_tlv};
 use rs_matter_controller::subscription::OwnedTlv;
 use rs_matter_controller::{ControllerError, MatterController, QueuedIcdCommand};
-use tokio::sync::{broadcast, Notify};
+use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
 
 /// Boxed async future alias used across background service traits.

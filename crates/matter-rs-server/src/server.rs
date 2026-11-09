@@ -28,8 +28,8 @@ use rs_matter_controller::store::{
 };
 use rs_matter_controller::virtual_net::VirtualFabricNetwork;
 use rs_matter_ws_client::{
-    rfc6455_sec_websocket_accept, ApiCommand, CommandMessage, ErrorResultMessage,
-    RawCommandMessage, ServerErrorCode, SuccessResultMessage, WsResultMessage,
+    ApiCommand, CommandMessage, ErrorResultMessage, RawCommandMessage, ServerErrorCode,
+    SuccessResultMessage, WsResultMessage, rfc6455_sec_websocket_accept,
 };
 use rs_matter_ws_controller::ble_proxy::{
     BleProxyConfig, BleProxyConnection, BleProxyError, BleProxyHandler, BleProxyHubSnapshot,
@@ -38,42 +38,41 @@ use rs_matter_ws_controller::ble_proxy::{
 use rs_matter_ws_controller::codec::get_date_as_string;
 use rs_matter_ws_controller::config::{ConfigStorage, ConfigStorageError, ServerIdResolver};
 use rs_matter_ws_controller::handler::{
-    LogLevelController, ServerCommandError, WebSocketControllerConfig, WebSocketControllerHandler,
-    WebSocketControllerSnapshot, DEFAULT_CASE_CONNECTION_TIMEOUT_MS,
-    DEFAULT_DISCOVERY_SCAN_TIMEOUT_MS,
+    DEFAULT_CASE_CONNECTION_TIMEOUT_MS, DEFAULT_DISCOVERY_SCAN_TIMEOUT_MS, LogLevelController,
+    ServerCommandError, WebSocketControllerConfig, WebSocketControllerHandler,
+    WebSocketControllerSnapshot,
 };
 use rs_matter_ws_controller::legacy::{
     LegacyDataLoader, LegacyDataWriter, LegacyMigrationError, LegacyMigrationReport,
 };
 use rs_matter_ws_controller::loaders::{
-    import_certificates_dir, import_ota_provider_dir, load_revocation_sets_dir,
     CertificateImportReport, OtaImportReport, RevocationLoadReport, StartupLoaderError,
+    import_certificates_dir, import_ota_provider_dir, load_revocation_sets_dir,
 };
 use rs_matter_ws_controller::ota_upload::{
-    OtaHttpUploadResponse, OtaUploadConfig, OtaUploadError, OtaUploadRegistry,
-    OtaUploadRegistrySnapshot, DEFAULT_OTA_UPLOAD_TTL_SECS,
+    DEFAULT_OTA_UPLOAD_TTL_SECS, OtaHttpUploadResponse, OtaUploadConfig, OtaUploadError,
+    OtaUploadRegistry, OtaUploadRegistrySnapshot,
 };
-use rs_matter_ws_controller::session::{WebSocketSession, WsOutboundFrame, CLOSE_CODE_GOING_AWAY};
+use rs_matter_ws_controller::session::{CLOSE_CODE_GOING_AWAY, WebSocketSession, WsOutboundFrame};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 #[cfg(unix)]
 use tokio::net::UnixListener;
-use tokio::sync::{watch, Mutex as AsyncMutex};
+use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio::task::JoinHandle;
 
-use crate::cli::{prepare_unix_socket_path, CliError, CliOptions, ResolvedBindTarget};
+use crate::cli::{CliError, CliOptions, ResolvedBindTarget, prepare_unix_socket_path};
 use crate::dashboard::{StaticFileHandler, UNCLAIMED_WEBSOCKET_UPGRADE_HTTP_RESPONSE};
 use crate::logging::{
-    DynamicLogController, LogLevelValue, LoggingError, RotatingFileLogger, LOG_ROTATION_INTERVAL,
+    DynamicLogController, LOG_ROTATION_INTERVAL, LogLevelValue, LoggingError, RotatingFileLogger,
 };
 
 /// Hard timeout (`30 seconds`) allowed for cleanup when `MatterServer::start` fails partway through.
 pub const SHUTDOWN_AFTER_START_FAILURE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Security warning logged when `--listen-address` is omitted and the server binds all interfaces.
-pub const ALL_INTERFACES_SECURITY_WARNING: &str =
-    "WebSocket server is listening on all network interfaces. Use --listen-address to restrict access. Ensure your environment (firewall, network) prevents unauthorized access.";
+pub const ALL_INTERFACES_SECURITY_WARNING: &str = "WebSocket server is listening on all network interfaces. Use --listen-address to restrict access. Ensure your environment (firewall, network) prevents unauthorized access.";
 
 /// Maximum HTTP request header size (`64 KiB`).
 pub const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
@@ -1523,7 +1522,7 @@ impl MatterServer {
     /// `SIGUSR2` is received without stopping the server.
     #[cfg(unix)]
     pub fn spawn_sigusr2_handler(self: &Arc<Self>) -> Result<JoinHandle<()>, ServerError> {
-        use tokio::signal::unix::{signal, SignalKind};
+        use tokio::signal::unix::{SignalKind, signal};
         let mut sigusr2 =
             signal(SignalKind::user_defined2()).map_err(|e| ServerError::Io(e.to_string()))?;
         let mut stop_rx = self.stop_tx.subscribe();

@@ -2,11 +2,11 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use tokio::sync::mpsc;
 
 use rs_matter_controller::btp::{
@@ -19,24 +19,24 @@ use rs_matter_controller::rs_matter::transport::network::{
     Address, BtAddr, NetworkReceive, NetworkSend,
 };
 use rs_matter_controller::store::{
-    compute_ota_digest, ControllerStore, FsOtaBlobStore, MemoryControllerStore, MemoryOtaBlobStore,
-    OtaBlobStore,
+    ControllerStore, FsOtaBlobStore, MemoryControllerStore, MemoryOtaBlobStore, OtaBlobStore,
+    compute_ota_digest,
 };
 use rs_matter_controller::virtual_net::{VirtualCommissionableDevice, VirtualFabricNetwork};
 
 use rs_matter_ws_controller::ble_proxy::{
+    BinaryFrameOpcode, BleBtpFrame, BleHelloMessage, BleProxyConfig, BleProxyErrorCode,
+    BleProxyHandler, BleProxyHubSnapshot, BleStartScanArgs, BleWsOutboundFrame,
+    CANONICAL_MATTER_C1_UUID, CANONICAL_MATTER_C2_UUID, CANONICAL_MATTER_C3_SPEC_UUID,
+    CANONICAL_MATTER_C3_UUID, CANONICAL_MATTER_SERVICE_UUID, CLOSE_CODE_EXPECTED_HELLO,
+    CLOSE_CODE_HANDSHAKE_TIMEOUT, CLOSE_CODE_UNSUPPORTED_VERSION, COMMAND_TIMEOUT,
+    HANDSHAKE_TIMEOUT, LIVENESS_TIMEOUT, OWNER_MAX_AGE, PING_INTERVAL, SCAN_CONNECT_WAIT,
     format_bt_addr, is_matter_c1_uuid, is_matter_c2_uuid, is_matter_c3_uuid,
-    is_matter_service_uuid, parse_bt_addr, to_canonical_uuid, BinaryFrameOpcode, BleBtpFrame,
-    BleHelloMessage, BleProxyConfig, BleProxyErrorCode, BleProxyHandler, BleProxyHubSnapshot,
-    BleStartScanArgs, BleWsOutboundFrame, CANONICAL_MATTER_C1_UUID, CANONICAL_MATTER_C2_UUID,
-    CANONICAL_MATTER_C3_SPEC_UUID, CANONICAL_MATTER_C3_UUID, CANONICAL_MATTER_SERVICE_UUID,
-    CLOSE_CODE_EXPECTED_HELLO, CLOSE_CODE_HANDSHAKE_TIMEOUT, CLOSE_CODE_UNSUPPORTED_VERSION,
-    COMMAND_TIMEOUT, HANDSHAKE_TIMEOUT, LIVENESS_TIMEOUT, OWNER_MAX_AGE, PING_INTERVAL,
-    SCAN_CONNECT_WAIT,
+    is_matter_service_uuid, parse_bt_addr, to_canonical_uuid,
 };
 use rs_matter_ws_controller::ota_upload::{
-    normalize_peer_ip, MatterSoftwareVersion, OtaUploadConfig, OtaUploadError, OtaUploadRegistry,
-    OtaUploadRegistrySnapshot, OtaUploadTicket, OTA_UPLOAD_ERROR_CODE,
+    MatterSoftwareVersion, OTA_UPLOAD_ERROR_CODE, OtaUploadConfig, OtaUploadError,
+    OtaUploadRegistry, OtaUploadRegistrySnapshot, OtaUploadTicket, normalize_peer_ip,
 };
 
 static NEXT_TEST_DIR_ID: AtomicU64 = AtomicU64::new(1);
@@ -681,10 +681,10 @@ fn ble_proxy_uuid_normalization_and_constrained_serde_models() {
     assert_eq!(format_bt_addr(addr), "AA:BB:CC:DD:EE:FF");
 
     // BleHelloMessage rejects unknown fields and invalid versions.
-    assert!(serde_json::from_str::<BleHelloMessage>(
-        r#"{"type":"hello","version":1,"extra":true}"#
-    )
-    .is_err());
+    assert!(
+        serde_json::from_str::<BleHelloMessage>(r#"{"type":"hello","version":1,"extra":true}"#)
+            .is_err()
+    );
     assert!(serde_json::from_str::<BleHelloMessage>(r#"{"type":"hello","version":2}"#).is_err());
     let valid_hello: BleHelloMessage =
         serde_json::from_str(r#"{"type":"hello","version":1}"#).expect("valid hello");
@@ -941,10 +941,12 @@ async fn ota_upload_registry_orphan_cleanup_symlink_rejection_and_all_http_statu
         .await;
     assert_eq!(resp_expired.status(), 400);
     assert_eq!(resp_expired.error_code(), Some(OTA_UPLOAD_ERROR_CODE));
-    assert!(resp_expired
-        .message()
-        .unwrap_or_default()
-        .contains("expired"));
+    assert!(
+        resp_expired
+            .message()
+            .unwrap_or_default()
+            .contains("expired")
+    );
     let _ = t_exp_2;
 
     // 7. Peer IP mismatch returns 400 Bad Request (`error_code: 101`) and consumes the single-use ticket
@@ -966,10 +968,12 @@ async fn ota_upload_registry_orphan_cleanup_symlink_rejection_and_all_http_statu
         .await;
     assert_eq!(resp_wrong_ip.status(), 400);
     assert_eq!(resp_wrong_ip.error_code(), Some(OTA_UPLOAD_ERROR_CODE));
-    assert!(resp_wrong_ip
-        .message()
-        .unwrap_or_default()
-        .contains("different peer IP"));
+    assert!(
+        resp_wrong_ip
+            .message()
+            .unwrap_or_default()
+            .contains("different peer IP")
+    );
     registry
         .cancel_ota_upload(ticket_ip.upload_id(), "192.168.10.25")
         .expect("cancel ticket_ip");
@@ -1026,10 +1030,12 @@ async fn ota_upload_registry_orphan_cleanup_symlink_rejection_and_all_http_statu
         )
         .await;
     assert_eq!(resp_stream_413.status(), 413);
-    assert!(!registry
-        .temp_dir()
-        .join(format!("{}.ota", ticket_stream_413.upload_id()))
-        .exists());
+    assert!(
+        !registry
+            .temp_dir()
+            .join(format!("{}.ota", ticket_stream_413.upload_id()))
+            .exists()
+    );
 
     // 9. Corrupt OTA image -> 400 Bad Request (`error_code: 101`) and staged file is removed.
     let ticket_corrupt = registry
@@ -1049,10 +1055,12 @@ async fn ota_upload_registry_orphan_cleanup_symlink_rejection_and_all_http_statu
         .await;
     assert_eq!(resp_corrupt.status(), 400);
     assert_eq!(resp_corrupt.error_code(), Some(OTA_UPLOAD_ERROR_CODE));
-    assert!(!registry
-        .temp_dir()
-        .join(format!("{}.ota", ticket_corrupt.upload_id()))
-        .exists());
+    assert!(
+        !registry
+            .temp_dir()
+            .join(format!("{}.ota", ticket_corrupt.upload_id()))
+            .exists()
+    );
 
     // 10. Valid Matter OTA image -> 200 OK with `MatterSoftwareVersion` (`update_source: "local"`),
     // committed into `OtaBlobStore` and `ControllerStore`, and staged file removed.
@@ -1086,10 +1094,12 @@ async fn ota_upload_registry_orphan_cleanup_symlink_rejection_and_all_http_statu
     assert_eq!(sw_ver.update_source, "local");
 
     // Staged file was removed after import.
-    assert!(!registry
-        .temp_dir()
-        .join(format!("{}.ota", ticket_ok.upload_id()))
-        .exists());
+    assert!(
+        !registry
+            .temp_dir()
+            .join(format!("{}.ota", ticket_ok.upload_id()))
+            .exists()
+    );
 
     // Verify blob and metadata record are committed in OtaBlobStore and ControllerStore.
     let stored_meta = controller_store
@@ -1134,8 +1144,8 @@ async fn ota_upload_registry_orphan_cleanup_symlink_rejection_and_all_http_statu
 }
 
 #[tokio::test]
-async fn ble_proxy_command_id_wrap_around_skips_in_flight_command_without_overwriting_pending_channel(
-) {
+async fn ble_proxy_command_id_wrap_around_skips_in_flight_command_without_overwriting_pending_channel()
+ {
     let handler = BleProxyHandler::new();
     let (conn, mut out) = handler.register_connection();
 

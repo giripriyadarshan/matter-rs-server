@@ -5,25 +5,24 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 
 use rs_matter_controller::controller::MatterController;
-use rs_matter_controller::dcl::{parse_colon_skid, DEFAULT_PAA_CACHE_TTL};
+use rs_matter_controller::dcl::{DEFAULT_PAA_CACHE_TTL, parse_colon_skid};
 use rs_matter_controller::error::{ControllerError, DclError, OtaError, StorageError};
 use rs_matter_controller::ota::OtaManager;
 use rs_matter_controller::rs_matter::attest::X509DaaCert;
 use rs_matter_controller::rs_matter::crypto::{
-    compute_key_identifier, CanonPkcPublicKeyRef, PKC_PUBKEY_LEN,
+    CanonPkcPublicKeyRef, PKC_PUBKEY_LEN, compute_key_identifier,
 };
 use rs_matter_controller::rs_matter::ota::{OtaDigestType, OtaImageHeader};
 use rs_matter_controller::store::{
-    compute_ota_digest, BoxFuture, ControllerStore, DclNetKind, DclRevocationRecord,
-    FsOtaBlobStore, MemoryControllerStore, MemoryOtaBlobStore, OtaBlobStore,
-    OtaImageMetadataRecord, OtaImageSource, PaaCertCacheRecord,
+    BoxFuture, ControllerStore, DclNetKind, DclRevocationRecord, FsOtaBlobStore,
+    MemoryControllerStore, MemoryOtaBlobStore, OtaBlobStore, OtaImageMetadataRecord,
+    OtaImageSource, PaaCertCacheRecord, compute_ota_digest,
 };
 
-const DEFAULT_SYNTHETIC_CRL_SIGNER_PEM: &str =
-    "-----BEGIN CERTIFICATE-----\nTUFUVEVSLVJFVk9DQVRJT04tU0VULVNJR05FUg==\n-----END CERTIFICATE-----\n";
+const DEFAULT_SYNTHETIC_CRL_SIGNER_PEM: &str = "-----BEGIN CERTIFICATE-----\nTUFUVEVSLVJFVk9DQVRJT04tU0VULVNJR05FUg==\n-----END CERTIFICATE-----\n";
 
 /// Typed errors returned by startup directory loaders (`load_revocation_sets_dir`,
 /// `import_certificates_dir`, and `import_ota_provider_dir`).

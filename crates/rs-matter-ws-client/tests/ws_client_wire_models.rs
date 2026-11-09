@@ -4,24 +4,24 @@ use std::collections::BTreeMap;
 use tokio::net::TcpListener;
 
 use rs_matter_ws_client::{
-    format_json_unquoted_bigint, is_matter_ble_service_uuid, json_number_from_u128,
-    normalize_ble_uuid, ApiCommand, AttributePath, AttributesData, BleBtpFrame, BleBtpOpcode,
-    BleDeviceDiscoveredData, BleHelloMessage, BleHelloResponseMessage, BleProxyCommand,
-    BleProxyCommandEnvelope, BleProxyCommandResult, BleProxyErrorCode, BleProxyEvent,
-    CameraAllocatedStreamSummary, CameraGetCapabilitiesArgs, CameraNotSupportedErrorDetails,
-    CameraPrivacyModeErrorDetails, CameraPrivacyModeKind, CameraProvideAnswerArgs,
-    CameraReleaseStreamArgs, CameraResourceExhaustedErrorDetails, CameraStreamBoundField,
-    CameraStreamBoundMismatch, CameraStreamInUseErrorDetails, CameraStreamIncompatibleErrorDetails,
+    ApiCommand, AttributePath, AttributesData, BleBtpFrame, BleBtpOpcode, BleDeviceDiscoveredData,
+    BleHelloMessage, BleHelloResponseMessage, BleProxyCommand, BleProxyCommandEnvelope,
+    BleProxyCommandResult, BleProxyErrorCode, BleProxyEvent, CameraAllocatedStreamSummary,
+    CameraGetCapabilitiesArgs, CameraNotSupportedErrorDetails, CameraPrivacyModeErrorDetails,
+    CameraPrivacyModeKind, CameraProvideAnswerArgs, CameraReleaseStreamArgs,
+    CameraResourceExhaustedErrorDetails, CameraStreamBoundField, CameraStreamBoundMismatch,
+    CameraStreamInUseErrorDetails, CameraStreamIncompatibleErrorDetails,
     CameraStreamIncompatibleReason, CameraStreamKind, CameraTrackKind, CommandMessage,
     CommissionFailureReason, CommissionOnNetworkArgs, CommissionWithCodeArgs,
-    CommissioningWindowResult, ErrorResultMessage, EventMessage, EventName,
-    IcdMultiAdminErrorDetails, MatterNodeData, MatterSoftwareVersion, MatterWsClient,
-    OnboardingPayloadResult, OnboardingQrPayloadEntry, OtaUploadReservationResult, PingResult,
-    ServerErrorCode, ServerInfoMessage, SubscribeCommandArgs, SuccessResultMessage, U128OrBigInt,
-    U64OrBigInt, UpdateSource, WsClientError, WsClientTransport, WsResultMessage,
-    DEFAULT_MATTER_SERVER_PORT, INTERVIEW_VERSION, MATTER_BLE_C1_UUID, MATTER_BLE_C2_UUID,
-    MATTER_BLE_C3_UUID, MATTER_BLE_SERVICE_UUID, MIN_SUPPORTED_SCHEMA_VERSION, SCHEMA_VERSION,
-    TEST_NODE_START,
+    CommissioningWindowResult, DEFAULT_MATTER_SERVER_PORT, ErrorResultMessage, EventMessage,
+    EventName, INTERVIEW_VERSION, IcdMultiAdminErrorDetails, MATTER_BLE_C1_UUID,
+    MATTER_BLE_C2_UUID, MATTER_BLE_C3_UUID, MATTER_BLE_SERVICE_UUID, MIN_SUPPORTED_SCHEMA_VERSION,
+    MatterNodeData, MatterSoftwareVersion, MatterWsClient, OnboardingPayloadResult,
+    OnboardingQrPayloadEntry, OtaUploadReservationResult, PingResult, SCHEMA_VERSION,
+    ServerErrorCode, ServerInfoMessage, SubscribeCommandArgs, SuccessResultMessage,
+    TEST_NODE_START, U64OrBigInt, U128OrBigInt, UpdateSource, WsClientError, WsClientTransport,
+    WsResultMessage, format_json_unquoted_bigint, is_matter_ble_service_uuid,
+    json_number_from_u128, normalize_ble_uuid,
 };
 
 fn sample_server_info() -> ServerInfoMessage {
@@ -598,11 +598,13 @@ fn event_messages_matter_node_data_and_command_validation_models() {
     }
 
     // Invalid attribute_updated tuple path rejected
-    assert!(EventMessage::try_new(
-        EventName::AttributeUpdated,
-        serde_json::json!([1, "*/6/0", true]),
-    )
-    .is_err());
+    assert!(
+        EventMessage::try_new(
+            EventName::AttributeUpdated,
+            serde_json::json!([1, "*/6/0", true]),
+        )
+        .is_err()
+    );
 
     // SubscribeCommandArgs boundary validation
     let valid_sub: SubscribeCommandArgs = serde_json::from_str(
@@ -614,52 +616,72 @@ fn event_messages_matter_node_data_and_command_validation_models() {
     assert!(valid_sub.fabric_filtered);
 
     // max_interval < min_interval rejected
-    assert!(serde_json::from_str::<SubscribeCommandArgs>(
-        r#"{"node_id":1,"attribute_paths":["1/6/0"],"min_interval":120,"max_interval":60}"#,
-    )
-    .is_err());
+    assert!(
+        serde_json::from_str::<SubscribeCommandArgs>(
+            r#"{"node_id":1,"attribute_paths":["1/6/0"],"min_interval":120,"max_interval":60}"#,
+        )
+        .is_err()
+    );
 
     // max_interval > 65535 rejected
-    assert!(serde_json::from_str::<SubscribeCommandArgs>(
-        r#"{"node_id":1,"attribute_paths":["1/6/0"],"min_interval":0,"max_interval":70000}"#,
-    )
-    .is_err());
+    assert!(
+        serde_json::from_str::<SubscribeCommandArgs>(
+            r#"{"node_id":1,"attribute_paths":["1/6/0"],"min_interval":0,"max_interval":70000}"#,
+        )
+        .is_err()
+    );
 
     // CommissionWithCodeArgs & CommissionOnNetworkArgs validation
-    assert!(serde_json::from_str::<CommissionWithCodeArgs>(
-        r#"{"code":"MT:Y.K9042C00KA0648G00","discovery_timeout_s":180}"#,
-    )
-    .is_ok());
-    assert!(serde_json::from_str::<CommissionWithCodeArgs>(
-        r#"{"code":"MT:Y.K9042C00KA0648G00","discovery_timeout_s":0}"#,
-    )
-    .is_err());
-    assert!(serde_json::from_str::<CommissionWithCodeArgs>(
-        r#"{"code":"MT:Y.K9042C00KA0648G00","discovery_timeout_s":200000}"#,
-    )
-    .is_err());
-    assert!(serde_json::from_str::<CommissionOnNetworkArgs>(
-        r#"{"setup_pin_code":20202021,"filter_type":2}"#,
-    )
-    .is_err());
-    assert!(serde_json::from_str::<CommissionOnNetworkArgs>(
-        r#"{"setup_pin_code":20202021,"filter_type":2,"filter":3840}"#,
-    )
-    .is_ok());
+    assert!(
+        serde_json::from_str::<CommissionWithCodeArgs>(
+            r#"{"code":"MT:Y.K9042C00KA0648G00","discovery_timeout_s":180}"#,
+        )
+        .is_ok()
+    );
+    assert!(
+        serde_json::from_str::<CommissionWithCodeArgs>(
+            r#"{"code":"MT:Y.K9042C00KA0648G00","discovery_timeout_s":0}"#,
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<CommissionWithCodeArgs>(
+            r#"{"code":"MT:Y.K9042C00KA0648G00","discovery_timeout_s":200000}"#,
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<CommissionOnNetworkArgs>(
+            r#"{"setup_pin_code":20202021,"filter_type":2}"#,
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<CommissionOnNetworkArgs>(
+            r#"{"setup_pin_code":20202021,"filter_type":2,"filter":3840}"#,
+        )
+        .is_ok()
+    );
 
     // Camera strict deny_unknown_fields validation
-    assert!(serde_json::from_str::<CameraGetCapabilitiesArgs>(
-        r#"{"node_id":1,"endpoint_id":1,"extra":1}"#,
-    )
-    .is_err());
-    assert!(serde_json::from_str::<CameraProvideAnswerArgs>(
-        r#"{"node_id":1,"endpoint_id":1,"webrtc_session_id":2,"sdp":"v=0"}"#,
-    )
-    .is_ok());
-    assert!(serde_json::from_str::<CameraReleaseStreamArgs>(
-        r#"{"node_id":1,"endpoint_id":1,"kind":"video","stream_id":1}"#,
-    )
-    .is_ok());
+    assert!(
+        serde_json::from_str::<CameraGetCapabilitiesArgs>(
+            r#"{"node_id":1,"endpoint_id":1,"extra":1}"#,
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<CameraProvideAnswerArgs>(
+            r#"{"node_id":1,"endpoint_id":1,"webrtc_session_id":2,"sdp":"v=0"}"#,
+        )
+        .is_ok()
+    );
+    assert!(
+        serde_json::from_str::<CameraReleaseStreamArgs>(
+            r#"{"node_id":1,"endpoint_id":1,"kind":"video","stream_id":1}"#,
+        )
+        .is_ok()
+    );
 
     // MatterSoftwareVersion, OnboardingPayloadResult, PingResult, CommissioningWindowResult, OtaUploadReservationResult
     let sw = MatterSoftwareVersion {

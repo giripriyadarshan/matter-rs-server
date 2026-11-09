@@ -16,7 +16,7 @@ use tokio::time::Instant;
 use rs_matter_controller::controller::MatterController;
 use rs_matter_controller::rs_matter::ota::{OtaDigestType, OtaImageHeader};
 use rs_matter_controller::store::{
-    compute_ota_digest, ControllerStore, OtaBlobStore, OtaImageMetadataRecord, OtaImageSource,
+    ControllerStore, OtaBlobStore, OtaImageMetadataRecord, OtaImageSource, compute_ota_digest,
 };
 
 /// Default maximum concurrent OTA upload reservations/streams (`--ota-upload-max-in-flight`, default `5`).

@@ -8,31 +8,33 @@ pub mod logging;
 pub mod server;
 
 pub use crate::cli::{
-    discover_host_network_interfaces, format_deprecated_warning, is_ipv6_link_local,
-    merge_ifconfig_output, merge_ip_o_addr_output, merge_proc_if_inet6, parse_bool_flag,
-    parse_bool_str, prepare_unix_socket_path, resolve_listen_addresses, CliError, CliOptions,
-    ListenTarget, NetworkInterfaceInfo, RawCliOptions, ResolvedBindTarget, BINARY_DESCRIPTION,
-    BINARY_NAME, BLE_PROXY_ADAPTER_MUTUAL_EXCLUSION_WARNING, BLUETOOTH_ADAPTER_ID_REQUIRED_MSG,
-    DCL_OFFLINE_SEED_CONFLICT_MSG, DEFAULT_CUSTOM_CLUSTER_POLL_INTERVAL, DEFAULT_FABRIC_ID,
-    DEFAULT_OTA_UPLOAD_MAX_IN_FLIGHT, DEFAULT_OTA_UPLOAD_MAX_SIZE_MB, DEFAULT_PORT,
-    DEFAULT_THREAD_REST_PROBE_PORT, DEFAULT_VENDOR_ID, MAX_CUSTOM_CLUSTER_POLL_INTERVAL,
-    MAX_DEFAULT_FABRIC_LABEL_CHARS, MIN_CUSTOM_CLUSTER_POLL_INTERVAL,
+    BINARY_DESCRIPTION, BINARY_NAME, BLE_PROXY_ADAPTER_MUTUAL_EXCLUSION_WARNING,
+    BLUETOOTH_ADAPTER_ID_REQUIRED_MSG, CliError, CliOptions, DCL_OFFLINE_SEED_CONFLICT_MSG,
+    DEFAULT_CUSTOM_CLUSTER_POLL_INTERVAL, DEFAULT_FABRIC_ID, DEFAULT_OTA_UPLOAD_MAX_IN_FLIGHT,
+    DEFAULT_OTA_UPLOAD_MAX_SIZE_MB, DEFAULT_PORT, DEFAULT_THREAD_REST_PROBE_PORT,
+    DEFAULT_VENDOR_ID, ListenTarget, MAX_CUSTOM_CLUSTER_POLL_INTERVAL,
+    MAX_DEFAULT_FABRIC_LABEL_CHARS, MIN_CUSTOM_CLUSTER_POLL_INTERVAL, NetworkInterfaceInfo,
+    RawCliOptions, ResolvedBindTarget, discover_host_network_interfaces, format_deprecated_warning,
+    is_ipv6_link_local, merge_ifconfig_output, merge_ip_o_addr_output, merge_proc_if_inet6,
+    parse_bool_flag, parse_bool_str, prepare_unix_socket_path, resolve_listen_addresses,
 };
 pub use crate::dashboard::{
-    content_type_for_path, inject_production_mode_script, DashboardConfig, DashboardResponse,
-    RawDashboardConfig, StaticFileHandler, EMBEDDED_APP_JS, EMBEDDED_FAVICON_ICO,
-    EMBEDDED_INDEX_HTML, EMBEDDED_STYLES_CSS, PRODUCTION_MODE_SCRIPT,
-    UNCLAIMED_WEBSOCKET_UPGRADE_HTTP_RESPONSE,
+    DashboardConfig, DashboardResponse, EMBEDDED_APP_JS, EMBEDDED_FAVICON_ICO, EMBEDDED_INDEX_HTML,
+    EMBEDDED_STYLES_CSS, PRODUCTION_MODE_SCRIPT, RawDashboardConfig, StaticFileHandler,
+    UNCLAIMED_WEBSOCKET_UPGRADE_HTTP_RESPONSE, content_type_for_path,
+    inject_production_mode_script,
 };
 pub use crate::logging::{
-    validate_log_file_path, DynamicLogController, IntoLogLevelUpdate, LogLevelValue, LoggingError,
-    MatterTracingLayer, RawLogLevelValue, RotatingFileLogger, RotatingFileWriter, ServerLogLevel,
-    SettableLogLevel, DEFAULT_LOG_LEVEL, LOG_BACKUP_COUNT, LOG_ROTATION_INTERVAL,
+    DEFAULT_LOG_LEVEL, DynamicLogController, IntoLogLevelUpdate, LOG_BACKUP_COUNT,
+    LOG_ROTATION_INTERVAL, LogLevelValue, LoggingError, MatterTracingLayer, RawLogLevelValue,
+    RotatingFileLogger, RotatingFileWriter, ServerLogLevel, SettableLogLevel,
+    validate_log_file_path,
 };
 pub use crate::server::{
-    HealthHandler, HealthStatusResponse, MatterServer, MatterServerBuilder, MatterServerSnapshot,
-    OtaUploadHandler, ServerError, WebServer, ALL_INTERFACES_SECURITY_WARNING,
-    DEFAULT_CONTROLLER_NODE_ID, MAX_HTTP_HEADER_BYTES, SHUTDOWN_AFTER_START_FAILURE_TIMEOUT,
+    ALL_INTERFACES_SECURITY_WARNING, DEFAULT_CONTROLLER_NODE_ID, HealthHandler,
+    HealthStatusResponse, MAX_HTTP_HEADER_BYTES, MatterServer, MatterServerBuilder,
+    MatterServerSnapshot, OtaUploadHandler, SHUTDOWN_AFTER_START_FAILURE_TIMEOUT, ServerError,
+    WebServer,
 };
 
 /// Parse [`CliOptions`] from process environment and arguments, start [`MatterServer`], install
@@ -93,7 +95,7 @@ pub async fn run_cli_daemon() -> Result<(), ServerError> {
 async fn wait_for_shutdown_signal() {
     #[cfg(unix)]
     {
-        use tokio::signal::unix::{signal, SignalKind};
+        use tokio::signal::unix::{SignalKind, signal};
         let mut sigint = signal(SignalKind::interrupt()).ok();
         let mut sigterm = signal(SignalKind::terminate()).ok();
 

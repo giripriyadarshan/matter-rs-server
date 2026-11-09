@@ -3,11 +3,11 @@
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 #[cfg(unix)]
@@ -25,13 +25,12 @@ use rs_matter_controller::domain::{Discriminator, Passcode};
 use rs_matter_controller::onboarding::OnboardingPayload;
 use rs_matter_controller::rs_matter::attest::X509DaaCert;
 use rs_matter_controller::rs_matter::cert::{
-    convert_matter_tlv_to_x509_der,
+    MAX_CERT_DER_LEN, convert_matter_tlv_to_x509_der,
     gen::{CertBuilder, MatterCertType},
-    MAX_CERT_DER_LEN,
 };
 use rs_matter_controller::rs_matter::crypto::{derive_compressed_fabric_id, generate_p256_keypair};
 use rs_matter_controller::rs_matter::ota::{OtaDigestType, OtaImageHeader};
-use rs_matter_controller::rs_matter::tlv::{encode_tlv, TlvValue};
+use rs_matter_controller::rs_matter::tlv::{TlvValue, encode_tlv};
 use rs_matter_controller::rs_matter::transport::network::BtAddr;
 use rs_matter_controller::seal::{SCHEME_CHACHA20_POLY1305_V1, SCHEME_PLAINTEXT_TEST_V1};
 use rs_matter_controller::store::compute_ota_digest;
@@ -39,10 +38,10 @@ use rs_matter_controller::virtual_net::{
     VirtualBorderRouter, VirtualCommissionableDevice, VirtualFabricNetwork,
 };
 use rs_matter_ws_client::{
-    rfc6455_sec_websocket_accept, ApiCommand, EventName, MatterWsClient, ServerErrorCode,
-    WsClientError, MIN_SUPPORTED_SCHEMA_VERSION, SCHEMA_VERSION, TEST_NODE_START,
+    ApiCommand, EventName, MIN_SUPPORTED_SCHEMA_VERSION, MatterWsClient, SCHEMA_VERSION,
+    ServerErrorCode, TEST_NODE_START, WsClientError, rfc6455_sec_websocket_accept,
 };
-use rs_matter_ws_controller::ble_proxy::{format_bt_addr, BinaryFrameOpcode, BleBtpFrame};
+use rs_matter_ws_controller::ble_proxy::{BinaryFrameOpcode, BleBtpFrame, format_bt_addr};
 use rs_matter_ws_controller::config::ServerConfigRecord;
 use rs_matter_ws_controller::legacy::LegacyServerFile;
 use rs_matter_ws_controller::ota_upload::{MatterSoftwareVersion, OTA_UPLOAD_ERROR_CODE};
@@ -492,18 +491,26 @@ async fn e2e_multi_listener_ws_greeting_health_dashboard_and_dynamic_logging() {
             "file_loglevel": "warning"
         })
     );
-    assert!(server
-        .log_controller()
-        .should_log_console(tracing::Level::DEBUG));
-    assert!(!server
-        .log_controller()
-        .should_log_file(tracing::Level::DEBUG));
-    assert!(!server
-        .log_controller()
-        .should_log_file(tracing::Level::INFO));
-    assert!(server
-        .log_controller()
-        .should_log_file(tracing::Level::WARN));
+    assert!(
+        server
+            .log_controller()
+            .should_log_console(tracing::Level::DEBUG)
+    );
+    assert!(
+        !server
+            .log_controller()
+            .should_log_file(tracing::Level::DEBUG)
+    );
+    assert!(
+        !server
+            .log_controller()
+            .should_log_file(tracing::Level::INFO)
+    );
+    assert!(
+        server
+            .log_controller()
+            .should_log_file(tracing::Level::WARN)
+    );
 
     tracing::debug!("e2e-trace-debug-suppressed-when-file-warn");
     tracing::info!("e2e-trace-info-suppressed-when-file-warn");
@@ -549,12 +556,16 @@ async fn e2e_multi_listener_ws_greeting_health_dashboard_and_dynamic_logging() {
             "file_loglevel": "debug"
         })
     );
-    assert!(!server
-        .log_controller()
-        .should_log_console(tracing::Level::INFO));
-    assert!(server
-        .log_controller()
-        .should_log_file(tracing::Level::DEBUG));
+    assert!(
+        !server
+            .log_controller()
+            .should_log_console(tracing::Level::INFO)
+    );
+    assert!(
+        server
+            .log_controller()
+            .should_log_file(tracing::Level::DEBUG)
+    );
 
     tracing::debug!("e2e-trace-debug-recorded-when-file-debug");
     tracing::info!("e2e-trace-info-recorded-when-file-debug");
@@ -836,21 +847,27 @@ async fn e2e_commissioning_attributes_commands_dedup_custom_clusters_and_test_no
     assert_eq!(tn_attrs["1/6/0"], serde_json::json!(true));
 
     // Also verify ClusterCodecRegistry custom cluster schema lookup on the server
-    assert!(server
-        .ws_controller()
-        .codec()
-        .cluster(0x130a_fc01)
-        .is_some());
-    assert!(server
-        .ws_controller()
-        .codec()
-        .cluster(0x122f_fc31)
-        .is_some());
-    assert!(server
-        .ws_controller()
-        .codec()
-        .cluster(0x1534_fc00)
-        .is_some());
+    assert!(
+        server
+            .ws_controller()
+            .codec()
+            .cluster(0x130a_fc01)
+            .is_some()
+    );
+    assert!(
+        server
+            .ws_controller()
+            .codec()
+            .cluster(0x122f_fc31)
+            .is_some()
+    );
+    assert!(
+        server
+            .ws_controller()
+            .codec()
+            .cluster(0x1534_fc00)
+            .is_some()
+    );
 
     // Verify Camera stream orchestration on the imported Test Node
     let cam_caps = client

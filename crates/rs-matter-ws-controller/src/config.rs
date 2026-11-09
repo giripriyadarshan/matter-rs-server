@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use rs_matter_controller::domain::{
-    is_valid_operational_node_id, MAX_OPERATIONAL_NODE_ID, MIN_OPERATIONAL_NODE_ID,
+    MAX_OPERATIONAL_NODE_ID, MIN_OPERATIONAL_NODE_ID, is_valid_operational_node_id,
 };
 use rs_matter_controller::error::SealError;
 use rs_matter_controller::seal::{PlaintextSeal, SealedSecret, SecretSeal};

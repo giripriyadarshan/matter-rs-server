@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -11,15 +11,16 @@ use rs_matter_controller::clusters::EndpointTree;
 use rs_matter_controller::rs_matter::tlv::TlvValue;
 use rs_matter_controller::subscription::OwnedTlv;
 use rs_matter_ws_client::{
-    json_number_from_i128, json_number_from_u128, AttributePath, AttributesData,
-    EndpointParentsData, ServerErrorCode,
+    AttributePath, AttributesData, EndpointParentsData, ServerErrorCode, json_number_from_i128,
+    json_number_from_u128,
 };
 
 use crate::custom_clusters::{
-    all_custom_cluster_schemas, camera_av_stream_management_cluster, chime_cluster,
-    custom_cluster_extensions, normalize_cluster_identifier, webrtc_transport_provider_cluster,
-    webrtc_transport_requestor_cluster, ClusterFieldSchema, ClusterFieldType, CustomAttributeDef,
-    CustomClusterSchema, CustomCommandDef, CustomEventDef,
+    ClusterFieldSchema, ClusterFieldType, CustomAttributeDef, CustomClusterSchema,
+    CustomCommandDef, CustomEventDef, all_custom_cluster_schemas,
+    camera_av_stream_management_cluster, chime_cluster, custom_cluster_extensions,
+    normalize_cluster_identifier, webrtc_transport_provider_cluster,
+    webrtc_transport_requestor_cluster,
 };
 
 /// Difference in seconds between Unix epoch (`1970-01-01T00:00:00Z`) and Matter epoch (`2000-01-01T00:00:00Z`).
@@ -176,7 +177,9 @@ pub enum CodecError {
     UnknownClusterName { cluster_name: String },
 
     /// Attribute ID is not registered on the given cluster.
-    #[error("unknown attribute {attribute_id} (0x{attribute_id:08x}) on cluster {cluster_id} (0x{cluster_id:08x})")]
+    #[error(
+        "unknown attribute {attribute_id} (0x{attribute_id:08x}) on cluster {cluster_id} (0x{cluster_id:08x})"
+    )]
     UnknownAttribute { cluster_id: u32, attribute_id: u32 },
 
     /// Command name is not registered on the given cluster.
@@ -187,11 +190,15 @@ pub enum CodecError {
     },
 
     /// Command ID is not registered on the given cluster.
-    #[error("unknown command ID {command_id} (0x{command_id:08x}) on cluster {cluster_id} (0x{cluster_id:08x})")]
+    #[error(
+        "unknown command ID {command_id} (0x{command_id:08x}) on cluster {cluster_id} (0x{cluster_id:08x})"
+    )]
     UnknownCommandId { cluster_id: u32, command_id: u32 },
 
     /// Event ID is not registered on the given cluster.
-    #[error("unknown event ID {event_id} (0x{event_id:08x}) on cluster {cluster_id} (0x{cluster_id:08x})")]
+    #[error(
+        "unknown event ID {event_id} (0x{event_id:08x}) on cluster {cluster_id} (0x{cluster_id:08x})"
+    )]
     UnknownEvent { cluster_id: u32, event_id: u32 },
 
     /// Attribute is read-only and cannot be written.

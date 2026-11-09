@@ -2,8 +2,8 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rs_matter_controller::authority::{
@@ -13,20 +13,21 @@ use rs_matter_controller::controller::{MatterController, MatterControllerBuilder
 use rs_matter_controller::domain::Passcode;
 use rs_matter_controller::rs_matter::ota::{OtaDigestType, OtaImageHeader};
 use rs_matter_controller::seal::{PlaintextSeal, SecretSeal};
-use rs_matter_controller::store::{compute_ota_digest, MemoryControllerStore, MemoryOtaBlobStore};
+use rs_matter_controller::store::{MemoryControllerStore, MemoryOtaBlobStore, compute_ota_digest};
 use rs_matter_controller::virtual_net::{VirtualCommissionableDevice, VirtualFabricNetwork};
 use rs_matter_ws_client::{
     ApiCommand, AttributePath, CommandMessage, CommissionFailureReason, EventMessage, EventName,
-    MatterNodeData, MatterNodeEvent, MatterWsClient, ServerErrorCode, ServerInfoMessage,
-    SubscriptionReportData, WsClientTransport, WsResultMessage, INTERVIEW_VERSION,
-    MIN_SUPPORTED_SCHEMA_VERSION, SCHEMA_VERSION, TEST_NODE_START,
+    INTERVIEW_VERSION, MIN_SUPPORTED_SCHEMA_VERSION, MatterNodeData, MatterNodeEvent,
+    MatterWsClient, SCHEMA_VERSION, ServerErrorCode, ServerInfoMessage, SubscriptionReportData,
+    TEST_NODE_START, WsClientTransport, WsResultMessage,
 };
 use rs_matter_ws_controller::{
-    build_device_command_dedup_key, compute_outbox_capacity, BackpressureMode, ConfigStorage,
-    OtaUploadConfig, OtaUploadRegistry, WebSocketControllerConfig, WebSocketControllerHandler,
-    WebSocketControllerSnapshot, WebSocketSession, WsOutboundFrame, CLOSE_CODE_STALL_OR_OVERFLOW,
-    DEFAULT_OUTBOX_CAPACITY, FLUSH_TIMEOUT_MS, HIGH_WATER_CEILING_BYTES, HIGH_WATER_FLOOR_BYTES,
-    MAX_UNANSWERED_PINGS, NODE_UPDATED_DEBOUNCE_MS, NODE_UPDATED_MAX_DEFERRAL_MS, PING_INTERVAL_MS,
+    BackpressureMode, CLOSE_CODE_STALL_OR_OVERFLOW, ConfigStorage, DEFAULT_OUTBOX_CAPACITY,
+    FLUSH_TIMEOUT_MS, HIGH_WATER_CEILING_BYTES, HIGH_WATER_FLOOR_BYTES, MAX_UNANSWERED_PINGS,
+    NODE_UPDATED_DEBOUNCE_MS, NODE_UPDATED_MAX_DEFERRAL_MS, OtaUploadConfig, OtaUploadRegistry,
+    PING_INTERVAL_MS, WebSocketControllerConfig, WebSocketControllerHandler,
+    WebSocketControllerSnapshot, WebSocketSession, WsOutboundFrame, build_device_command_dedup_key,
+    compute_outbox_capacity,
 };
 
 struct TempTestDir {
@@ -192,13 +193,17 @@ fn websocket_session_greeting_listening_gate_and_opt_in_filters() {
         serde_json::json!({"collected_at": 1, "nodes": [], "connections": []}),
     )
     .expect("topo event");
-    assert!(!session
-        .deliver_event(&topo_ev)
-        .expect("gated before opt-in"));
+    assert!(
+        !session
+            .deliver_event(&topo_ev)
+            .expect("gated before opt-in")
+    );
     session.set_network_topology_opt_in(true);
-    assert!(session
-        .deliver_event(&topo_ev)
-        .expect("delivered after opt-in"));
+    assert!(
+        session
+            .deliver_event(&topo_ev)
+            .expect("delivered after opt-in")
+    );
     let recv_topo: EventMessage =
         serde_json::from_str(&session.try_recv_text().expect("topo")).expect("parse");
     assert_eq!(recv_topo.event, EventName::NetworkTopologyUpdated);
@@ -1567,8 +1572,8 @@ async fn disable_auto_subscription_raw_subscribe_unsubscribe_and_session_disconn
 }
 
 #[test]
-fn endpoint_added_pre_flushes_node_updated_as_pinned_ordered_under_backpressure(
-) -> Result<(), Box<dyn std::error::Error>> {
+fn endpoint_added_pre_flushes_node_updated_as_pinned_ordered_under_backpressure()
+-> Result<(), Box<dyn std::error::Error>> {
     let clock = Arc::new(AtomicU64::new(50_000));
     let clock_clone = Arc::clone(&clock);
     let info = sample_server_info();
@@ -1693,9 +1698,9 @@ fn endpoint_added_pre_flushes_node_updated_as_pinned_ordered_under_backpressure(
 }
 
 #[test]
-fn subscription_ended_is_classified_and_delivered_as_reliable(
-) -> Result<(), Box<dyn std::error::Error>> {
-    use rs_matter_ws_controller::session::{classify_event, DeliveryClass};
+fn subscription_ended_is_classified_and_delivered_as_reliable()
+-> Result<(), Box<dyn std::error::Error>> {
+    use rs_matter_ws_controller::session::{DeliveryClass, classify_event};
 
     let sub_ended_ev = EventMessage::try_new(
         EventName::SubscriptionEnded,
@@ -1754,8 +1759,8 @@ fn subscription_ended_is_classified_and_delivered_as_reliable(
 }
 
 #[tokio::test]
-async fn in_flight_dedup_keys_redact_payload_with_sha256_digest(
-) -> Result<(), Box<dyn std::error::Error>> {
+async fn in_flight_dedup_keys_redact_payload_with_sha256_digest()
+-> Result<(), Box<dyn std::error::Error>> {
     let secret_pin = "super-secret-pin-987654321";
     let secret_wifi = "top-secret-wifi-passphrase";
     let payload_1 = serde_json::json!({

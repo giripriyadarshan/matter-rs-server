@@ -10,44 +10,45 @@ use rs_matter_controller::topology::{
     ThreadRadioLink, ThreadRoutingRole,
 };
 use rs_matter_ws_controller::camera::{
+    AUDIO_CODEC_OPUS, AllocatedAudioStream, AllocatedSnapshotStream, AllocatedVideoStream,
+    AudioAllocateEnvelope, CAMERA_AV_STREAM_MANAGEMENT_CLUSTER_ID, CameraDeviceIo,
+    CameraEndpointState, CameraEventNotification, CameraFeatures, CameraMicrophoneCapabilities,
+    CameraPrivacyState, CameraRateDistortionPoint, CameraResolution, CameraResolutionTarget,
+    CameraSessionEndedData, CameraSessionReference, CameraSnapshotCapability,
+    CameraSnapshotRequest, CameraStartStreamRequest, CameraStreamError, CameraStreamSessionManager,
+    CameraTrackOption, CameraVideoHints, CapturedSnapshotFrame, DeviceWebRtcSession,
+    ICE_CANDIDATES_BYTE_BUDGET, IM_STATUS_DYNAMIC_CONSTRAINT_ERROR, IM_STATUS_INVALID_IN_STATE,
+    IM_STATUS_NOT_FOUND, IM_STATUS_RESOURCE_EXHAUSTED, IMAGE_CODEC_JPEG, MAX_QUEUED_ICE_CANDIDATES,
+    STREAM_USAGE_LIVE_VIEW, STREAM_USAGE_RECORDING, SnapshotAllocateEnvelope, VIDEO_CODEC_H264,
+    VideoAllocateEnvelope, WebRtcCallbackData, WebRtcIceCandidate,
     answer_within_offered_directions, batch_ice_candidates, h264_profile_level_id_limits,
     h265_level_id_limits, parse_sdp_video_constraints, requested_snapshot_resolution,
-    without_talkback, AllocatedAudioStream, AllocatedSnapshotStream, AllocatedVideoStream,
-    AudioAllocateEnvelope, CameraDeviceIo, CameraEndpointState, CameraEventNotification,
-    CameraFeatures, CameraMicrophoneCapabilities, CameraPrivacyState, CameraRateDistortionPoint,
-    CameraResolution, CameraResolutionTarget, CameraSessionEndedData, CameraSessionReference,
-    CameraSnapshotCapability, CameraSnapshotRequest, CameraStartStreamRequest, CameraStreamError,
-    CameraStreamSessionManager, CameraTrackOption, CameraVideoHints, CapturedSnapshotFrame,
-    DeviceWebRtcSession, SnapshotAllocateEnvelope, VideoAllocateEnvelope, WebRtcCallbackData,
-    WebRtcIceCandidate, AUDIO_CODEC_OPUS, CAMERA_AV_STREAM_MANAGEMENT_CLUSTER_ID,
-    ICE_CANDIDATES_BYTE_BUDGET, IMAGE_CODEC_JPEG, IM_STATUS_DYNAMIC_CONSTRAINT_ERROR,
-    IM_STATUS_INVALID_IN_STATE, IM_STATUS_NOT_FOUND, IM_STATUS_RESOURCE_EXHAUSTED,
-    MAX_QUEUED_ICE_CANDIDATES, STREAM_USAGE_LIVE_VIEW, STREAM_USAGE_RECORDING, VIDEO_CODEC_H264,
+    without_talkback,
 };
 use rs_matter_ws_controller::services::{
+    AttributesData, BoxServiceFuture, CustomClusterPoller, DstOffsetEntry, EVE_ATTR_CURRENT,
+    EVE_ATTR_VOLTAGE, EVE_ATTR_WATT, EVE_ATTR_WATT_ACCUMULATED, EVE_CLUSTER_ID,
+    MATTER_EPOCH_OFFSET_US, NodeAttributeReader, NodeProcessor, NodeProcessorTask, ServiceError,
+    SetDstOffsetRequest, SetTimeZoneRequest, SetTimeZoneResponse, SetUtcTimeRequest, SyncTrigger,
+    TimeSyncConnector, TimeSyncInvokers, TimeSyncManager, TimeZonePlanLimits, VENDOR_ID_EVE,
     check_polled_attributes, effective_poll_interval, find_transition_instant_with,
     is_long_idle_time_capable, is_long_idle_time_device, next_offset_change_ms, push_node_time,
-    resync_delay, startup_delay, time_zone_plan, time_zone_plan_with, AttributesData,
-    BoxServiceFuture, CustomClusterPoller, DstOffsetEntry, NodeAttributeReader, NodeProcessor,
-    NodeProcessorTask, ServiceError, SetDstOffsetRequest, SetTimeZoneRequest, SetTimeZoneResponse,
-    SetUtcTimeRequest, SyncTrigger, TimeSyncConnector, TimeSyncInvokers, TimeSyncManager,
-    TimeZonePlanLimits, EVE_ATTR_CURRENT, EVE_ATTR_VOLTAGE, EVE_ATTR_WATT,
-    EVE_ATTR_WATT_ACCUMULATED, EVE_CLUSTER_ID, MATTER_EPOCH_OFFSET_US, VENDOR_ID_EVE,
+    resync_delay, startup_delay, time_zone_plan, time_zone_plan_with,
 };
 use rs_matter_ws_controller::test_nodes::{
-    is_test_node_id, TestBatchedCommandReq, TestNodeCommandHandler, TestNodeError, TestNodeEvent,
-    LEGACY_TEST_NODE_MIN, TEST_NODE_START,
+    LEGACY_TEST_NODE_MIN, TEST_NODE_START, TestBatchedCommandReq, TestNodeCommandHandler,
+    TestNodeError, TestNodeEvent, is_test_node_id,
 };
 use rs_matter_ws_controller::thread_diag::{
-    derive_xa_from_trel_instance, fetch_otbr_active_dataset, get_network_type_from_attributes,
-    hash_topology, probe_otbr_rest, rank_border_routers, serialize_batch,
-    sort_border_router_addresses, thread_detail_paths, BorderRouterMdnsAdvertisement,
-    BorderRouterRegistry, BorderRouterSource, DefaultThreadDiagnosticFetcher, DetectedNetworkType,
-    InMemoryThreadCredentialStore, NetworkTopologyService, OtbrDiagnosticsApi, OtbrKeyFormat,
+    BorderRouterMdnsAdvertisement, BorderRouterRegistry, BorderRouterSource,
+    DefaultThreadDiagnosticFetcher, DetectedNetworkType, InMemoryThreadCredentialStore,
+    NetworkTopologyService, OtbrDiagnosticsApi, OtbrKeyFormat, REGISTRY_MAX_ENTRIES,
     ThreadCredentialStore, ThreadDetailsPoller, ThreadDiagChildEntry, ThreadDiagMode,
     ThreadDiagUnknownTlv, ThreadDiagnosticsConfig, ThreadDiagnosticsPartialReason,
     ThreadDiagnosticsService, ThreadDiagnosticsTransportSource, TopologyNodeRecord,
-    REGISTRY_MAX_ENTRIES,
+    derive_xa_from_trel_instance, fetch_otbr_active_dataset, get_network_type_from_attributes,
+    hash_topology, probe_otbr_rest, rank_border_routers, serialize_batch,
+    sort_border_router_addresses, thread_detail_paths,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -787,10 +788,12 @@ async fn thread_diagnostics_service_probes_mock_otbr_8081_bootstraps_dataset_and
         Some("AABBCCDDEEFF0011".to_string())
     );
     assert!(wire.nodes[0].mode.is_some_and(|m| m.ftd));
-    assert!(wire.nodes[0]
-        .child_table
-        .as_ref()
-        .is_some_and(|ct| !ct[0].mode.ftd));
+    assert!(
+        wire.nodes[0]
+            .child_table
+            .as_ref()
+            .is_some_and(|ct| !ct[0].mode.ftd)
+    );
     assert_eq!(
         wire.nodes[0].unknown.as_ref().expect("unknown")[0].value,
         "ABCD"
@@ -1529,9 +1532,11 @@ async fn camera_capabilities_and_error_codes_102_to_106() {
         .await
         .expect_err("missing 0x0551 should return 105");
     assert_eq!(err_105.error_code(), 105);
-    assert!(err_105
-        .details_string()
-        .contains(&CAMERA_AV_STREAM_MANAGEMENT_CLUSTER_ID.to_string()));
+    assert!(
+        err_105
+            .details_string()
+            .contains(&CAMERA_AV_STREAM_MANAGEMENT_CLUSTER_ID.to_string())
+    );
 
     // Populate camera state
     *io.state.lock().unwrap_or_else(|e| e.into_inner()) = Some(sample_camera_state());
@@ -1565,9 +1570,11 @@ async fn camera_capabilities_and_error_codes_102_to_106() {
         .await
         .expect_err("privacy mode should return 106");
     assert_eq!(err_106.error_code(), 106);
-    assert!(err_106
-        .details_string()
-        .contains("soft_livestream_mode_enabled"));
+    assert!(
+        err_106
+            .details_string()
+            .contains("soft_livestream_mode_enabled")
+    );
     io.state
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1861,8 +1868,8 @@ async fn camera_start_stream_5_rung_ladder_eviction_and_talkback_sdp_rewriting()
 }
 
 #[tokio::test]
-async fn starting_session_signalling_holds_early_events_and_batches_64_ice_candidates_at_1104_bytes(
-) {
+async fn starting_session_signalling_holds_early_events_and_batches_64_ice_candidates_at_1104_bytes()
+ {
     let io = Arc::new(MockCameraIo::default());
     *io.state.lock().unwrap_or_else(|e| e.into_inner()) = Some(sample_camera_state());
     let mgr = CameraStreamSessionManager::new(Arc::clone(&io));

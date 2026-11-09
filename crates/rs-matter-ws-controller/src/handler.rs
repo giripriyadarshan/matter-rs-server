@@ -17,7 +17,7 @@ use rs_matter_controller::admin::{
     AclAuthMode, AclEntry, AclPrivilege, AclTarget, BindingTarget, DecommissionMode,
 };
 use rs_matter_controller::attestation::{
-    verify_device_attestation_with_report, AttestationInput, AttestationPolicy,
+    AttestationInput, AttestationPolicy, verify_device_attestation_with_report,
 };
 use rs_matter_controller::clusters::{AttrId, ClusterId, CmdId, EndpointId};
 use rs_matter_controller::commissioning::{CommissionOptions, NetworkCredentials};
@@ -29,9 +29,9 @@ use rs_matter_controller::error::{ControllerError, DiscoveryError, StorageError}
 use rs_matter_controller::onboarding::OnboardingPayload;
 use rs_matter_controller::ota::OtaAnnounceReason;
 use rs_matter_controller::rs_matter::attest::X509DaaCert;
-use rs_matter_controller::rs_matter::crypto::{compute_key_identifier, PKC_PUBKEY_LEN};
+use rs_matter_controller::rs_matter::crypto::{PKC_PUBKEY_LEN, compute_key_identifier};
 use rs_matter_controller::rs_matter::pairing::DiscoveryCapabilities;
-use rs_matter_controller::rs_matter::tlv::{encode_tlv, TlvValue};
+use rs_matter_controller::rs_matter::tlv::{TlvValue, encode_tlv};
 use rs_matter_controller::rs_matter::transport::network::mdns::CommissionableFilter;
 use rs_matter_controller::seal::aad_node_icd_key;
 use rs_matter_controller::store::{
@@ -45,37 +45,36 @@ use rs_matter_ws_client::{
     CameraReleaseStreamArgs, CameraStreamKind, CommandMessage, CommissionFailureReason,
     CommissionOnNetworkArgs, CommissionWithCodeArgs, CommissionableNodeData,
     CommissioningWindowResult, DataVersionFilterArg, DiagnosticsResult, EndpointEventData,
-    ErrorResultMessage, EventMessage, EventName, EventPathArg, IcdMultiAdminErrorDetails,
-    IcdStateData, LogLevelResponse, MatterFabricData, MatterNodeData, MatterNodeEvent,
-    OnboardingPayloadResult, OnboardingQrPayloadEntry, PingResult, RawCommandMessage,
-    ServerErrorCode, ServerInfoMessage, SubscribeCommandArgs, SubscriptionReportData,
-    SuccessResultMessage, ThreadCredentialSummary as WireThreadCredSummary,
-    WifiCredentialSummary as WireWifiCredSummary, WsClientError, WsResultMessage,
-    WsServerChannelEndpoint, INTERVIEW_VERSION, MIN_SUPPORTED_SCHEMA_VERSION, SCHEMA_VERSION,
+    ErrorResultMessage, EventMessage, EventName, EventPathArg, INTERVIEW_VERSION,
+    IcdMultiAdminErrorDetails, IcdStateData, LogLevelResponse, MIN_SUPPORTED_SCHEMA_VERSION,
+    MatterFabricData, MatterNodeData, MatterNodeEvent, OnboardingPayloadResult,
+    OnboardingQrPayloadEntry, PingResult, RawCommandMessage, SCHEMA_VERSION, ServerErrorCode,
+    ServerInfoMessage, SubscribeCommandArgs, SubscriptionReportData, SuccessResultMessage,
+    ThreadCredentialSummary as WireThreadCredSummary, WifiCredentialSummary as WireWifiCredSummary,
+    WsClientError, WsResultMessage, WsServerChannelEndpoint,
 };
 
 use crate::ble_proxy::{BleProxyHandler, BleProxyHubSnapshot};
 use crate::camera::{
-    canonical_key as camera_canonical_key, AllocatedAudioStream, AllocatedSnapshotStream,
-    AllocatedVideoStream, AudioAllocateEnvelope, CameraAudioHints, CameraDeviceIo,
-    CameraEndpointState, CameraEventNotification, CameraFeatures, CameraIceServer,
-    CameraMicrophoneCapabilities, CameraPrivacyState, CameraRateDistortionPoint, CameraResolution,
-    CameraResolutionTarget, CameraSessionReference, CameraSnapshotCapability,
-    CameraSnapshotRequest, CameraStartStreamRequest, CameraStreamError, CameraStreamSessionManager,
-    CameraTrackOption, CameraVideoHints, CapturedSnapshotFrame, DeviceWebRtcSession,
-    SnapshotAllocateEnvelope, VideoAllocateEnvelope, WebRtcIceCandidate,
-    CAMERA_AV_STREAM_MANAGEMENT_CLUSTER_ID, IMAGE_CODEC_JPEG, STREAM_USAGE_ANALYSIS,
-    STREAM_USAGE_LIVE_VIEW, STREAM_USAGE_RECORDING, VIDEO_CODEC_H264,
-    WEBRTC_TRANSPORT_PROVIDER_CLUSTER_ID,
+    AllocatedAudioStream, AllocatedSnapshotStream, AllocatedVideoStream, AudioAllocateEnvelope,
+    CAMERA_AV_STREAM_MANAGEMENT_CLUSTER_ID, CameraAudioHints, CameraDeviceIo, CameraEndpointState,
+    CameraEventNotification, CameraFeatures, CameraIceServer, CameraMicrophoneCapabilities,
+    CameraPrivacyState, CameraRateDistortionPoint, CameraResolution, CameraResolutionTarget,
+    CameraSessionReference, CameraSnapshotCapability, CameraSnapshotRequest,
+    CameraStartStreamRequest, CameraStreamError, CameraStreamSessionManager, CameraTrackOption,
+    CameraVideoHints, CapturedSnapshotFrame, DeviceWebRtcSession, IMAGE_CODEC_JPEG,
+    STREAM_USAGE_ANALYSIS, STREAM_USAGE_LIVE_VIEW, STREAM_USAGE_RECORDING,
+    SnapshotAllocateEnvelope, VIDEO_CODEC_H264, VideoAllocateEnvelope,
+    WEBRTC_TRANSPORT_PROVIDER_CLUSTER_ID, WebRtcIceCandidate,
+    canonical_key as camera_canonical_key,
 };
 use crate::codec::{
-    compute_endpoint_parents, decode_wire_octet_string, determine_matter_version,
-    get_date_as_string, is_bridge_node, ClusterCodecRegistry, ClusterCodecRegistrySnapshot,
-    CodecError,
+    ClusterCodecRegistry, ClusterCodecRegistrySnapshot, CodecError, compute_endpoint_parents,
+    decode_wire_octet_string, determine_matter_version, get_date_as_string, is_bridge_node,
 };
 use crate::config::{
-    parse_thread_dataset_hex, truncate_utf8_bytes, ConfigStorage, ConfigStorageError,
-    ConfigStorageSnapshot, LEGACY_DEFAULT_FABRIC_LABEL, MAX_FABRIC_LABEL_BYTES,
+    ConfigStorage, ConfigStorageError, ConfigStorageSnapshot, LEGACY_DEFAULT_FABRIC_LABEL,
+    MAX_FABRIC_LABEL_BYTES, parse_thread_dataset_hex, truncate_utf8_bytes,
 };
 use crate::legacy::{
     LegacyDataInjector, LegacyDataLoader, LegacyDataWriter, LegacyMigrationReport, LegacyServerFile,
@@ -84,24 +83,24 @@ use crate::ota_upload::{
     MatterSoftwareVersion, OtaUploadError, OtaUploadRegistry, OtaUploadRegistrySnapshot,
 };
 use crate::services::{
-    is_long_idle_time_capable, is_long_idle_time_device, json_as_u64, push_node_time,
     BoxServiceFuture, ControllerAttributeReader, ControllerNodeTimeInvokers, CustomClusterPoller,
     NodeProcessor, NodeProcessorSnapshot, NodeProcessorTask, ServiceError, TimeSyncConnector,
-    TimeSyncManager,
+    TimeSyncManager, is_long_idle_time_capable, is_long_idle_time_device, json_as_u64,
+    push_node_time,
 };
 use crate::session::{
-    build_device_command_dedup_key_with_timeouts, SessionError, WebSocketSession,
-    WebSocketSessionSnapshot, CLOSE_CODE_GOING_AWAY, CLOSE_CODE_NORMAL, DEFAULT_OUTBOX_CAPACITY,
+    CLOSE_CODE_GOING_AWAY, CLOSE_CODE_NORMAL, DEFAULT_OUTBOX_CAPACITY, SessionError,
+    WebSocketSession, WebSocketSessionSnapshot, build_device_command_dedup_key_with_timeouts,
 };
 use crate::test_nodes::{
-    is_test_node_id, TestAttributeWritePath, TestAttributeWriteStatus, TestBatchedCommandReq,
-    TestNodeCommandHandler, TestNodeData, TestNodeError, TestNodeEvent,
+    TestAttributeWritePath, TestAttributeWriteStatus, TestBatchedCommandReq,
+    TestNodeCommandHandler, TestNodeData, TestNodeError, TestNodeEvent, is_test_node_id,
 };
 use crate::thread_diag::{
-    is_link_local_address, serialize_batch, BorderRouterRegistry, DefaultThreadDiagnosticFetcher,
-    InMemoryThreadCredentialStore, NetworkTopologyService, ThreadCredentialStore,
-    ThreadDetailsPoller, ThreadDiagError, ThreadDiagnosticsConfig, ThreadDiagnosticsService,
-    TopologyNodeRecord,
+    BorderRouterRegistry, DefaultThreadDiagnosticFetcher, InMemoryThreadCredentialStore,
+    NetworkTopologyService, ThreadCredentialStore, ThreadDetailsPoller, ThreadDiagError,
+    ThreadDiagnosticsConfig, ThreadDiagnosticsService, TopologyNodeRecord, is_link_local_address,
+    serialize_batch,
 };
 
 /// Maximum Node ID allocation attempts (`5`) during `commission_with_code` / `commission_on_network`.

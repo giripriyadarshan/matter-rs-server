@@ -10,12 +10,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::sync::{watch, Notify};
+use tokio::sync::{Notify, watch};
 
 use rs_matter_ws_client::{
-    format_json_unquoted_bigint, AttributePath, ErrorResultMessage, EventMessage, EventName,
-    MatterNodeData, ServerErrorCode, ServerInfoMessage, SubscriptionEndedData,
-    SubscriptionReportData, SuccessResultMessage, WsResultMessage,
+    AttributePath, ErrorResultMessage, EventMessage, EventName, MatterNodeData, ServerErrorCode,
+    ServerInfoMessage, SubscriptionEndedData, SubscriptionReportData, SuccessResultMessage,
+    WsResultMessage, format_json_unquoted_bigint,
 };
 
 use crate::codec::canonical_key;
@@ -343,9 +343,7 @@ pub enum SessionError {
     FlushTimeout { session_id: String, timeout_ms: u64 },
 
     /// Keepalive ping timed out after unanswered pings (`1011`).
-    #[error(
-        "WebSocket session `{session_id}` timed out after {unanswered_pings} unanswered pings"
-    )]
+    #[error("WebSocket session `{session_id}` timed out after {unanswered_pings} unanswered pings")]
     PingTimeout {
         session_id: String,
         unanswered_pings: u32,

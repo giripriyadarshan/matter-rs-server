@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::broadcast;
 
-use crate::services::{json_as_u64, AttributesData};
+use crate::services::{AttributesData, json_as_u64};
 use crate::thread_diag::TopologyNodeRecord;
 
 /// Starting Node ID for synthetic Test Nodes imported via `import_test_node`

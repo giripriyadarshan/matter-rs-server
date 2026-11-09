@@ -9,12 +9,12 @@ use rs_matter_controller::topology::{
     FabricTopologySnapshot, ThreadLinkKind, ThreadRoutingRole as ControllerThreadRoutingRole,
 };
 use sha2::{Digest, Sha256};
-use tokio::sync::{broadcast, Semaphore};
+use tokio::sync::{Semaphore, broadcast};
 use tokio::task::JoinHandle;
 
 use crate::services::{
-    is_long_idle_time_device, json_as_u64, AttributesData, BoxServiceFuture, NodeAttributeReader,
-    NodeProcessor, NodeProcessorSnapshot, NodeProcessorTask, TIME_SYNC_STARTUP_BASE_DELAY,
+    AttributesData, BoxServiceFuture, NodeAttributeReader, NodeProcessor, NodeProcessorSnapshot,
+    NodeProcessorTask, TIME_SYNC_STARTUP_BASE_DELAY, is_long_idle_time_device, json_as_u64,
 };
 
 /// Maximum entries retained in [`BorderRouterRegistry`] (`256`).

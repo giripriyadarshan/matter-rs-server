@@ -9,7 +9,7 @@ use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
-use crate::logging::{validate_log_file_path, LogLevelValue};
+use crate::logging::{LogLevelValue, validate_log_file_path};
 
 /// Canonical binary name displayed in `--help` output.
 pub const BINARY_NAME: &str = "matter-server";
@@ -56,8 +56,7 @@ pub const BLE_PROXY_ADAPTER_MUTUAL_EXCLUSION_WARNING: &str =
     "--ble-proxy and --bluetooth-adapter are mutually exclusive. Using --ble-proxy.";
 
 /// Error message on Linux when `--bluetooth-adapter` is passed without an explicit HCI ID.
-pub const BLUETOOTH_ADAPTER_ID_REQUIRED_MSG: &str =
-    "--bluetooth-adapter needs the HCI ID of the adapter (e.g. 0 for hci0). Only Windows and macOS accept it without an ID";
+pub const BLUETOOTH_ADAPTER_ID_REQUIRED_MSG: &str = "--bluetooth-adapter needs the HCI ID of the adapter (e.g. 0 for hci0). Only Windows and macOS accept it without an ID";
 
 /// Typed errors returned by [`CliOptions`] parsing, validation, interface expansion, and Unix socket preparation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

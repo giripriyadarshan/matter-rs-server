@@ -15,10 +15,10 @@ use tracing::field::{Field, Visit};
 use tracing::metadata::LevelFilter;
 use tracing::subscriber::Interest;
 use tracing::{Event, Metadata, Subscriber};
+use tracing_subscriber::Registry;
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt as _};
 use tracing_subscriber::reload;
 use tracing_subscriber::util::SubscriberInitExt as _;
-use tracing_subscriber::Registry;
 
 /// Number of daily rotated log backup files retained on disk (`.1` through `.7`).
 pub const LOG_BACKUP_COUNT: usize = 7;

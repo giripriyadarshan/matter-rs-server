@@ -2,40 +2,40 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 
 use rs_matter_controller::authority::SelfManagedAuthority;
 use rs_matter_controller::dcl::format_colon_skid;
 use rs_matter_controller::rs_matter::attest::X509DaaCert;
 use rs_matter_controller::rs_matter::cert::{
-    convert_matter_tlv_to_x509_der,
+    CertRef, MAX_CERT_DER_LEN, convert_matter_tlv_to_x509_der,
     gen::{CertBuilder, MatterCertType},
-    CertRef, MAX_CERT_DER_LEN,
 };
 use rs_matter_controller::rs_matter::crypto::{
     compute_key_identifier, derive_compressed_fabric_id, generate_p256_keypair,
 };
 use rs_matter_controller::rs_matter::ota::{OtaDigestType, OtaImageHeader};
-use rs_matter_controller::rs_matter::tlv::{encode_tlv, TlvValue};
-use rs_matter_controller::seal::{AeadSecretSeal, SecretSeal, AAD_FABRIC_IPK};
+use rs_matter_controller::rs_matter::tlv::{TlvValue, encode_tlv};
+use rs_matter_controller::seal::{AAD_FABRIC_IPK, AeadSecretSeal, SecretSeal};
 use rs_matter_controller::store::{
-    compute_ota_digest, AttributeCachePersistencePolicy, ControllerStore, DclNetKind,
-    FsOtaBlobStore, MemoryControllerStore, OtaBlobStore, OtaImageSource,
+    AttributeCachePersistencePolicy, ControllerStore, DclNetKind, FsOtaBlobStore,
+    MemoryControllerStore, OtaBlobStore, OtaImageSource, compute_ota_digest,
 };
 use rs_matter_controller::subscription::{AttributeCache, DESCRIPTOR_CLUSTER_ID};
 
 use rs_matter_ws_controller::config::{
-    ConfigStorage, ConfigStorageError, ConfigStorageSnapshot, NamedCredentialEntry,
-    ServerConfigRecord, ServerIdResolver, DEFAULT_FABRIC_LABEL,
+    ConfigStorage, ConfigStorageError, ConfigStorageSnapshot, DEFAULT_FABRIC_LABEL,
+    NamedCredentialEntry, ServerConfigRecord, ServerIdResolver,
 };
 use rs_matter_ws_controller::handler::{WebSocketControllerConfig, WebSocketControllerHandler};
 use rs_matter_ws_controller::legacy::{
-    extract_most_common_fabric_label, parse_matter_or_der_cert, parse_p256_keypair, ChipConfigData,
-    LegacyDataInjector, LegacyDataLoader, LegacyDataWriter, LegacyServerFile, CHIP_DEFAULT_IPK,
+    CHIP_DEFAULT_IPK, ChipConfigData, LegacyDataInjector, LegacyDataLoader, LegacyDataWriter,
+    LegacyServerFile, extract_most_common_fabric_label, parse_matter_or_der_cert,
+    parse_p256_keypair,
 };
 use rs_matter_ws_controller::loaders::{
     import_certificates_dir, import_ota_provider_dir, load_revocation_sets_dir,
@@ -112,11 +112,12 @@ fn server_id_resolver_migrates_single_fabric_and_preserves_multi_or_mismatched()
     let resolved = ServerIdResolver::resolve(dir1.path(), 1, 0xFFF1, None).unwrap();
     assert_eq!(resolved, "server-1-fff1");
     assert!(!legacy_server_dir.exists());
-    assert!(dir1
-        .path()
-        .join("server-1-fff1")
-        .join("marker.txt")
-        .is_file());
+    assert!(
+        dir1.path()
+            .join("server-1-fff1")
+            .join("marker.txt")
+            .is_file()
+    );
 
     // Case 2: Mismatched fabric in `<storage_path>/server` directory is NOT renamed
     let dir2 = ScopedProjectTempDir::new("resolver-mismatch-dir");
@@ -187,9 +188,11 @@ fn config_storage_fabric_label_locking_node_id_and_credentials_lifecycle() {
     let reopened =
         ConfigStorage::open_with_seal(temp.path(), "server-1-fff1", seal.clone()).unwrap();
     assert!(reopened.fabric_label_locked());
-    assert!(!reopened
-        .apply_cli_default_fabric_label("DifferentCliDefault")
-        .unwrap());
+    assert!(
+        !reopened
+            .apply_cli_default_fabric_label("DifferentCliDefault")
+            .unwrap()
+    );
     assert_eq!(reopened.fabric_label(), "HomeAssistantMatterFabricLabelEx");
 
     // `set_default_fabric_label` updates the label even when locked
@@ -274,9 +277,11 @@ fn config_storage_fabric_label_locking_node_id_and_credentials_lifecycle() {
     );
 
     // Changing `"default"` SSID with empty `""` password fails
-    assert!(reopened
-        .set_wifi_credentials(Some("default"), "OtherWiFi", "")
-        .is_err());
+    assert!(
+        reopened
+            .set_wifi_credentials(Some("default"), "OtherWiFi", "")
+            .is_err()
+    );
 
     // Reserved IDs `"default"` and `"delete"` (case-insensitive) are rejected for named profiles
     for bad_id in [
@@ -360,14 +365,18 @@ fn config_storage_fabric_label_locking_node_id_and_credentials_lifecycle() {
     assert!(!snap_json.contains(dataset_hex));
 
     // Reject unknown fields on ServerConfigRecord, NamedCredentialEntry, and ConfigStorageSnapshot
-    assert!(serde_json::from_str::<ServerConfigRecord>(
-        r#"{"fabric_label":"Home","unknown_field":true}"#
-    )
-    .is_err());
-    assert!(serde_json::from_str::<NamedCredentialEntry>(
-        r#"{"id":"iot","ssid":"Net","credentials":"pw","extra":1}"#
-    )
-    .is_err());
+    assert!(
+        serde_json::from_str::<ServerConfigRecord>(
+            r#"{"fabric_label":"Home","unknown_field":true}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<NamedCredentialEntry>(
+            r#"{"id":"iot","ssid":"Net","credentials":"pw","extra":1}"#
+        )
+        .is_err()
+    );
     assert!(serde_json::from_str::<ConfigStorageSnapshot>(
         r#"{"server_id":"s","config_path":"/a","fabric_label":"Home","fabric_label_locked":false,"next_node_id":1,"wifi_credentials_set":false,"thread_credentials_set":false,"extra":1}"#
     )
@@ -996,12 +1005,16 @@ async fn matterjs_server_json_migration_cert_context_and_writer_backup_preservat
     let seal = Arc::new(AeadSecretSeal::try_from_random("mjs-seal").unwrap());
     let config_storage =
         ConfigStorage::open_with_seal(storage_dir, "server-1-fff1", seal.clone()).unwrap();
-    assert!(config_storage
-        .mark_peer_settings_repaired("server-1-fff1")
-        .unwrap());
-    assert!(!config_storage
-        .mark_peer_settings_repaired("server-1-fff1")
-        .unwrap());
+    assert!(
+        config_storage
+            .mark_peer_settings_repaired("server-1-fff1")
+            .unwrap()
+    );
+    assert!(
+        !config_storage
+            .mark_peer_settings_repaired("server-1-fff1")
+            .unwrap()
+    );
 
     let loader = LegacyDataLoader::new(storage_dir, 0xFFF1, 1);
     assert!(loader.has_legacy_files());
