@@ -109,4 +109,36 @@ Expose deterministic, non-mutating point-in-time diagnostic snapshots across all
 - **Single Highest Testing Seam (`MatterServer` + `MatterWsClient` + `VirtualFabricNetwork` In-Process Harness)**:
   - Integration tests must exercise observable external behavior through an in-process `MatterServer` bound to an ephemeral TCP port (`--port 0`) or temporary Unix domain socket (`--listen-address <temp_dir>/matter.sock`), backed by `rs-matter-controller`'s `VirtualFabricNetwork` (`VirtualCommissionableDevice`, `VirtualBorderRouter`), `MemoryControllerStore` / `RedbControllerStore`, and `FsOtaBlobStore`, and driven by `rs-matter-ws-client::MatterWsClient`, HTTP requests (`/health`, `/ota-upload/:ticket_id`, `/`), and a simulated `/ble` WebSocket **BLE Proxy** client.
   - Every test runs completely in-process with zero physical Matter hardware, root privileges, or external internet access.
-  - Keep repository guardrail tests (`tests/repo_guardrails.rs`) passing in `cargo test --workspace` to enforce zero em/en dashes, zero production `.unwrap()` / `.expect()` / `unsafe`, zero forbidden `GLOSSARY.md` synonyms, constrained `#[serde(try_from = "Raw...")]` + `#[serde(deny_unknown_fields)]` coverage, and Schedule 1 Wiki Lint & Link Check rules on `.scratch/wiki/*.md`.
+  - Keep repository guardrail tests (`tests/repo_guardrails.rs`) passing in `cargo test --workspace` to enforce zero em/en dashes, zero production `.unwrap()` / `.expect()` / `unsafe`, zero forbidden `GLOSSARY.md` synonyms, constrained `#[serde(try_from = "Raw...")]` + `#[serde(deny_unknown_fields)]` coverage, Schedule 1 Wiki Lint & Link Check rules on `.scratch/wiki/*.md`, and the Section 6 toolchain, edition, and MSRV invariants.
+
+## 6. Toolchain, Edition 2024, and MSRV
+
+- **Workspace Manifest as Single Source of Truth**:
+  - The root `Cargo.toml` is the only place that declares the dependency resolver, edition, and MSRV:
+    ```toml
+    [workspace]
+    resolver = "3"
+
+    [workspace.package]
+    edition = "2024"
+    rust-version = "1.92"
+    ```
+  - Every member crate (`rs-matter-ws-client`, `rs-matter-ws-controller`, and `matter-rs-server`) inherits the edition, MSRV, and workspace lints via `edition.workspace = true`, `rust-version.workspace = true`, and `[lints] workspace = true`, and declares no `edition` or `rust-version` of its own in any table. The guardrail test `workspace_toolchain_edition_and_msrv_invariants` in `crates/rs-matter-ws-client/tests/repo_guardrails.rs` enforces both rules across the root manifest and every `crates/*/Cargo.toml`, including that the root declares `resolver = "3"` and a non-empty `edition` and `rust-version` in `[workspace.package]` and nowhere else.
+- **MSRV and Edition Lockstep with Upstream `rs-matter-controller` (`ADR-0001` amendment of 2026-11-09)**:
+  - `edition` and `rust-version` always equal the values of the workspace that owns the `rs-matter-controller` path dependency (`/home/gp/Projects/matter-rs/Cargo.toml`: `edition = "2024"`, `rust-version = "1.92"`). Upstream's `rust-version` in turn matches `project-chip/rs-matter@14baec0`. The same guardrail test resolves the effective values of every `rs-matter-controller = { path = "..." }` dependency the way Cargo does (the package's own value, or the `[workspace.package]` value of the nearest `Cargo.toml` at or above it that declares `[workspace]`), fails while they differ from ours, and fails loudly when the path or either value cannot be resolved.
+  - A downstream crate cannot honestly declare a lower MSRV than its path dependency, and one shared edition keeps one set of language and formatting rules across both repositories.
+  - Raising either value is a deliberate change made after upstream moves: edit `[workspace.package]` (plus `rustfmt.toml` for an edition change), verify with `cargo +<msrv> check --workspace --all-targets --locked`, update the pins in this section, `AGENTS.md`, and `.scratch/matter-rs-server/spec.md` in the same commit, and record the change as a new dated amendment to `ADR-0001`.
+  - `clippy::incompatible_msrv` rejects std APIs newer than the declared MSRV (an error under `-D warnings`), and resolver `3` prefers MSRV-compatible dependency versions on `cargo update`. Neither catches newly stabilized language features or a dependency that still needs a newer compiler, so the verification gate below adds an explicit MSRV check.
+- **Edition 2024 Language Rules**:
+  - Prefer let chains over nested `if` blocks (`if let Some(x) = a && cond { .. }`); `clippy::collapsible_if` enforces this under edition 2024.
+  - Edition 2024 drops `if let` scrutinee temporaries before the `else` block and tail-expression temporaries before the block's locals. When a lock guard or borrow must outlive a branch, bind it with `let` first instead of relying on one created in an `if let` scrutinee to survive into `else`.
+  - `gen` is a reserved keyword, so name identifiers descriptively (for example `generator`) and never `gen` or `r#gen`. The only exception is importing upstream's `rs_matter_controller::rs_matter::cert::r#gen` (`CertBuilder`, `MatterCertType`): upstream dictates that path, and Section 3 forbids modifying upstream to rename it. The guardrail test scans `crates/**/*.rs` and accepts `r#gen` only as part of `cert::r#gen`, written directly or as an item of a `cert::{ .. }` import group.
+  - `macro_rules!` fragments use plain `expr` (edition 2024 semantics, which also match `const { .. }` blocks and `_`). The guardrail test rejects any `expr_2021` fragment specifier in `crates/**/*.rs`.
+  - Pass configuration explicitly instead of mutating the process environment, for example as an environment map to `CliOptions::parse_from_with_env(args, env)` or as a `tracing_subscriber::EnvFilter::new(..)` value. `std::env::set_var` and `std::env::remove_var` are `unsafe` in edition 2024, so they cannot compile under `unsafe_code = "forbid"`.
+- **Formatting and Blame Hygiene**:
+  - `rustfmt.toml` pins both `edition` and `style_edition` to `"2024"` (the guardrail test requires both to equal the workspace edition), so a direct `rustfmt` call from an editor or hook formats exactly like `cargo fmt`.
+  - Land every mass reformat as a format-only commit and list it in `.git-blame-ignore-revs` as its full 40-character lowercase hex SHA, directly preceded by a `# <commit subject>` comment line. The guardrail test requires at least one entry, resolves each SHA to a commit with `git rev-parse --verify`, and checks that the comment line above it matches that commit's subject exactly. The first entry is the commit `style: reformat workspace with rustfmt style_edition 2024`. Enable the file locally with `git config blame.ignoreRevsFile .git-blame-ignore-revs`.
+- **Verification Gate**:
+  - Every ticket must pass `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo fmt --all -- --check`. The workspace defines no Cargo features, so upstream's `--all-features` variants do not apply here.
+  - Also run the MSRV check `cargo +1.92 check --workspace --all-targets --locked` whenever a `Cargo.toml` or `Cargo.lock` changes or a change uses newly stabilized language features or std APIs. Schedule 4 always runs it.
+  - Schedule 5 (Toolchain, Edition, and MSRV Drift Audit) audits toolchain, edition, and MSRV drift against the latest stable Rust release, upstream `rs-matter-controller`, and `project-chip/rs-matter`.

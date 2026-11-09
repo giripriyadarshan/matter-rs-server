@@ -1013,21 +1013,20 @@ impl CameraDeviceIo for ControllerCameraDeviceIo {
                 .seeded_endpoints
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(state) = guard.get_mut(&(node_id, endpoint_id)) {
-                if let Some(pos) = state
+            if let Some(state) = guard.get_mut(&(node_id, endpoint_id))
+                && let Some(pos) = state
                     .allocated_video_streams
                     .iter()
                     .position(|s| s.video_stream_id == stream_id)
-                {
-                    if state.allocated_video_streams[pos].reference_count > 0 {
-                        return Err(CameraStreamError::StackError {
-                            message: "Video stream is in use".to_string(),
-                            status: Some(crate::camera::IM_STATUS_INVALID_IN_STATE),
-                            cluster_status: None,
-                        });
-                    }
-                    state.allocated_video_streams.remove(pos);
+            {
+                if state.allocated_video_streams[pos].reference_count > 0 {
+                    return Err(CameraStreamError::StackError {
+                        message: "Video stream is in use".to_string(),
+                        status: Some(crate::camera::IM_STATUS_INVALID_IN_STATE),
+                        cluster_status: None,
+                    });
                 }
+                state.allocated_video_streams.remove(pos);
             }
             Ok(())
         })
@@ -1074,21 +1073,20 @@ impl CameraDeviceIo for ControllerCameraDeviceIo {
                 .seeded_endpoints
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(state) = guard.get_mut(&(node_id, endpoint_id)) {
-                if let Some(pos) = state
+            if let Some(state) = guard.get_mut(&(node_id, endpoint_id))
+                && let Some(pos) = state
                     .allocated_audio_streams
                     .iter()
                     .position(|s| s.audio_stream_id == stream_id)
-                {
-                    if state.allocated_audio_streams[pos].reference_count > 0 {
-                        return Err(CameraStreamError::StackError {
-                            message: "Audio stream is in use".to_string(),
-                            status: Some(crate::camera::IM_STATUS_INVALID_IN_STATE),
-                            cluster_status: None,
-                        });
-                    }
-                    state.allocated_audio_streams.remove(pos);
+            {
+                if state.allocated_audio_streams[pos].reference_count > 0 {
+                    return Err(CameraStreamError::StackError {
+                        message: "Audio stream is in use".to_string(),
+                        status: Some(crate::camera::IM_STATUS_INVALID_IN_STATE),
+                        cluster_status: None,
+                    });
                 }
+                state.allocated_audio_streams.remove(pos);
             }
             Ok(())
         })
@@ -1140,21 +1138,20 @@ impl CameraDeviceIo for ControllerCameraDeviceIo {
                 .seeded_endpoints
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if let Some(state) = guard.get_mut(&(node_id, endpoint_id)) {
-                if let Some(pos) = state
+            if let Some(state) = guard.get_mut(&(node_id, endpoint_id))
+                && let Some(pos) = state
                     .allocated_snapshot_streams
                     .iter()
                     .position(|s| s.snapshot_stream_id == stream_id)
-                {
-                    if state.allocated_snapshot_streams[pos].reference_count > 0 {
-                        return Err(CameraStreamError::StackError {
-                            message: "Snapshot stream is in use".to_string(),
-                            status: Some(crate::camera::IM_STATUS_INVALID_IN_STATE),
-                            cluster_status: None,
-                        });
-                    }
-                    state.allocated_snapshot_streams.remove(pos);
+            {
+                if state.allocated_snapshot_streams[pos].reference_count > 0 {
+                    return Err(CameraStreamError::StackError {
+                        message: "Snapshot stream is in use".to_string(),
+                        status: Some(crate::camera::IM_STATUS_INVALID_IN_STATE),
+                        cluster_status: None,
+                    });
                 }
+                state.allocated_snapshot_streams.remove(pos);
             }
             Ok(())
         })
@@ -1288,13 +1285,12 @@ impl CameraDeviceIo for ControllerCameraDeviceIo {
                         .webrtc_sessions
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
-                    if let Some(list) = sess_guard.get_mut(&(node_id, endpoint_id)) {
-                        if let Some(pos) =
+                    if let Some(list) = sess_guard.get_mut(&(node_id, endpoint_id))
+                        && let Some(pos) =
                             list.iter().position(|s| s.webrtc_session_id == session_id)
-                        {
-                            list.remove(pos);
-                            return Ok(serde_json::Value::Null);
-                        }
+                    {
+                        list.remove(pos);
+                        return Ok(serde_json::Value::Null);
                     }
                     Err(CameraStreamError::StackError {
                         message: "WebRTC session not found".to_string(),
@@ -1602,15 +1598,15 @@ impl NodeProcessorTask for ReinterviewNodeProcessorTask {
                     .cmd_interview_node(&serde_json::json!({ "node_id": node_id }))
                     .await
                     .ok();
-            } else if let Ok(node) = self.controller.node(node_id).await {
-                if node.read_paths(&[AttrPath::wildcard()]).await.is_ok() {
-                    let now_str = get_date_as_string(SystemTime::now());
-                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.last_interview_dates.insert(node_id, now_str);
-                    st.node_interview_versions
-                        .insert(node_id, INTERVIEW_VERSION);
-                    st.nodes_requiring_reinterview.remove(&node_id);
-                }
+            } else if let Ok(node) = self.controller.node(node_id).await
+                && node.read_paths(&[AttrPath::wildcard()]).await.is_ok()
+            {
+                let now_str = get_date_as_string(SystemTime::now());
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.last_interview_dates.insert(node_id, now_str);
+                st.node_interview_versions
+                    .insert(node_id, INTERVIEW_VERSION);
+                st.nodes_requiring_reinterview.remove(&node_id);
             }
         })
     }
@@ -1675,16 +1671,13 @@ impl WebSocketControllerHandler {
         let thread_credentials = Arc::new(InMemoryThreadCredentialStore::new());
 
         // Seed any default/named Thread dataset into `thread_credentials`
-        if let Ok(Some(ds_hex)) = config_storage.get_thread_dataset(None) {
-            if let Ok(meta) = parse_thread_dataset_hex(&ds_hex) {
-                if let Some(ref xp_hex) = meta.ext_pan_id {
-                    if let Ok(bytes) = hex::decode(xp_hex) {
-                        if let Ok(arr) = <[u8; 8]>::try_from(bytes.as_slice()) {
-                            thread_credentials.register_bootstrapped_dataset(arr, ds_hex);
-                        }
-                    }
-                }
-            }
+        if let Ok(Some(ds_hex)) = config_storage.get_thread_dataset(None)
+            && let Ok(meta) = parse_thread_dataset_hex(&ds_hex)
+            && let Some(ref xp_hex) = meta.ext_pan_id
+            && let Ok(bytes) = hex::decode(xp_hex)
+            && let Ok(arr) = <[u8; 8]>::try_from(bytes.as_slice())
+        {
+            thread_credentials.register_bootstrapped_dataset(arr, ds_hex);
         }
 
         let td_config = ThreadDiagnosticsConfig {
@@ -2061,10 +2054,10 @@ impl WebSocketControllerHandler {
             }
             st.event_history.push_back(node_event.clone());
         }
-        if let Ok(data) = serde_json::to_value(&node_event) {
-            if let Ok(ev) = EventMessage::try_new(EventName::NodeEvent, data) {
-                self.broadcast_event(&ev);
-            }
+        if let Ok(data) = serde_json::to_value(&node_event)
+            && let Ok(ev) = EventMessage::try_new(EventName::NodeEvent, data)
+        {
+            self.broadcast_event(&ev);
         }
     }
 
@@ -2097,10 +2090,10 @@ impl WebSocketControllerHandler {
                         }
                     }
                     TestNodeEvent::AttributeUpdated((nid, path_str, val)) => {
-                        if let Ok(path) = AttributePath::parse_concrete(&path_str) {
-                            if let Ok(msg) = EventMessage::attribute_updated(nid, &path, val) {
-                                this.broadcast_event(&msg);
-                            }
+                        if let Ok(path) = AttributePath::parse_concrete(&path_str)
+                            && let Ok(msg) = EventMessage::attribute_updated(nid, &path, val)
+                        {
+                            this.broadcast_event(&msg);
                         }
                     }
                     TestNodeEvent::NodeRemoved(nid) => {
@@ -2150,12 +2143,11 @@ impl WebSocketControllerHandler {
                 };
                 let ttl = this.thread_diagnostics.remaining_ttl(&batch);
                 let wire = serialize_batch(&batch, ttl);
-                if let Ok(data) = serde_json::to_value(wire) {
-                    if let Ok(msg) =
+                if let Ok(data) = serde_json::to_value(wire)
+                    && let Ok(msg) =
                         EventMessage::try_new(EventName::ThreadDiagnosticsUpdated, data)
-                    {
-                        this.broadcast_event(&msg);
-                    }
+                {
+                    this.broadcast_event(&msg);
                 }
             }
         });
@@ -2168,11 +2160,10 @@ impl WebSocketControllerHandler {
                 let Some(this) = weak_topo.upgrade() else {
                     break;
                 };
-                if let Ok(data) = serde_json::to_value(topology) {
-                    if let Ok(msg) = EventMessage::try_new(EventName::NetworkTopologyUpdated, data)
-                    {
-                        this.broadcast_event(&msg);
-                    }
+                if let Ok(data) = serde_json::to_value(topology)
+                    && let Ok(msg) = EventMessage::try_new(EventName::NetworkTopologyUpdated, data)
+                {
+                    this.broadcast_event(&msg);
                 }
             }
         });
@@ -2463,10 +2454,10 @@ impl WebSocketControllerHandler {
             node_id,
             endpoint_id,
         };
-        if let Ok(data) = serde_json::to_value(payload) {
-            if let Ok(event) = EventMessage::try_new(EventName::EndpointAdded, data) {
-                self.broadcast_event(&event);
-            }
+        if let Ok(data) = serde_json::to_value(payload)
+            && let Ok(event) = EventMessage::try_new(EventName::EndpointAdded, data)
+        {
+            self.broadcast_event(&event);
         }
     }
 
@@ -2476,10 +2467,10 @@ impl WebSocketControllerHandler {
             node_id,
             endpoint_id,
         };
-        if let Ok(data) = serde_json::to_value(payload) {
-            if let Ok(event) = EventMessage::try_new(EventName::EndpointRemoved, data) {
-                self.broadcast_event(&event);
-            }
+        if let Ok(data) = serde_json::to_value(payload)
+            && let Ok(event) = EventMessage::try_new(EventName::EndpointRemoved, data)
+        {
+            self.broadcast_event(&event);
         }
     }
 
@@ -3091,21 +3082,18 @@ impl WebSocketControllerHandler {
                                 EndpointId(ep_id),
                                 ClusterId(cl_id),
                                 AttrId(attr_def.id),
-                            ) {
-                                if !cached_tlv.is_empty() {
-                                    if let Ok(decoded_val) =
-                                        self.codec.decode_attribute_owned_tlv_to_json(
-                                            cl_id,
-                                            attr_def.id,
-                                            &cached_tlv,
-                                        )
-                                    {
-                                        attributes.insert(
-                                            format!("{ep_id}/{cl_id}/{}", attr_def.id),
-                                            decoded_val,
-                                        );
-                                    }
-                                }
+                            ) && !cached_tlv.is_empty()
+                                && let Ok(decoded_val) =
+                                    self.codec.decode_attribute_owned_tlv_to_json(
+                                        cl_id,
+                                        attr_def.id,
+                                        &cached_tlv,
+                                    )
+                            {
+                                attributes.insert(
+                                    format!("{ep_id}/{cl_id}/{}", attr_def.id),
+                                    decoded_val,
+                                );
                             }
                         }
                     }
@@ -3256,10 +3244,11 @@ impl WebSocketControllerHandler {
         let sid = session.session_id().to_string();
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref owner) = st.fabric_label_owner {
-                if owner != &sid && st.sessions.contains_key(owner) {
-                    return Ok(serde_json::Value::Null);
-                }
+            if let Some(ref owner) = st.fabric_label_owner
+                && owner != &sid
+                && st.sessions.contains_key(owner)
+            {
+                return Ok(serde_json::Value::Null);
             }
             st.fabric_label_owner = Some(sid);
         }
@@ -3268,35 +3257,33 @@ impl WebSocketControllerHandler {
             .config_storage
             .set_default_fabric_label(&normalized_label)?;
 
-        if self.config.auto_subscription_enabled {
-            if let Ok(nodes) = self.controller.nodes().await {
-                let sem = Arc::clone(&self.fabric_label_sem);
-                let mut tasks = Vec::new();
-                for node in nodes {
-                    let sem_clone = Arc::clone(&sem);
-                    let lbl = saved_label.clone();
-                    tasks.push(tokio::spawn(async move {
-                        let Ok(_permit) = sem_clone.acquire_owned().await else {
-                            return;
-                        };
-                        if let Ok(tlv) =
-                            encode_tlv(&TlvValue::Struct(vec![(0, TlvValue::Utf8(lbl))]))
-                        {
-                            node.invoke_raw(
-                                EndpointId(0),
-                                ClusterId(0x003E),
-                                CmdId(0x09),
-                                Some(&tlv),
-                                None,
-                            )
-                            .await
-                            .ok();
-                        }
-                    }));
-                }
-                for t in tasks {
-                    t.await.ok();
-                }
+        if self.config.auto_subscription_enabled
+            && let Ok(nodes) = self.controller.nodes().await
+        {
+            let sem = Arc::clone(&self.fabric_label_sem);
+            let mut tasks = Vec::new();
+            for node in nodes {
+                let sem_clone = Arc::clone(&sem);
+                let lbl = saved_label.clone();
+                tasks.push(tokio::spawn(async move {
+                    let Ok(_permit) = sem_clone.acquire_owned().await else {
+                        return;
+                    };
+                    if let Ok(tlv) = encode_tlv(&TlvValue::Struct(vec![(0, TlvValue::Utf8(lbl))])) {
+                        node.invoke_raw(
+                            EndpointId(0),
+                            ClusterId(0x003E),
+                            CmdId(0x09),
+                            Some(&tlv),
+                            None,
+                        )
+                        .await
+                        .ok();
+                    }
+                }));
+            }
+            for t in tasks {
+                t.await.ok();
             }
         }
 
@@ -3308,26 +3295,25 @@ impl WebSocketControllerHandler {
         args: &serde_json::Value,
     ) -> Result<serde_json::Value, ServerCommandError> {
         let mut filter_set: Option<BTreeSet<u16>> = None;
-        if let Some(fv) = args.get("filter_vendors") {
-            if !fv.is_null() {
-                let Some(arr) = fv.as_array() else {
-                    return Err(ServerCommandError::invalid_args(
-                        "filter_vendors must be an array of vendor IDs",
-                    ));
-                };
-                if !arr.is_empty() {
-                    let mut set = BTreeSet::new();
-                    for item in arr {
-                        let Some(vid) = json_as_u64(item).and_then(|v| u16::try_from(v).ok())
-                        else {
-                            return Err(ServerCommandError::invalid_args(
-                                "filter_vendors entries must be valid uint16 vendor IDs",
-                            ));
-                        };
-                        set.insert(vid);
-                    }
-                    filter_set = Some(set);
+        if let Some(fv) = args.get("filter_vendors")
+            && !fv.is_null()
+        {
+            let Some(arr) = fv.as_array() else {
+                return Err(ServerCommandError::invalid_args(
+                    "filter_vendors must be an array of vendor IDs",
+                ));
+            };
+            if !arr.is_empty() {
+                let mut set = BTreeSet::new();
+                for item in arr {
+                    let Some(vid) = json_as_u64(item).and_then(|v| u16::try_from(v).ok()) else {
+                        return Err(ServerCommandError::invalid_args(
+                            "filter_vendors entries must be valid uint16 vendor IDs",
+                        ));
+                    };
+                    set.insert(vid);
                 }
+                filter_set = Some(set);
             }
         }
 
@@ -3409,13 +3395,12 @@ impl WebSocketControllerHandler {
 
         let meta = parse_thread_dataset_hex(dataset)?;
         let outcome = self.config_storage.set_thread_dataset(id, dataset)?;
-        if let Some(ref xp_hex) = meta.ext_pan_id {
-            if let Ok(bytes) = hex::decode(xp_hex) {
-                if let Ok(arr) = <[u8; 8]>::try_from(bytes.as_slice()) {
-                    self.thread_credentials
-                        .register_bootstrapped_dataset(arr, dataset.trim().to_string());
-                }
-            }
+        if let Some(ref xp_hex) = meta.ext_pan_id
+            && let Ok(bytes) = hex::decode(xp_hex)
+            && let Ok(arr) = <[u8; 8]>::try_from(bytes.as_slice())
+        {
+            self.thread_credentials
+                .register_bootstrapped_dataset(arr, dataset.trim().to_string());
         }
         if outcome.server_info_changed || id.is_none() || id == Some("default") {
             self.broadcast_server_info_updated();
@@ -3608,51 +3593,50 @@ impl WebSocketControllerHandler {
         };
 
         let mut nonce = [0u8; 32];
-        if let Some(nv) = args.get("attestation_nonce") {
-            if !nv.is_null() {
-                let bytes = decode_wire_octet_string(nv)?;
-                if bytes.len() == 32 {
-                    nonce.copy_from_slice(&bytes);
-                }
+        if let Some(nv) = args.get("attestation_nonce")
+            && !nv.is_null()
+        {
+            let bytes = decode_wire_octet_string(nv)?;
+            if bytes.len() == 32 {
+                nonce.copy_from_slice(&bytes);
             }
         }
         let mut challenge = [0xA5u8; 32];
-        if let Some(cv) = args.get("attestation_challenge") {
-            if !cv.is_null() {
-                let bytes = decode_wire_octet_string(cv)?;
-                if bytes.len() == 32 {
-                    challenge.copy_from_slice(&bytes);
-                }
+        if let Some(cv) = args.get("attestation_challenge")
+            && !cv.is_null()
+        {
+            let bytes = decode_wire_octet_string(cv)?;
+            if bytes.len() == 32 {
+                challenge.copy_from_slice(&bytes);
             }
         }
 
         let mut trusted_cd_signers: Vec<([u8; 20], [u8; PKC_PUBKEY_LEN])> = Vec::new();
-        if let Some(cd_cert_val) = args.get("cd_signer_pubkey") {
-            if let Ok(pk_bytes) = decode_wire_octet_string(cd_cert_val) {
-                if let Ok(pk_arr) = <[u8; PKC_PUBKEY_LEN]>::try_from(pk_bytes.as_slice()) {
-                    let ski = compute_key_identifier(&pk_arr);
-                    trusted_cd_signers.push((ski, pk_arr));
-                }
-            }
+        if let Some(cd_cert_val) = args.get("cd_signer_pubkey")
+            && let Ok(pk_bytes) = decode_wire_octet_string(cd_cert_val)
+            && let Ok(pk_arr) = <[u8; PKC_PUBKEY_LEN]>::try_from(pk_bytes.as_slice())
+        {
+            let ski = compute_key_identifier(&pk_arr);
+            trusted_cd_signers.push((ski, pk_arr));
         }
 
-        if let Some(paa_val) = args.get("paa").or_else(|| args.get("paa_der")) {
-            if !paa_val.is_null() {
-                let paa_der = decode_wire_octet_string(paa_val)?;
-                if let Ok(parsed_paa) = X509DaaCert::parse_der(&paa_der) {
-                    let now = SystemTime::now();
-                    let rec = PaaCertCacheRecord {
-                        subject_key_id: parsed_paa.subject_key_id,
-                        der_bytes: paa_der,
-                        subject: parsed_paa.subject_name.clone(),
-                        serial_number: parsed_paa.serial_number.clone(),
-                        is_root: true,
-                        dcl_net: DclNetKind::TestNet,
-                        fetched_at: now,
-                        expires_at: now + DEFAULT_PAA_CACHE_TTL,
-                    };
-                    self.controller.store().upsert_dcl_paa_cert(&rec).await.ok();
-                }
+        if let Some(paa_val) = args.get("paa").or_else(|| args.get("paa_der"))
+            && !paa_val.is_null()
+        {
+            let paa_der = decode_wire_octet_string(paa_val)?;
+            if let Ok(parsed_paa) = X509DaaCert::parse_der(&paa_der) {
+                let now = SystemTime::now();
+                let rec = PaaCertCacheRecord {
+                    subject_key_id: parsed_paa.subject_key_id,
+                    der_bytes: paa_der,
+                    subject: parsed_paa.subject_name.clone(),
+                    serial_number: parsed_paa.serial_number.clone(),
+                    is_root: true,
+                    dcl_net: DclNetKind::TestNet,
+                    fetched_at: now,
+                    expires_at: now + DEFAULT_PAA_CACHE_TTL,
+                };
+                self.controller.store().upsert_dcl_paa_cert(&rec).await.ok();
             }
         }
 
@@ -3759,12 +3743,12 @@ impl WebSocketControllerHandler {
                 credentials: pwd.into_bytes(),
             });
         }
-        if let Ok(Some(ds_hex)) = self.config_storage.get_thread_dataset(None) {
-            if let Ok(meta) = parse_thread_dataset_hex(&ds_hex) {
-                return Ok(NetworkCredentials::Thread {
-                    operational_dataset_tlv: meta.raw_bytes,
-                });
-            }
+        if let Ok(Some(ds_hex)) = self.config_storage.get_thread_dataset(None)
+            && let Ok(meta) = parse_thread_dataset_hex(&ds_hex)
+        {
+            return Ok(NetworkCredentials::Thread {
+                operational_dataset_tlv: meta.raw_bytes,
+            });
         }
         Ok(NetworkCredentials::AlreadyOnNetwork)
     }
@@ -3972,11 +3956,10 @@ impl WebSocketControllerHandler {
                             }
                             CommissionableTransport::Ble { .. } => false,
                         });
-                        if matches_ip {
-                            if let Ok(d) = Discriminator::try_long(ad.long_discriminator) {
-                                discovered_disc = Some(d);
-                                break;
-                            }
+                        if matches_ip && let Ok(d) = Discriminator::try_long(ad.long_discriminator)
+                        {
+                            discovered_disc = Some(d);
+                            break;
                         }
                     }
                 }
@@ -3995,11 +3978,11 @@ impl WebSocketControllerHandler {
                     .transports
                     .iter()
                     .any(|t| matches!(t, CommissionableTransport::Ip { .. }));
-                if has_ip || ad.transports.is_empty() {
-                    if let Ok(d) = Discriminator::try_long(ad.long_discriminator) {
-                        discovered_disc = Some(d);
-                        break;
-                    }
+                if (has_ip || ad.transports.is_empty())
+                    && let Ok(d) = Discriminator::try_long(ad.long_discriminator)
+                {
+                    discovered_disc = Some(d);
+                    break;
                 }
             }
         }
@@ -4376,17 +4359,16 @@ impl WebSocketControllerHandler {
             .map(|sa| sa.ip().to_string())
             .collect();
 
-        if !prefer_cache || raw_ips.is_empty() {
-            if let Ok(discovered) = self
+        if (!prefer_cache || raw_ips.is_empty())
+            && let Ok(discovered) = self
                 .controller
                 .discover_operational(node_id, Duration::from_millis(200))
                 .await
-            {
-                for sa in discovered {
-                    let s = sa.ip().to_string();
-                    if !raw_ips.contains(&s) {
-                        raw_ips.push(s);
-                    }
+        {
+            for sa in discovered {
+                let s = sa.ip().to_string();
+                if !raw_ips.contains(&s) {
+                    raw_ips.push(s);
                 }
             }
         }
@@ -4555,37 +4537,35 @@ impl WebSocketControllerHandler {
         .map_err(ServerCommandError::from_controller_error)?;
 
         // Also update cached 0/62/1 if present
-        if let Ok(nd) = self.build_commissioned_node_data(node_id).await {
-            if let Some(arr) = nd
+        if let Ok(nd) = self.build_commissioned_node_data(node_id).await
+            && let Some(arr) = nd
                 .attributes
                 .get("0/62/1")
                 .and_then(serde_json::Value::as_array)
+        {
+            let filtered: Vec<serde_json::Value> = arr
+                .iter()
+                .filter(|item| {
+                    item.get("254")
+                        .or_else(|| item.get("fabricIndex"))
+                        .and_then(json_as_u64)
+                        != Some(u64::from(fabric_index))
+                })
+                .cloned()
+                .collect();
+            if let Ok(owned) =
+                self.codec
+                    .encode_attribute_from_json(62, 1, &serde_json::Value::Array(filtered))
             {
-                let filtered: Vec<serde_json::Value> = arr
-                    .iter()
-                    .filter(|item| {
-                        item.get("254")
-                            .or_else(|| item.get("fabricIndex"))
-                            .and_then(json_as_u64)
-                            != Some(u64::from(fabric_index))
-                    })
-                    .cloned()
-                    .collect();
-                if let Ok(owned) = self.codec.encode_attribute_from_json(
-                    62,
-                    1,
-                    &serde_json::Value::Array(filtered),
-                ) {
-                    node.write_attr_raw(
-                        EndpointId(0),
-                        ClusterId(62),
-                        AttrId(1),
-                        owned.as_bytes(),
-                        None,
-                    )
-                    .await
-                    .ok();
-                }
+                node.write_attr_raw(
+                    EndpointId(0),
+                    ClusterId(62),
+                    AttrId(1),
+                    owned.as_bytes(),
+                    None,
+                )
+                .await
+                .ok();
             }
         }
 
@@ -5686,25 +5666,25 @@ impl WebSocketControllerHandler {
             }));
         }
 
-        if !is_test_node_id(node_id) {
-            if let Ok(node) = self.controller.node(node_id).await {
-                if !typed_acl_entries
-                    .iter()
-                    .any(|e| e.privilege == AclPrivilege::Administer)
-                {
-                    typed_acl_entries.insert(
-                        0,
-                        AclEntry {
-                            privilege: AclPrivilege::Administer,
-                            auth_mode: AclAuthMode::Case,
-                            subjects: vec![controller_node_id],
-                            targets: Vec::new(),
-                            fabric_index: default_fab_idx,
-                        },
-                    );
-                }
-                node.acl().write_entries(&typed_acl_entries).await.ok();
+        if !is_test_node_id(node_id)
+            && let Ok(node) = self.controller.node(node_id).await
+        {
+            if !typed_acl_entries
+                .iter()
+                .any(|e| e.privilege == AclPrivilege::Administer)
+            {
+                typed_acl_entries.insert(
+                    0,
+                    AclEntry {
+                        privilege: AclPrivilege::Administer,
+                        auth_mode: AclAuthMode::Case,
+                        subjects: vec![controller_node_id],
+                        targets: Vec::new(),
+                        fabric_index: default_fab_idx,
+                    },
+                );
             }
+            node.acl().write_entries(&typed_acl_entries).await.ok();
         }
 
         let write_args = serde_json::json!({
@@ -5798,13 +5778,13 @@ impl WebSocketControllerHandler {
             }));
         }
 
-        if !is_test_node_id(node_id) {
-            if let Ok(node) = self.controller.node(node_id).await {
-                node.bindings()
-                    .write_entries(endpoint_id, &typed_bindings)
-                    .await
-                    .ok();
-            }
+        if !is_test_node_id(node_id)
+            && let Ok(node) = self.controller.node(node_id).await
+        {
+            node.bindings()
+                .write_entries(endpoint_id, &typed_bindings)
+                .await
+                .ok();
         }
 
         let attr_path = format!("{endpoint_id}/30/0");
@@ -5922,13 +5902,12 @@ impl WebSocketControllerHandler {
 
         let mut other_vendors: Vec<u16> = Vec::new();
         for fab in fabrics {
-            if let Some(vid) = fab.vendor_id {
-                if vid != our_vendor_id
-                    && !ignored_vendors.contains(&vid)
-                    && !other_vendors.contains(&vid)
-                {
-                    other_vendors.push(vid);
-                }
+            if let Some(vid) = fab.vendor_id
+                && vid != our_vendor_id
+                && !ignored_vendors.contains(&vid)
+                && !other_vendors.contains(&vid)
+            {
+                other_vendors.push(vid);
             }
         }
 
@@ -6125,22 +6104,21 @@ impl WebSocketControllerHandler {
                 self.controller.dcl(),
             )
             .await
+            && target_version.is_none_or(|t| dcl_cand.software_version == t)
         {
-            if target_version.is_none_or(|t| dcl_cand.software_version == t) {
-                return Ok(Some(MatterSoftwareVersion {
-                    vid: dcl_cand.vendor_id,
-                    pid: dcl_cand.product_id,
-                    software_version: dcl_cand.software_version,
-                    software_version_string: dcl_cand.software_version_string,
-                    firmware_information: None,
-                    min_applicable_software_version: dcl_cand.min_applicable_version.unwrap_or(0),
-                    max_applicable_software_version: dcl_cand
-                        .max_applicable_version
-                        .unwrap_or(dcl_cand.software_version.saturating_sub(1)),
-                    release_notes_url: dcl_cand.release_notes_url,
-                    update_source: "main-net-dcl".to_string(),
-                }));
-            }
+            return Ok(Some(MatterSoftwareVersion {
+                vid: dcl_cand.vendor_id,
+                pid: dcl_cand.product_id,
+                software_version: dcl_cand.software_version,
+                software_version_string: dcl_cand.software_version_string,
+                firmware_information: None,
+                min_applicable_software_version: dcl_cand.min_applicable_version.unwrap_or(0),
+                max_applicable_software_version: dcl_cand
+                    .max_applicable_version
+                    .unwrap_or(dcl_cand.software_version.saturating_sub(1)),
+                release_notes_url: dcl_cand.release_notes_url,
+                update_source: "main-net-dcl".to_string(),
+            }));
         }
 
         Ok(None)

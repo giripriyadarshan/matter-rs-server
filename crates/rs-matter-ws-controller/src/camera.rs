@@ -454,10 +454,10 @@ pub struct SdpVideoConstraints {
 fn extract_fmtp_param<'a>(config: &'a str, key: &str) -> Option<&'a str> {
     for part in config.split(';') {
         let trimmed = part.trim();
-        if let Some((k, v)) = trimmed.split_once('=') {
-            if k.trim().eq_ignore_ascii_case(key) {
-                return Some(v.trim());
-            }
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim().eq_ignore_ascii_case(key)
+        {
+            return Some(v.trim());
         }
     }
     None
@@ -533,10 +533,10 @@ pub fn parse_sdp_video_constraints(sdp: &str) -> SdpVideoConstraints {
             current_section = Some((media_type, port, Vec::new()));
         } else if let Some((_, _, ref mut lines)) = current_section {
             lines.push(line.to_string());
-        } else if let Some(attr) = line.strip_prefix("a=") {
-            if matches!(attr, "sendrecv" | "sendonly" | "recvonly" | "inactive") {
-                session_direction = Some(attr.to_string());
-            }
+        } else if let Some(attr) = line.strip_prefix("a=")
+            && matches!(attr, "sendrecv" | "sendonly" | "recvonly" | "inactive")
+        {
+            session_direction = Some(attr.to_string());
         }
     }
     if let Some(sec) = current_section.take() {
@@ -601,25 +601,24 @@ pub fn parse_sdp_video_constraints(sdp: &str) -> SdpVideoConstraints {
 
         for l in &lines {
             if let Some(rtpmap) = l.strip_prefix("a=rtpmap:") {
-                if let Some((pt_str, codec_rest)) = rtpmap.split_once(char::is_whitespace) {
-                    if let Ok(pt) = pt_str.trim().parse::<u16>() {
-                        let codec_name = codec_rest
-                            .trim()
-                            .split('/')
-                            .next()
-                            .unwrap_or("")
-                            .to_ascii_uppercase();
-                        if !codec_name.is_empty() {
-                            rtp_codecs.insert(pt, codec_name);
-                        }
+                if let Some((pt_str, codec_rest)) = rtpmap.split_once(char::is_whitespace)
+                    && let Ok(pt) = pt_str.trim().parse::<u16>()
+                {
+                    let codec_name = codec_rest
+                        .trim()
+                        .split('/')
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_uppercase();
+                    if !codec_name.is_empty() {
+                        rtp_codecs.insert(pt, codec_name);
                     }
                 }
-            } else if let Some(fmtp) = l.strip_prefix("a=fmtp:") {
-                if let Some((pt_str, config)) = fmtp.split_once(char::is_whitespace) {
-                    if let Ok(pt) = pt_str.trim().parse::<u16>() {
-                        fmtp_lines.push((pt, config.trim().to_string()));
-                    }
-                }
+            } else if let Some(fmtp) = l.strip_prefix("a=fmtp:")
+                && let Some((pt_str, config)) = fmtp.split_once(char::is_whitespace)
+                && let Ok(pt) = pt_str.trim().parse::<u16>()
+            {
+                fmtp_lines.push((pt, config.trim().to_string()));
             }
         }
 
@@ -845,15 +844,15 @@ pub fn answer_within_offered_directions(answer: &str, offer: &str) -> (String, V
                     );
                 }
                 current = Some(None);
-            } else if let Some(attr) = line.strip_prefix("a=") {
-                if matches!(attr, "sendrecv" | "sendonly" | "recvonly" | "inactive") {
-                    if let Some(ref mut sec) = current {
-                        if sec.is_none() {
-                            *sec = Some(attr.to_string());
-                        }
-                    } else {
-                        session_dir = Some(attr.to_string());
+            } else if let Some(attr) = line.strip_prefix("a=")
+                && matches!(attr, "sendrecv" | "sendonly" | "recvonly" | "inactive")
+            {
+                if let Some(ref mut sec) = current {
+                    if sec.is_none() {
+                        *sec = Some(attr.to_string());
                     }
+                } else {
+                    session_dir = Some(attr.to_string());
                 }
             }
         }
@@ -1663,20 +1662,19 @@ pub fn select_webrtc_stream_fields(
         ("videoStreams", "videoStreamId", "video"),
         ("audioStreams", "audioStreamId", "audio"),
     ] {
-        if let Some(val) = fields.get(list_key) {
-            if let Some(arr) = val.as_array() {
-                if arr.len() > 1 {
-                    return Err(CameraStreamError::InvalidArguments(format!(
-                        "{list_key} names {} streams, but camera cluster revision < 2 supports at most one {kind} stream",
-                        arr.len()
-                    )));
-                }
-            }
+        if let Some(val) = fields.get(list_key)
+            && let Some(arr) = val.as_array()
+            && arr.len() > 1
+        {
+            return Err(CameraStreamError::InvalidArguments(format!(
+                "{list_key} names {} streams, but camera cluster revision < 2 supports at most one {kind} stream",
+                arr.len()
+            )));
         }
-        if let Some(val) = fields.remove(list_key) {
-            if let Some(first) = val.as_array().and_then(|a| a.first()).cloned() {
-                fields.insert(singular_key.to_string(), first);
-            }
+        if let Some(val) = fields.remove(list_key)
+            && let Some(first) = val.as_array().and_then(|a| a.first()).cloned()
+        {
+            fields.insert(singular_key.to_string(), first);
         }
     }
 
@@ -3047,59 +3045,57 @@ impl<I: CameraDeviceIo> CameraStreamSessionManager<I> {
         }
 
         let mut candidate_codecs = device_codecs.clone();
-        if let Some(sdp_c) = sdp {
-            if let MediaDisposition::Receiving {
+        if let Some(sdp_c) = sdp
+            && let MediaDisposition::Receiving {
                 codecs: Some(ref offered),
             } = sdp_c.video
-            {
-                let decodable: Vec<String> = offered
-                    .iter()
-                    .filter(|c| !sdp_c.unreadable_ceiling_codecs.contains(*c))
-                    .cloned()
-                    .collect();
-                let matching_offered: Vec<u8> = candidate_codecs
-                    .iter()
-                    .copied()
-                    .filter(|&c| offered.contains(&video_codec_name(c)))
-                    .collect();
-                if matching_offered.is_empty() {
-                    return Err(CameraStreamError::StreamIncompatible(
-                        CameraStreamIncompatibleErrorDetails {
-                            message: "No video codec in common with SDP offer".to_string(),
-                            reason: "codec".to_string(),
-                            track: Some("video".to_string()),
-                            feature: None,
-                            device: device_codecs
-                                .iter()
-                                .copied()
-                                .map(video_codec_name)
-                                .collect(),
-                            requested: offered.clone(),
-                            bound: None,
-                            device_status: None,
-                        },
-                    ));
-                }
-                candidate_codecs.retain(|&c| decodable.contains(&video_codec_name(c)));
-                if candidate_codecs.is_empty() {
-                    return Err(CameraStreamError::StreamIncompatible(
-                        CameraStreamIncompatibleErrorDetails {
-                            message: "SDP offer states unreadable codec level/fmtp ceiling"
-                                .to_string(),
-                            reason: "level".to_string(),
-                            track: Some("video".to_string()),
-                            feature: None,
-                            device: device_codecs
-                                .iter()
-                                .copied()
-                                .map(video_codec_name)
-                                .collect(),
-                            requested: offered.clone(),
-                            bound: None,
-                            device_status: None,
-                        },
-                    ));
-                }
+        {
+            let decodable: Vec<String> = offered
+                .iter()
+                .filter(|c| !sdp_c.unreadable_ceiling_codecs.contains(*c))
+                .cloned()
+                .collect();
+            let matching_offered: Vec<u8> = candidate_codecs
+                .iter()
+                .copied()
+                .filter(|&c| offered.contains(&video_codec_name(c)))
+                .collect();
+            if matching_offered.is_empty() {
+                return Err(CameraStreamError::StreamIncompatible(
+                    CameraStreamIncompatibleErrorDetails {
+                        message: "No video codec in common with SDP offer".to_string(),
+                        reason: "codec".to_string(),
+                        track: Some("video".to_string()),
+                        feature: None,
+                        device: device_codecs
+                            .iter()
+                            .copied()
+                            .map(video_codec_name)
+                            .collect(),
+                        requested: offered.clone(),
+                        bound: None,
+                        device_status: None,
+                    },
+                ));
+            }
+            candidate_codecs.retain(|&c| decodable.contains(&video_codec_name(c)));
+            if candidate_codecs.is_empty() {
+                return Err(CameraStreamError::StreamIncompatible(
+                    CameraStreamIncompatibleErrorDetails {
+                        message: "SDP offer states unreadable codec level/fmtp ceiling".to_string(),
+                        reason: "level".to_string(),
+                        track: Some("video".to_string()),
+                        feature: None,
+                        device: device_codecs
+                            .iter()
+                            .copied()
+                            .map(video_codec_name)
+                            .collect(),
+                        requested: offered.clone(),
+                        bound: None,
+                        device_status: None,
+                    },
+                ));
             }
         }
 
@@ -3145,25 +3141,25 @@ impl<I: CameraDeviceIo> CameraStreamSessionManager<I> {
             max_res = scale_to_pixels(max_res, max_pps);
         }
 
-        if let Some(hint_min) = hints.and_then(|h| h.min_resolution) {
-            if !hint_min.fits_under(max_res) {
-                return Err(CameraStreamError::StreamIncompatible(
-                    CameraStreamIncompatibleErrorDetails {
-                        message: "Requested min_resolution exceeds camera or SDP limit".to_string(),
-                        reason: "bounds".to_string(),
-                        track: Some("video".to_string()),
-                        feature: None,
-                        device: Vec::new(),
-                        requested: Vec::new(),
-                        bound: Some(CameraStreamBoundDetail {
-                            field: "min_resolution".to_string(),
-                            requested: format!("{}x{}", hint_min.width, hint_min.height),
-                            limit: format!("{}x{}", max_res.width, max_res.height),
-                        }),
-                        device_status: None,
-                    },
-                ));
-            }
+        if let Some(hint_min) = hints.and_then(|h| h.min_resolution)
+            && !hint_min.fits_under(max_res)
+        {
+            return Err(CameraStreamError::StreamIncompatible(
+                CameraStreamIncompatibleErrorDetails {
+                    message: "Requested min_resolution exceeds camera or SDP limit".to_string(),
+                    reason: "bounds".to_string(),
+                    track: Some("video".to_string()),
+                    feature: None,
+                    device: Vec::new(),
+                    requested: Vec::new(),
+                    bound: Some(CameraStreamBoundDetail {
+                        field: "min_resolution".to_string(),
+                        requested: format!("{}x{}", hint_min.width, hint_min.height),
+                        limit: format!("{}x{}", max_res.width, max_res.height),
+                    }),
+                    device_status: None,
+                },
+            ));
         }
 
         let allowed_fps = hints
@@ -3189,25 +3185,25 @@ impl<I: CameraDeviceIo> CameraStreamSessionManager<I> {
             c
         };
         let max_fps = offer_fps_ceiling.map_or(fps_ceiling, |oc| fps_ceiling.min(oc));
-        if let Some(hint_min_fps) = hints.and_then(|h| h.min_frame_rate) {
-            if hint_min_fps > max_fps {
-                return Err(CameraStreamError::StreamIncompatible(
-                    CameraStreamIncompatibleErrorDetails {
-                        message: "Requested min_frame_rate exceeds camera or SDP limit".to_string(),
-                        reason: "bounds".to_string(),
-                        track: Some("video".to_string()),
-                        feature: None,
-                        device: Vec::new(),
-                        requested: Vec::new(),
-                        bound: Some(CameraStreamBoundDetail {
-                            field: "min_frame_rate".to_string(),
-                            requested: hint_min_fps.to_string(),
-                            limit: max_fps.to_string(),
-                        }),
-                        device_status: None,
-                    },
-                ));
-            }
+        if let Some(hint_min_fps) = hints.and_then(|h| h.min_frame_rate)
+            && hint_min_fps > max_fps
+        {
+            return Err(CameraStreamError::StreamIncompatible(
+                CameraStreamIncompatibleErrorDetails {
+                    message: "Requested min_frame_rate exceeds camera or SDP limit".to_string(),
+                    reason: "bounds".to_string(),
+                    track: Some("video".to_string()),
+                    feature: None,
+                    device: Vec::new(),
+                    requested: Vec::new(),
+                    bound: Some(CameraStreamBoundDetail {
+                        field: "min_frame_rate".to_string(),
+                        requested: hint_min_fps.to_string(),
+                        limit: max_fps.to_string(),
+                    }),
+                    device_status: None,
+                },
+            ));
         }
 
         let mut bit_rate_ceiling: Option<u32> = None;
@@ -3224,25 +3220,24 @@ impl<I: CameraDeviceIo> CameraStreamSessionManager<I> {
 
         if let (Some(hint_min_br), Some(br_lim)) =
             (hints.and_then(|h| h.min_bit_rate), bit_rate_ceiling)
+            && hint_min_br > br_lim
         {
-            if hint_min_br > br_lim {
-                return Err(CameraStreamError::StreamIncompatible(
-                    CameraStreamIncompatibleErrorDetails {
-                        message: "Requested min_bit_rate exceeds camera or SDP limit".to_string(),
-                        reason: "bounds".to_string(),
-                        track: Some("video".to_string()),
-                        feature: None,
-                        device: Vec::new(),
-                        requested: Vec::new(),
-                        bound: Some(CameraStreamBoundDetail {
-                            field: "min_bit_rate".to_string(),
-                            requested: hint_min_br.to_string(),
-                            limit: br_lim.to_string(),
-                        }),
-                        device_status: None,
-                    },
-                ));
-            }
+            return Err(CameraStreamError::StreamIncompatible(
+                CameraStreamIncompatibleErrorDetails {
+                    message: "Requested min_bit_rate exceeds camera or SDP limit".to_string(),
+                    reason: "bounds".to_string(),
+                    track: Some("video".to_string()),
+                    feature: None,
+                    device: Vec::new(),
+                    requested: Vec::new(),
+                    bound: Some(CameraStreamBoundDetail {
+                        field: "min_bit_rate".to_string(),
+                        requested: hint_min_br.to_string(),
+                        limit: br_lim.to_string(),
+                    }),
+                    device_status: None,
+                },
+            ));
         }
 
         let max_bit_rate = bit_rate_ceiling
@@ -3302,10 +3297,10 @@ impl<I: CameraDeviceIo> CameraStreamSessionManager<I> {
             if s.video_codec != chosen_codec {
                 return false;
             }
-            if let Some(max_px) = offer_limits.max_pixels {
-                if s.max_resolution.pixels() > max_px {
-                    return false;
-                }
+            if let Some(max_px) = offer_limits.max_pixels
+                && s.max_resolution.pixels() > max_px
+            {
+                return false;
             }
             if let Some(pps) = offer_limits.max_pixels_per_second {
                 let px = s.max_resolution.pixels().max(1);
@@ -3313,30 +3308,30 @@ impl<I: CameraDeviceIo> CameraStreamSessionManager<I> {
                     return false;
                 }
             }
-            if let Some(br_lim) = offer_limits.max_bit_rate {
-                if s.max_bit_rate > br_lim {
-                    return false;
-                }
+            if let Some(br_lim) = offer_limits.max_bit_rate
+                && s.max_bit_rate > br_lim
+            {
+                return false;
             }
-            if let Some(h_min_r) = hints.and_then(|h| h.min_resolution) {
-                if !h_min_r.fits_under(s.min_resolution) {
-                    return false;
-                }
+            if let Some(h_min_r) = hints.and_then(|h| h.min_resolution)
+                && !h_min_r.fits_under(s.min_resolution)
+            {
+                return false;
             }
-            if let Some(h_max_r) = hints.and_then(|h| h.max_resolution) {
-                if !s.max_resolution.fits_under(h_max_r) {
-                    return false;
-                }
+            if let Some(h_max_r) = hints.and_then(|h| h.max_resolution)
+                && !s.max_resolution.fits_under(h_max_r)
+            {
+                return false;
             }
-            if let Some(h_min_f) = hints.and_then(|h| h.min_frame_rate) {
-                if s.min_frame_rate < h_min_f {
-                    return false;
-                }
+            if let Some(h_min_f) = hints.and_then(|h| h.min_frame_rate)
+                && s.min_frame_rate < h_min_f
+            {
+                return false;
             }
-            if let Some(h_max_f) = hints.and_then(|h| h.max_frame_rate) {
-                if s.max_frame_rate > h_max_f {
-                    return false;
-                }
+            if let Some(h_max_f) = hints.and_then(|h| h.max_frame_rate)
+                && s.max_frame_rate > h_max_f
+            {
+                return false;
             }
             true
         };
@@ -3397,18 +3392,17 @@ impl<I: CameraDeviceIo> CameraStreamSessionManager<I> {
                         step_fps =
                             (step_fps / 2).max(hints.and_then(|h| h.min_frame_rate).unwrap_or(1));
                     }
-                    if let Some(free) = free_px_rate {
-                        if step_res.pixels() * u64::from(step_fps) > free
-                            && (res_step < 2 || fps_step < 2)
-                        {
-                            if narrowed.is_none() {
-                                narrowed = Some(VideoBudgetNarrowing {
-                                    max_frame_rate: Some(max_fps),
-                                    max_resolution: Some(max_res),
-                                });
-                            }
-                            continue;
+                    if let Some(free) = free_px_rate
+                        && step_res.pixels() * u64::from(step_fps) > free
+                        && (res_step < 2 || fps_step < 2)
+                    {
+                        if narrowed.is_none() {
+                            narrowed = Some(VideoBudgetNarrowing {
+                                max_frame_rate: Some(max_fps),
+                                max_resolution: Some(max_res),
+                            });
                         }
+                        continue;
                     }
                     let env = VideoAllocateEnvelope {
                         stream_usage: usage,
@@ -3725,61 +3719,60 @@ impl<I: CameraDeviceIo> CameraStreamSessionManager<I> {
             return Ok(None);
         };
 
-        if let Some(sr) = hints.and_then(|h| h.sample_rate) {
-            if !mic.supported_sample_rates.contains(&sr) {
-                return Err(CameraStreamError::StreamIncompatible(
-                    CameraStreamIncompatibleErrorDetails {
-                        message: "Requested audio sample_rate is not supported".to_string(),
-                        reason: "bounds".to_string(),
-                        track: Some("audio".to_string()),
-                        feature: None,
-                        device: Vec::new(),
-                        requested: Vec::new(),
-                        bound: Some(CameraStreamBoundDetail {
-                            field: "sample_rate".to_string(),
-                            requested: sr.to_string(),
-                            limit: mic
-                                .supported_sample_rates
-                                .iter()
-                                .map(u32::to_string)
-                                .collect::<Vec<_>>()
-                                .join(", "),
-                        }),
-                        device_status: None,
-                    },
-                ));
-            }
+        if let Some(sr) = hints.and_then(|h| h.sample_rate)
+            && !mic.supported_sample_rates.contains(&sr)
+        {
+            return Err(CameraStreamError::StreamIncompatible(
+                CameraStreamIncompatibleErrorDetails {
+                    message: "Requested audio sample_rate is not supported".to_string(),
+                    reason: "bounds".to_string(),
+                    track: Some("audio".to_string()),
+                    feature: None,
+                    device: Vec::new(),
+                    requested: Vec::new(),
+                    bound: Some(CameraStreamBoundDetail {
+                        field: "sample_rate".to_string(),
+                        requested: sr.to_string(),
+                        limit: mic
+                            .supported_sample_rates
+                            .iter()
+                            .map(u32::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    }),
+                    device_status: None,
+                },
+            ));
         }
 
-        if let Some(ch) = hints.and_then(|h| h.channel_count) {
-            if ch > mic.max_number_of_channels {
-                return Err(CameraStreamError::StreamIncompatible(
-                    CameraStreamIncompatibleErrorDetails {
-                        message: "Requested audio channel_count exceeds camera maximum".to_string(),
-                        reason: "bounds".to_string(),
-                        track: Some("audio".to_string()),
-                        feature: None,
-                        device: Vec::new(),
-                        requested: Vec::new(),
-                        bound: Some(CameraStreamBoundDetail {
-                            field: "channel_count".to_string(),
-                            requested: ch.to_string(),
-                            limit: mic.max_number_of_channels.to_string(),
-                        }),
-                        device_status: None,
-                    },
-                ));
-            }
+        if let Some(ch) = hints.and_then(|h| h.channel_count)
+            && ch > mic.max_number_of_channels
+        {
+            return Err(CameraStreamError::StreamIncompatible(
+                CameraStreamIncompatibleErrorDetails {
+                    message: "Requested audio channel_count exceeds camera maximum".to_string(),
+                    reason: "bounds".to_string(),
+                    track: Some("audio".to_string()),
+                    feature: None,
+                    device: Vec::new(),
+                    requested: Vec::new(),
+                    bound: Some(CameraStreamBoundDetail {
+                        field: "channel_count".to_string(),
+                        requested: ch.to_string(),
+                        limit: mic.max_number_of_channels.to_string(),
+                    }),
+                    device_status: None,
+                },
+            ));
         }
 
         let mut codecs = mic.supported_codecs.clone();
-        if let Some(sdp_c) = sdp {
-            if let MediaDisposition::Receiving {
+        if let Some(sdp_c) = sdp
+            && let MediaDisposition::Receiving {
                 codecs: Some(ref offered),
             } = sdp_c.audio
-            {
-                codecs.retain(|&c| offered.contains(&audio_codec_name(c)));
-            }
+        {
+            codecs.retain(|&c| offered.contains(&audio_codec_name(c)));
         }
         if let Some(hint_codecs) = hints.and_then(|h| h.codecs.as_ref()) {
             let upper: Vec<String> = hint_codecs.iter().map(|c| c.to_ascii_uppercase()).collect();
@@ -3935,21 +3928,21 @@ impl<I: CameraDeviceIo> CameraStreamSessionManager<I> {
 
         match res {
             Ok(_) => {
-                if let Some(tracked) = removed {
-                    if tracked.connection_id != connection_id {
-                        self.event_tx
-                            .send(CameraEventNotification::CameraSessionEnded(
-                                CameraSessionEndedData {
-                                    node_id,
-                                    endpoint_id,
-                                    webrtc_session_id: session_id,
-                                    cause: "other_connection".to_string(),
-                                    reason: None,
-                                    client_session_key: tracked.client_session_key,
-                                },
-                            ))
-                            .ok();
-                    }
+                if let Some(tracked) = removed
+                    && tracked.connection_id != connection_id
+                {
+                    self.event_tx
+                        .send(CameraEventNotification::CameraSessionEnded(
+                            CameraSessionEndedData {
+                                node_id,
+                                endpoint_id,
+                                webrtc_session_id: session_id,
+                                cause: "other_connection".to_string(),
+                                reason: None,
+                                client_session_key: tracked.client_session_key,
+                            },
+                        ))
+                        .ok();
                 }
                 Ok(CameraStopStreamResult { ended: true })
             }
@@ -4381,19 +4374,17 @@ impl<I: CameraDeviceIo> CameraStreamSessionManager<I> {
                 }
             }
             Err(first_err) => {
-                if command_name == "ProvideOffer" {
-                    if let Some(ts) = time_sync {
-                        if ts
-                            .sync_before_webrtc_retry(node_id, &sdp_or_ice_text, first_err.status())
-                            .await
-                        {
-                            let retry_resp = self
-                                .io
-                                .invoke_webrtc_provider(node_id, endpoint_id, command_name, fields)
-                                .await?;
-                            return Ok(retry_resp);
-                        }
-                    }
+                if command_name == "ProvideOffer"
+                    && let Some(ts) = time_sync
+                    && ts
+                        .sync_before_webrtc_retry(node_id, &sdp_or_ice_text, first_err.status())
+                        .await
+                {
+                    let retry_resp = self
+                        .io
+                        .invoke_webrtc_provider(node_id, endpoint_id, command_name, fields)
+                        .await?;
+                    return Ok(retry_resp);
                 }
                 Err(first_err)
             }

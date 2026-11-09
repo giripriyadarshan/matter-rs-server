@@ -215,11 +215,11 @@ async fn ble_proxy_15s_ping_and_45s_liveness_timeout() {
     // Remain silent until liveness timeout triggers Terminate.
     let mut saw_terminate = false;
     for _ in 0..8 {
-        if let Ok(Some(frame)) = tokio::time::timeout(Duration::from_secs(2), out.recv()).await {
-            if frame == BleWsOutboundFrame::Terminate {
-                saw_terminate = true;
-                break;
-            }
+        if let Ok(Some(frame)) = tokio::time::timeout(Duration::from_secs(2), out.recv()).await
+            && frame == BleWsOutboundFrame::Terminate
+        {
+            saw_terminate = true;
+            break;
         }
     }
     assert!(saw_terminate, "expected Terminate frame on liveness drop");

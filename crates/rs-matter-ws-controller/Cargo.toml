@@ -2,6 +2,7 @@
 name = "rs-matter-ws-controller"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "WebSocket session multiplexing, cluster codec registry, legacy migration, BLE proxy, and background services for Matter Controller Server"
 

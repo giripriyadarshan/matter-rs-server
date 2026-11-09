@@ -62,13 +62,14 @@ Build `matter-rs-server`, a 3-crate Rust Cargo workspace layered strictly as a d
 
 ### 1. Cargo Workspace Layout and Strict Downstream Layering
 
-- The repository is organized as a 3-crate Cargo workspace (`resolver = "2"`, `edition = "2021"`, `license = "MIT OR Apache-2.0"`) enforcing the same workspace-wide safety and Pit-of-Success lints as `matter-rs`:
+- The repository is organized as a 3-crate Cargo workspace (`resolver = "3"`, `edition = "2024"`, `rust-version = "1.92"`, `license = "MIT OR Apache-2.0"`) enforcing the same workspace-wide safety and Pit-of-Success lints as `matter-rs`:
   - `unsafe_code = "forbid"`
   - `clippy::unwrap_used = "deny"`
   - `clippy::expect_used = "deny"`
   - `clippy::let_underscore_must_use = "deny"`
   - `clippy::dbg_macro = "deny"`
   - `clippy::todo = "deny"`
+- **Toolchain Lockstep (amended 2026-11-09)**: On 2026-11-09 these toolchain values replaced the original `resolver = "2"` and `edition = "2021"` so that `edition` and `rust-version` stay equal to those of the upstream workspace that owns the `rs-matter-controller` path dependency; see the amendment at the end of `docs/adr/0001-three-crate-workspace-cli-lifecycle-and-multi-listener-http-server.md`.
 - **Crate Responsibilities**:
   1. **`rs-matter-ws-client`**:
      - Pure wire-protocol model and client crate with zero dependency on `rs-matter` or `rs-matter-controller`.

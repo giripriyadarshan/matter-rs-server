@@ -160,13 +160,13 @@ pub enum TestNodeEvent {
 }
 
 fn determine_matter_version(attributes: &AttributesData) -> Option<String> {
-    if let Some(spec) = attributes.get("0/40/21").and_then(json_as_u64) {
-        if spec > 0 {
-            let major = (spec >> 24) & 0xFF;
-            let minor = (spec >> 16) & 0xFF;
-            let patch = (spec >> 8) & 0xFF;
-            return Some(format!("{major}.{minor}.{patch}"));
-        }
+    if let Some(spec) = attributes.get("0/40/21").and_then(json_as_u64)
+        && spec > 0
+    {
+        let major = (spec >> 24) & 0xFF;
+        let minor = (spec >> 16) & 0xFF;
+        let patch = (spec >> 8) & 0xFF;
+        return Some(format!("{major}.{minor}.{patch}"));
     }
     if let Some(dm_rev) = attributes.get("0/40/0").and_then(json_as_u64) {
         if dm_rev <= 16 {
@@ -272,35 +272,31 @@ fn extract_node_values_from_collection(val: &serde_json::Value) -> Option<Vec<se
 
 fn extract_dump_nodes(root: &serde_json::Value) -> Result<Vec<serde_json::Value>, TestNodeError> {
     if let Some(data) = root.get("data") {
-        if let Some(node) = data.get("node") {
-            if node.is_object() {
-                return Ok(vec![node.clone()]);
-            }
+        if let Some(node) = data.get("node")
+            && node.is_object()
+        {
+            return Ok(vec![node.clone()]);
         }
-        if let Some(server) = data.get("server") {
-            if let Some(nodes_val) = server.get("nodes") {
-                if let Some(list) = extract_node_values_from_collection(nodes_val) {
-                    if !list.is_empty() {
-                        return Ok(list);
-                    }
-                }
-            }
+        if let Some(server) = data.get("server")
+            && let Some(nodes_val) = server.get("nodes")
+            && let Some(list) = extract_node_values_from_collection(nodes_val)
+            && !list.is_empty()
+        {
+            return Ok(list);
         }
-        if let Some(nodes_val) = data.get("nodes") {
-            if let Some(list) = extract_node_values_from_collection(nodes_val) {
-                if !list.is_empty() {
-                    return Ok(list);
-                }
-            }
+        if let Some(nodes_val) = data.get("nodes")
+            && let Some(list) = extract_node_values_from_collection(nodes_val)
+            && !list.is_empty()
+        {
+            return Ok(list);
         }
     }
     // Also support top-level single node object or top-level `nodes` map/array
-    if let Some(nodes_val) = root.get("nodes") {
-        if let Some(list) = extract_node_values_from_collection(nodes_val) {
-            if !list.is_empty() {
-                return Ok(list);
-            }
-        }
+    if let Some(nodes_val) = root.get("nodes")
+        && let Some(list) = extract_node_values_from_collection(nodes_val)
+        && !list.is_empty()
+    {
+        return Ok(list);
     }
     if root
         .get("attributes")

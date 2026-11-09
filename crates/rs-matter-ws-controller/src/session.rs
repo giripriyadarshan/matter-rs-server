@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
-use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1395,12 +1394,11 @@ impl WebSocketSession {
                 key: existing_key,
                 build_fn: existing_fn,
             } = entry
+                && *existing_key == norm_key
             {
-                if *existing_key == norm_key {
-                    *existing_fn = Box::new(build_fn);
-                    st.coalesced_event_count = st.coalesced_event_count.saturating_add(1);
-                    return Ok(());
-                }
+                *existing_fn = Box::new(build_fn);
+                st.coalesced_event_count = st.coalesced_event_count.saturating_add(1);
+                return Ok(());
             }
         }
 
@@ -1613,14 +1611,13 @@ impl WebSocketSession {
             | EventName::SubscriptionEnded => {}
         }
 
-        if event.event == EventName::EndpointAdded {
-            if let Some(node_id) = event
+        if event.event == EventName::EndpointAdded
+            && let Some(node_id) = event
                 .data
                 .get("node_id")
                 .and_then(serde_json::Value::as_u64)
-            {
-                self.flush_node_updated_for(node_id)?;
-            }
+        {
+            self.flush_node_updated_for(node_id)?;
         }
 
         let json =
@@ -1711,26 +1708,26 @@ impl WebSocketSession {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Self::ensure_open_locked(&st, &self.session_id)?;
 
-        if let Some(started_ms) = st.flush_started_at_ms {
-            if now_ms.saturating_sub(started_ms) >= FLUSH_TIMEOUT_MS {
-                let cleanups = st.close_internal(
-                    CLOSE_CODE_STALL_OR_OVERFLOW,
-                    "Outbound flush timeout",
-                    now_ms,
-                );
-                self.closed_flag.store(true, Ordering::Relaxed);
-                drop(st);
-                for (nid, sid, cb) in cleanups {
-                    if let Some(f) = cb {
-                        f(nid, sid);
-                    }
+        if let Some(started_ms) = st.flush_started_at_ms
+            && now_ms.saturating_sub(started_ms) >= FLUSH_TIMEOUT_MS
+        {
+            let cleanups = st.close_internal(
+                CLOSE_CODE_STALL_OR_OVERFLOW,
+                "Outbound flush timeout",
+                now_ms,
+            );
+            self.closed_flag.store(true, Ordering::Relaxed);
+            drop(st);
+            for (nid, sid, cb) in cleanups {
+                if let Some(f) = cb {
+                    f(nid, sid);
                 }
-                self.outbound_notify.notify_waiters();
-                return Err(SessionError::FlushTimeout {
-                    session_id: self.session_id.clone(),
-                    timeout_ms: FLUSH_TIMEOUT_MS,
-                });
             }
+            self.outbound_notify.notify_waiters();
+            return Err(SessionError::FlushTimeout {
+                session_id: self.session_id.clone(),
+                timeout_ms: FLUSH_TIMEOUT_MS,
+            });
         }
         Ok(false)
     }
@@ -2017,11 +2014,12 @@ impl WebSocketSession {
     pub fn try_recv_frame(&self) -> Option<WsOutboundFrame> {
         let now_ms = (self.clock_ms)();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.wire_frames.is_empty() && st.simulated_buffered_bytes == 0 {
-            if let Some(entry) = st.outbox.pop_front() {
-                let text = entry.into_frame_string();
-                st.push_wire_frame(WsOutboundFrame::Text(text), now_ms);
-            }
+        if st.wire_frames.is_empty()
+            && st.simulated_buffered_bytes == 0
+            && let Some(entry) = st.outbox.pop_front()
+        {
+            let text = entry.into_frame_string();
+            st.push_wire_frame(WsOutboundFrame::Text(text), now_ms);
         }
         let frame = st.wire_frames.pop_front()?;
         let len = frame.byte_len();

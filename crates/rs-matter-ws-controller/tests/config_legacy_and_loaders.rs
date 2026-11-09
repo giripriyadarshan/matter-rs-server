@@ -13,7 +13,7 @@ use rs_matter_controller::dcl::format_colon_skid;
 use rs_matter_controller::rs_matter::attest::X509DaaCert;
 use rs_matter_controller::rs_matter::cert::{
     CertRef, MAX_CERT_DER_LEN, convert_matter_tlv_to_x509_der,
-    gen::{CertBuilder, MatterCertType},
+    r#gen::{CertBuilder, MatterCertType},
 };
 use rs_matter_controller::rs_matter::crypto::{
     compute_key_identifier, derive_compressed_fabric_id, generate_p256_keypair,

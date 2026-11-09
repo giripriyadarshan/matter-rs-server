@@ -1,0 +1,9 @@
+# Formatting-only commits that `git blame` should skip.
+#
+# GitHub applies this file automatically. To use it locally, run:
+#   git config blame.ignoreRevsFile .git-blame-ignore-revs
+#
+# List full 40-character commit SHAs, each preceded by a comment with the commit subject.
+
+# style: reformat workspace with rustfmt style_edition 2024
+734c889b38b3a41e1267d7b419cac595cc79d872

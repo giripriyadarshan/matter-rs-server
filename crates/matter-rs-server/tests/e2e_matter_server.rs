@@ -26,7 +26,7 @@ use rs_matter_controller::onboarding::OnboardingPayload;
 use rs_matter_controller::rs_matter::attest::X509DaaCert;
 use rs_matter_controller::rs_matter::cert::{
     MAX_CERT_DER_LEN, convert_matter_tlv_to_x509_der,
-    gen::{CertBuilder, MatterCertType},
+    r#gen::{CertBuilder, MatterCertType},
 };
 use rs_matter_controller::rs_matter::crypto::{derive_compressed_fabric_id, generate_p256_keypair};
 use rs_matter_controller::rs_matter::ota::{OtaDigestType, OtaImageHeader};

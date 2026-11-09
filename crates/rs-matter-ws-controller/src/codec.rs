@@ -589,20 +589,20 @@ impl ClusterCodecRegistry {
         let primary_key = canonical_key(&schema.name);
         if !primary_key.is_empty() {
             self.clusters_by_name.insert(primary_key.clone(), id);
-            if let Some(stripped) = primary_key.strip_suffix("cluster") {
-                if !stripped.is_empty() {
-                    self.clusters_by_name.insert(stripped.to_string(), id);
-                }
+            if let Some(stripped) = primary_key.strip_suffix("cluster")
+                && !stripped.is_empty()
+            {
+                self.clusters_by_name.insert(stripped.to_string(), id);
             }
         }
         for alias in &schema.aliases {
             let alias_key = canonical_key(alias);
             if !alias_key.is_empty() {
                 self.clusters_by_name.insert(alias_key.clone(), id);
-                if let Some(stripped) = alias_key.strip_suffix("cluster") {
-                    if !stripped.is_empty() {
-                        self.clusters_by_name.insert(stripped.to_string(), id);
-                    }
+                if let Some(stripped) = alias_key.strip_suffix("cluster")
+                    && !stripped.is_empty()
+                {
+                    self.clusters_by_name.insert(stripped.to_string(), id);
                 }
             }
         }
@@ -647,20 +647,18 @@ impl ClusterCodecRegistry {
     #[must_use]
     pub fn cluster_id_by_name(&self, name: &str) -> Option<u32> {
         let trimmed = name.trim();
-        if let Ok(id) = trimmed.parse::<u32>() {
-            if self.clusters_by_id.contains_key(&id) {
-                return Some(id);
-            }
+        if let Ok(id) = trimmed.parse::<u32>()
+            && self.clusters_by_id.contains_key(&id)
+        {
+            return Some(id);
         }
         if let Some(hex_part) = trimmed
             .strip_prefix("0x")
             .or_else(|| trimmed.strip_prefix("0X"))
+            && let Ok(id) = u32::from_str_radix(hex_part, 16)
+            && self.clusters_by_id.contains_key(&id)
         {
-            if let Ok(id) = u32::from_str_radix(hex_part, 16) {
-                if self.clusters_by_id.contains_key(&id) {
-                    return Some(id);
-                }
-            }
+            return Some(id);
         }
         let key = canonical_key(trimmed);
         self.clusters_by_name.get(&key).copied().or_else(|| {
@@ -698,10 +696,10 @@ impl ClusterCodecRegistry {
     /// Look up an attribute definition on `cluster_id` (falling back to global attributes `0xFFF8..=0xFFFD`).
     #[must_use]
     pub fn attribute(&self, cluster_id: u32, attr_id: u32) -> Option<&CustomAttributeDef> {
-        if let Some(cluster) = self.clusters_by_id.get(&cluster_id) {
-            if let Some(attr) = cluster.attribute(attr_id) {
-                return Some(attr);
-            }
+        if let Some(cluster) = self.clusters_by_id.get(&cluster_id)
+            && let Some(attr) = cluster.attribute(attr_id)
+        {
+            return Some(attr);
         }
         self.global_attributes.iter().find(|a| a.id == attr_id)
     }
@@ -907,16 +905,16 @@ impl ClusterCodecRegistry {
         tlv: &TlvValue,
     ) -> serde_json::Value {
         if let Some(cluster) = self.clusters_by_id.get(&cluster_id) {
-            if let Some(resp_cmd) = cluster.response_command(command_id) {
-                if !resp_cmd.response_fields.is_empty() {
-                    let schema = ClusterFieldType::Struct(resp_cmd.response_fields.clone());
-                    return decode_tlv_with_type(
-                        tlv,
-                        &schema,
-                        SerializationMode::NameBased,
-                        Some(&cluster.name),
-                    );
-                }
+            if let Some(resp_cmd) = cluster.response_command(command_id)
+                && !resp_cmd.response_fields.is_empty()
+            {
+                let schema = ClusterFieldType::Struct(resp_cmd.response_fields.clone());
+                return decode_tlv_with_type(
+                    tlv,
+                    &schema,
+                    SerializationMode::NameBased,
+                    Some(&cluster.name),
+                );
             }
             if let Some(req_cmd) = cluster.command(command_id) {
                 if !req_cmd.response_fields.is_empty() {
@@ -963,19 +961,19 @@ impl ClusterCodecRegistry {
         event_id: u32,
         tlv: &TlvValue,
     ) -> serde_json::Value {
-        if let Some(cluster) = self.clusters_by_id.get(&cluster_id) {
-            if let Some(evt) = cluster.event(event_id) {
-                if evt.fields.is_empty() {
-                    return serde_json::Value::Object(serde_json::Map::new());
-                }
-                let schema = ClusterFieldType::Struct(evt.fields.clone());
-                return decode_tlv_with_type(
-                    tlv,
-                    &schema,
-                    SerializationMode::NameBased,
-                    Some(&cluster.name),
-                );
+        if let Some(cluster) = self.clusters_by_id.get(&cluster_id)
+            && let Some(evt) = cluster.event(event_id)
+        {
+            if evt.fields.is_empty() {
+                return serde_json::Value::Object(serde_json::Map::new());
             }
+            let schema = ClusterFieldType::Struct(evt.fields.clone());
+            return decode_tlv_with_type(
+                tlv,
+                &schema,
+                SerializationMode::NameBased,
+                Some(&cluster.name),
+            );
         }
         decode_tlv_unmodeled(tlv)
     }
@@ -1069,16 +1067,15 @@ impl ClusterCodecRegistry {
         let mut matched: BTreeSet<(u16, u32, u32)> = BTreeSet::new();
 
         for key in attributes.keys() {
-            if let Ok(concrete) = AttributePath::parse_concrete(key) {
-                if let (Some(ep), Some(cl), Some(at)) = (
+            if let Ok(concrete) = AttributePath::parse_concrete(key)
+                && let (Some(ep), Some(cl), Some(at)) = (
                     concrete.endpoint_id(),
                     concrete.cluster_id(),
                     concrete.attribute_id(),
-                ) {
-                    if selector.matches(ep, cl, at) {
-                        matched.insert((ep, cl, at));
-                    }
-                }
+                )
+                && selector.matches(ep, cl, at)
+            {
+                matched.insert((ep, cl, at));
             }
         }
 
@@ -1137,16 +1134,15 @@ pub fn expand_wildcard_attribute_path(
 
     let mut out = BTreeMap::new();
     for (key, val) in attributes {
-        if let Ok(concrete) = AttributePath::parse_concrete(key) {
-            if let (Some(ep), Some(cl), Some(at)) = (
+        if let Ok(concrete) = AttributePath::parse_concrete(key)
+            && let (Some(ep), Some(cl), Some(at)) = (
                 concrete.endpoint_id(),
                 concrete.cluster_id(),
                 concrete.attribute_id(),
-            ) {
-                if selector.matches(ep, cl, at) {
-                    out.insert(key.clone(), val.clone());
-                }
-            }
+            )
+            && selector.matches(ep, cl, at)
+        {
+            out.insert(key.clone(), val.clone());
         }
     }
     Ok(out)
@@ -1246,13 +1242,13 @@ pub fn is_bridge_node(attributes: &AttributesData) -> bool {
 /// or `DataModelRevision` (`"0/40/0"`).
 #[must_use]
 pub fn determine_matter_version(attributes: &AttributesData) -> Option<String> {
-    if let Some(spec) = attributes.get("0/40/21").and_then(json_value_as_u64) {
-        if spec > 0 {
-            let major = (spec >> 24) & 0xFF;
-            let minor = (spec >> 16) & 0xFF;
-            let patch = (spec >> 8) & 0xFF;
-            return Some(format!("{major}.{minor}.{patch}"));
-        }
+    if let Some(spec) = attributes.get("0/40/21").and_then(json_value_as_u64)
+        && spec > 0
+    {
+        let major = (spec >> 24) & 0xFF;
+        let minor = (spec >> 16) & 0xFF;
+        let patch = (spec >> 8) & 0xFF;
+        return Some(format!("{major}.{minor}.{patch}"));
     }
     if let Some(dm_rev) = attributes.get("0/40/0").and_then(json_value_as_u64) {
         if dm_rev <= 16 {
@@ -1279,18 +1275,19 @@ pub fn compute_endpoint_parents(attributes: &AttributesData) -> EndpointParentsD
             continue;
         };
         all_endpoints.insert(ep);
-        if parsed.cluster_id() == Some(29) && parsed.attribute_id() == Some(3) {
-            if let Some(arr) = val.as_array() {
-                let parts: Vec<u16> = arr
-                    .iter()
-                    .filter_map(json_value_as_u64)
-                    .filter_map(|v| u16::try_from(v).ok())
-                    .collect();
-                for &child in &parts {
-                    all_endpoints.insert(child);
-                }
-                parts_by_endpoint.insert(ep, parts);
+        if parsed.cluster_id() == Some(29)
+            && parsed.attribute_id() == Some(3)
+            && let Some(arr) = val.as_array()
+        {
+            let parts: Vec<u16> = arr
+                .iter()
+                .filter_map(json_value_as_u64)
+                .filter_map(|v| u16::try_from(v).ok())
+                .collect();
+            for &child in &parts {
+                all_endpoints.insert(child);
             }
+            parts_by_endpoint.insert(ep, parts);
         }
     }
 
@@ -1603,10 +1600,10 @@ fn encode_json_with_type(
             if let Some(b) = value.as_bool() {
                 return Ok(TlvValue::Bool(b));
             }
-            if let Some(u) = json_value_as_u64(value) {
-                if u <= 1 {
-                    return Ok(TlvValue::Bool(u != 0));
-                }
+            if let Some(u) = json_value_as_u64(value)
+                && u <= 1
+            {
+                return Ok(TlvValue::Bool(u != 0));
             }
             Err(CodecError::TypeMismatch {
                 expected: "bool".to_string(),
@@ -1834,10 +1831,10 @@ fn encode_json_struct_fields(
         if matched_keys.contains(k) {
             continue;
         }
-        if let Ok(tag) = k.parse::<u8>() {
-            if !out_fields.iter().any(|(t, _)| *t == tag) {
-                out_fields.push((tag, encode_json_unmodeled(v)?));
-            }
+        if let Ok(tag) = k.parse::<u8>()
+            && !out_fields.iter().any(|(t, _)| *t == tag)
+        {
+            out_fields.push((tag, encode_json_unmodeled(v)?));
         }
     }
 
@@ -1874,14 +1871,14 @@ pub fn encode_json_unmodeled(value: &serde_json::Value) -> Result<TlvValue, Code
             })
         }
         serde_json::Value::String(s) => {
-            if let Some(rest) = s.strip_prefix('\u{e000}') {
-                if let Some((_marker, num_part)) = rest.split_once(':') {
-                    if let Ok(u) = num_part.trim().parse::<u64>() {
-                        return Ok(TlvValue::Unsigned(u));
-                    }
-                    if let Ok(i) = num_part.trim().parse::<i64>() {
-                        return Ok(TlvValue::Signed(i));
-                    }
+            if let Some(rest) = s.strip_prefix('\u{e000}')
+                && let Some((_marker, num_part)) = rest.split_once(':')
+            {
+                if let Ok(u) = num_part.trim().parse::<u64>() {
+                    return Ok(TlvValue::Unsigned(u));
+                }
+                if let Ok(i) = num_part.trim().parse::<i64>() {
+                    return Ok(TlvValue::Signed(i));
                 }
             }
             if let Some(hex_str) = s.strip_prefix("hex:").or_else(|| s.strip_prefix("HEX:")) {
@@ -2116,10 +2113,10 @@ fn decode_f32_from_u64(u: u64) -> f32 {
     if u == 0 {
         return 0.0;
     }
-    if let Ok(bits) = u32::try_from(u) {
-        if is_normal_f32_bits(bits) {
-            return f32::from_bits(bits);
-        }
+    if let Ok(bits) = u32::try_from(u)
+        && is_normal_f32_bits(bits)
+    {
+        return f32::from_bits(bits);
     }
     u as f32
 }
@@ -2154,10 +2151,10 @@ fn i128_to_json_value(val: i128) -> serde_json::Value {
     if let Ok(i) = i64::try_from(val) {
         return serde_json::Value::Number(serde_json::Number::from(i));
     }
-    if val >= 0 {
-        if let Ok(v) = json_number_from_u128(val as u128) {
-            return v;
-        }
+    if val >= 0
+        && let Ok(v) = json_number_from_u128(val as u128)
+    {
+        return v;
     }
     json_number_from_i128(val).unwrap_or(serde_json::Value::Null)
 }
@@ -2171,10 +2168,10 @@ fn json_value_as_u64(val: &serde_json::Value) -> Option<u64> {
     }
     if let Some(s) = val.as_str() {
         let trimmed = s.trim();
-        if let Some(rest) = trimmed.strip_prefix('\u{e000}') {
-            if let Some((_marker, num_part)) = rest.split_once(':') {
-                return num_part.trim().parse::<u64>().ok();
-            }
+        if let Some(rest) = trimmed.strip_prefix('\u{e000}')
+            && let Some((_marker, num_part)) = rest.split_once(':')
+        {
+            return num_part.trim().parse::<u64>().ok();
         }
         if let Some(hex_part) = trimmed
             .strip_prefix("0x")
@@ -2214,20 +2211,18 @@ fn parse_json_u128(val: &serde_json::Value, field_name: &str) -> Result<u128, Co
     }
     if let Some(s) = val.as_str() {
         let trimmed = s.trim();
-        if let Some(rest) = trimmed.strip_prefix('\u{e000}') {
-            if let Some((_marker, num_part)) = rest.split_once(':') {
-                if let Ok(u) = num_part.trim().parse::<u128>() {
-                    return Ok(u);
-                }
-            }
+        if let Some(rest) = trimmed.strip_prefix('\u{e000}')
+            && let Some((_marker, num_part)) = rest.split_once(':')
+            && let Ok(u) = num_part.trim().parse::<u128>()
+        {
+            return Ok(u);
         }
         if let Some(hex_part) = trimmed
             .strip_prefix("0x")
             .or_else(|| trimmed.strip_prefix("0X"))
+            && let Ok(u) = u128::from_str_radix(hex_part, 16)
         {
-            if let Ok(u) = u128::from_str_radix(hex_part, 16) {
-                return Ok(u);
-            }
+            return Ok(u);
         }
         if trimmed.starts_with('-') {
             return Err(CodecError::OutOfRange {
@@ -2260,20 +2255,18 @@ fn parse_json_i128(val: &serde_json::Value, field_name: &str) -> Result<i128, Co
     }
     if let Some(s) = val.as_str() {
         let trimmed = s.trim();
-        if let Some(rest) = trimmed.strip_prefix('\u{e000}') {
-            if let Some((_marker, num_part)) = rest.split_once(':') {
-                if let Ok(i) = num_part.trim().parse::<i128>() {
-                    return Ok(i);
-                }
-            }
+        if let Some(rest) = trimmed.strip_prefix('\u{e000}')
+            && let Some((_marker, num_part)) = rest.split_once(':')
+            && let Ok(i) = num_part.trim().parse::<i128>()
+        {
+            return Ok(i);
         }
         if let Some(hex_part) = trimmed
             .strip_prefix("0x")
             .or_else(|| trimmed.strip_prefix("0X"))
+            && let Ok(i) = i128::from_str_radix(hex_part, 16)
         {
-            if let Ok(i) = i128::from_str_radix(hex_part, 16) {
-                return Ok(i);
-            }
+            return Ok(i);
         }
         if let Ok(i) = trimmed.parse::<i128>() {
             return Ok(i);
@@ -2289,15 +2282,15 @@ fn parse_json_f64(val: &serde_json::Value, field_name: &str) -> Result<f64, Code
     if let Some(f) = val.as_f64() {
         return Ok(f);
     }
-    if let serde_json::Value::Number(num) = val {
-        if let Ok(f) = num.to_string().parse::<f64>() {
-            return Ok(f);
-        }
+    if let serde_json::Value::Number(num) = val
+        && let Ok(f) = num.to_string().parse::<f64>()
+    {
+        return Ok(f);
     }
-    if let Some(s) = val.as_str() {
-        if let Ok(f) = s.trim().parse::<f64>() {
-            return Ok(f);
-        }
+    if let Some(s) = val.as_str()
+        && let Ok(f) = s.trim().parse::<f64>()
+    {
+        return Ok(f);
     }
     Err(CodecError::TypeMismatch {
         expected: format!("floating-point number for `{field_name}`"),

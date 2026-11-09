@@ -535,10 +535,10 @@ impl CliOptions {
 
         let raw_args: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
         let mut idx = 0;
-        if let Some(first) = raw_args.first() {
-            if !first.starts_with('-') {
-                idx = 1;
-            }
+        if let Some(first) = raw_args.first()
+            && !first.starts_with('-')
+        {
+            idx = 1;
         }
 
         let mut options = Self::default();
@@ -884,12 +884,12 @@ impl CliOptions {
                     options.deprecated_warnings.push(warning);
                 }
                 "--disable-server-interactions" => {
-                    if inline_val.is_none() {
-                        if let Some(next) = raw_args.get(idx) {
-                            if !next.starts_with('-') && parse_bool_str(next).is_ok() {
-                                idx += 1;
-                            }
-                        }
+                    if inline_val.is_none()
+                        && let Some(next) = raw_args.get(idx)
+                        && !next.starts_with('-')
+                        && parse_bool_str(next).is_ok()
+                    {
+                        idx += 1;
                     }
                     let warning = format_deprecated_warning(flag);
                     eprintln!("{warning}");
@@ -1083,11 +1083,11 @@ fn take_required_value(
     if let Some(v) = inline_val {
         return Ok(v.to_string());
     }
-    if let Some(next) = raw_args.get(*idx) {
-        if !next.starts_with("--") {
-            *idx += 1;
-            return Ok(next.clone());
-        }
+    if let Some(next) = raw_args.get(*idx)
+        && !next.starts_with("--")
+    {
+        *idx += 1;
+        return Ok(next.clone());
     }
     Err(CliError::MissingValue(flag.to_string()))
 }
@@ -1100,31 +1100,30 @@ fn take_optional_value(
     if let Some(v) = inline_val {
         return Some(v.to_string());
     }
-    if let Some(next) = raw_args.get(*idx) {
-        if !next.starts_with('-') {
-            *idx += 1;
-            return Some(next.clone());
-        }
+    if let Some(next) = raw_args.get(*idx)
+        && !next.starts_with('-')
+    {
+        *idx += 1;
+        return Some(next.clone());
     }
     None
 }
 
 fn expand_tilde_path(raw: &str, env_map: &BTreeMap<String, String>) -> PathBuf {
     let trimmed = raw.trim();
-    if trimmed == "~" || trimmed.starts_with("~/") {
-        if let Some(home) = env_map
+    if (trimmed == "~" || trimmed.starts_with("~/"))
+        && let Some(home) = env_map
             .get("HOME")
             .or_else(|| env_map.get("USERPROFILE"))
             .cloned()
             .or_else(|| std::env::var("HOME").ok())
-        {
-            let home_trimmed = home.trim();
-            if !home_trimmed.is_empty() {
-                if trimmed == "~" {
-                    return PathBuf::from(home_trimmed);
-                }
-                return PathBuf::from(home_trimmed).join(&trimmed[2..]);
+    {
+        let home_trimmed = home.trim();
+        if !home_trimmed.is_empty() {
+            if trimmed == "~" {
+                return PathBuf::from(home_trimmed);
             }
+            return PathBuf::from(home_trimmed).join(&trimmed[2..]);
         }
     }
     PathBuf::from(trimmed)
@@ -1510,11 +1509,11 @@ pub fn discover_host_network_interfaces() -> Vec<NetworkInterfaceInfo> {
         }
     }
 
-    if let Ok(output) = Command::new("ip").args(["-o", "addr", "show"]).output() {
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            merge_ip_o_addr_output(&mut map, &stdout);
-        }
+    if let Ok(output) = Command::new("ip").args(["-o", "addr", "show"]).output()
+        && output.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        merge_ip_o_addr_output(&mut map, &stdout);
     }
 
     if let Ok(inet6_content) = fs::read_to_string("/proc/net/if_inet6") {
@@ -1524,13 +1523,12 @@ pub fn discover_host_network_interfaces() -> Vec<NetworkInterfaceInfo> {
     let has_addresses = map
         .values()
         .any(|iface| !iface.ipv4_addrs.is_empty() || !iface.ipv6_addrs.is_empty());
-    if map.is_empty() || !has_addresses {
-        if let Ok(output) = Command::new("ifconfig").output() {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                merge_ifconfig_output(&mut map, &stdout);
-            }
-        }
+    if (map.is_empty() || !has_addresses)
+        && let Ok(output) = Command::new("ifconfig").output()
+        && output.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        merge_ifconfig_output(&mut map, &stdout);
     }
 
     map.into_values().collect()
@@ -1606,17 +1604,17 @@ pub fn merge_ip_o_addr_output(map: &mut BTreeMap<String, NetworkInterfaceInfo>, 
 
         match family {
             "inet" => {
-                if let Ok(v4) = ip_str.parse::<Ipv4Addr>() {
-                    if !entry.ipv4_addrs.contains(&v4) {
-                        entry.ipv4_addrs.push(v4);
-                    }
+                if let Ok(v4) = ip_str.parse::<Ipv4Addr>()
+                    && !entry.ipv4_addrs.contains(&v4)
+                {
+                    entry.ipv4_addrs.push(v4);
                 }
             }
             "inet6" => {
-                if let Ok(v6) = ip_str.parse::<Ipv6Addr>() {
-                    if !entry.ipv6_addrs.contains(&v6) {
-                        entry.ipv6_addrs.push(v6);
-                    }
+                if let Ok(v6) = ip_str.parse::<Ipv6Addr>()
+                    && !entry.ipv6_addrs.contains(&v6)
+                {
+                    entry.ipv6_addrs.push(v6);
                 }
             }
             _ => {}
@@ -1665,12 +1663,11 @@ pub fn merge_ifconfig_output(map: &mut BTreeMap<String, NetworkInterfaceInfo>, c
 
             let mut explicit_index: Option<u32> = None;
             for pair in tokens.windows(2) {
-                if pair[0] == "index" {
-                    if let Ok(idx) = pair[1].parse::<u32>() {
-                        if idx > 0 {
-                            explicit_index = Some(idx);
-                        }
-                    }
+                if pair[0] == "index"
+                    && let Ok(idx) = pair[1].parse::<u32>()
+                    && idx > 0
+                {
+                    explicit_index = Some(idx);
                 }
             }
 
@@ -1714,12 +1711,11 @@ pub fn merge_ifconfig_output(map: &mut BTreeMap<String, NetworkInterfaceInfo>, c
                     continue;
                 };
                 let ip_candidate = raw_ip_token.split('/').next().unwrap_or(raw_ip_token);
-                if let Ok(v4) = ip_candidate.parse::<Ipv4Addr>() {
-                    if let Some(entry) = map.get_mut(ifname) {
-                        if !entry.ipv4_addrs.contains(&v4) {
-                            entry.ipv4_addrs.push(v4);
-                        }
-                    }
+                if let Ok(v4) = ip_candidate.parse::<Ipv4Addr>()
+                    && let Some(entry) = map.get_mut(ifname)
+                    && !entry.ipv4_addrs.contains(&v4)
+                {
+                    entry.ipv4_addrs.push(v4);
                 }
             }
             "inet6" => {
@@ -1744,22 +1740,22 @@ pub fn merge_ifconfig_output(map: &mut BTreeMap<String, NetworkInterfaceInfo>, c
                             Some(hex_str) => u32::from_str_radix(hex_str, 16).ok(),
                             None => pair[1].parse::<u32>().ok(),
                         };
-                        if let Some(sid) = parsed_scope {
-                            if sid > 0 {
-                                explicit_scope_id = Some(sid);
-                            }
+                        if let Some(sid) = parsed_scope
+                            && sid > 0
+                        {
+                            explicit_scope_id = Some(sid);
                         }
                     }
                 }
 
-                if let Ok(v6) = without_zone.parse::<Ipv6Addr>() {
-                    if let Some(entry) = map.get_mut(ifname) {
-                        if let Some(sid) = explicit_scope_id {
-                            entry.scope_id = sid;
-                        }
-                        if !entry.ipv6_addrs.contains(&v6) {
-                            entry.ipv6_addrs.push(v6);
-                        }
+                if let Ok(v6) = without_zone.parse::<Ipv6Addr>()
+                    && let Some(entry) = map.get_mut(ifname)
+                {
+                    if let Some(sid) = explicit_scope_id {
+                        entry.scope_id = sid;
+                    }
+                    if !entry.ipv6_addrs.contains(&v6) {
+                        entry.ipv6_addrs.push(v6);
                     }
                 }
             }

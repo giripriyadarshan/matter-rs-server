@@ -269,13 +269,13 @@ impl<'de> Deserialize<'de> for U64OrBigInt {
             }
 
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                if let Some(key) = map.next_key::<String>()? {
-                    if key == "$serde_json::private::Number" || key == "$bigint" {
-                        let raw: String = map.next_value()?;
-                        return raw.parse::<U64OrBigInt>().map_err(|e| {
-                            de::Error::custom(format!("invalid u64 number `{raw}`: {e}"))
-                        });
-                    }
+                if let Some(key) = map.next_key::<String>()?
+                    && (key == "$serde_json::private::Number" || key == "$bigint")
+                {
+                    let raw: String = map.next_value()?;
+                    return raw.parse::<U64OrBigInt>().map_err(|e| {
+                        de::Error::custom(format!("invalid u64 number `{raw}`: {e}"))
+                    });
                 }
                 Err(de::Error::custom("expected integer or numeric string"))
             }
@@ -390,13 +390,13 @@ impl<'de> Deserialize<'de> for U128OrBigInt {
             }
 
             fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                if let Some(key) = map.next_key::<String>()? {
-                    if key == "$serde_json::private::Number" || key == "$bigint" {
-                        let raw: String = map.next_value()?;
-                        return raw.parse::<U128OrBigInt>().map_err(|e| {
-                            de::Error::custom(format!("invalid u128 number `{raw}`: {e}"))
-                        });
-                    }
+                if let Some(key) = map.next_key::<String>()?
+                    && (key == "$serde_json::private::Number" || key == "$bigint")
+                {
+                    let raw: String = map.next_value()?;
+                    return raw.parse::<U128OrBigInt>().map_err(|e| {
+                        de::Error::custom(format!("invalid u128 number `{raw}`: {e}"))
+                    });
                 }
                 Err(de::Error::custom(
                     "expected 128-bit integer or numeric string",
@@ -2211,25 +2211,25 @@ impl EventMessage {
     /// Validates event-specific payload invariants (such as `[node_id, attribute_path, value]`
     /// tuple format for `attribute_updated`).
     pub fn validate(&self) -> Result<(), WsClientError> {
-        if self.event == EventName::AttributeUpdated {
-            if let Some(arr) = self.data.as_array() {
-                if arr.len() != 3 {
-                    return Err(WsClientError::InvalidEventMessage(
-                        "attribute_updated tuple must have 3 elements [node_id, path, value]"
-                            .to_string(),
-                    ));
-                }
-                let Some(path_str) = arr[1].as_str() else {
-                    return Err(WsClientError::InvalidEventMessage(
-                        "attribute_updated element 1 must be an AttributePath string".to_string(),
-                    ));
-                };
-                AttributePath::parse_concrete(path_str).map_err(|e| {
-                    WsClientError::InvalidEventMessage(format!(
-                        "invalid attribute_updated path `{path_str}`: {e}"
-                    ))
-                })?;
+        if self.event == EventName::AttributeUpdated
+            && let Some(arr) = self.data.as_array()
+        {
+            if arr.len() != 3 {
+                return Err(WsClientError::InvalidEventMessage(
+                    "attribute_updated tuple must have 3 elements [node_id, path, value]"
+                        .to_string(),
+                ));
             }
+            let Some(path_str) = arr[1].as_str() else {
+                return Err(WsClientError::InvalidEventMessage(
+                    "attribute_updated element 1 must be an AttributePath string".to_string(),
+                ));
+            };
+            AttributePath::parse_concrete(path_str).map_err(|e| {
+                WsClientError::InvalidEventMessage(format!(
+                    "invalid attribute_updated path `{path_str}`: {e}"
+                ))
+            })?;
         }
         Ok(())
     }
@@ -2735,15 +2735,13 @@ impl CommissionWithCodeArgs {
                 details: "code must not be empty".to_string(),
             });
         }
-        if let Some(timeout) = self.discovery_timeout_s {
-            if !timeout.is_finite() || timeout <= 0.0 || timeout > MAX_DISCOVERY_TIMEOUT_S {
-                return Err(WsClientError::InvalidCommandArgs {
-                    error_code: ServerErrorCode::InvalidArguments,
-                    details: format!(
-                        "discovery_timeout_s must be in (0, {MAX_DISCOVERY_TIMEOUT_S}]"
-                    ),
-                });
-            }
+        if let Some(timeout) = self.discovery_timeout_s
+            && (!timeout.is_finite() || timeout <= 0.0 || timeout > MAX_DISCOVERY_TIMEOUT_S)
+        {
+            return Err(WsClientError::InvalidCommandArgs {
+                error_code: ServerErrorCode::InvalidArguments,
+                details: format!("discovery_timeout_s must be in (0, {MAX_DISCOVERY_TIMEOUT_S}]"),
+            });
         }
         Ok(())
     }
@@ -2832,15 +2830,13 @@ impl CommissionOnNetworkArgs {
                 details: "filter is required when filter_type is 1..=4".to_string(),
             });
         }
-        if let Some(timeout) = self.discovery_timeout_s {
-            if !timeout.is_finite() || timeout <= 0.0 || timeout > MAX_DISCOVERY_TIMEOUT_S {
-                return Err(WsClientError::InvalidCommandArgs {
-                    error_code: ServerErrorCode::InvalidArguments,
-                    details: format!(
-                        "discovery_timeout_s must be in (0, {MAX_DISCOVERY_TIMEOUT_S}]"
-                    ),
-                });
-            }
+        if let Some(timeout) = self.discovery_timeout_s
+            && (!timeout.is_finite() || timeout <= 0.0 || timeout > MAX_DISCOVERY_TIMEOUT_S)
+        {
+            return Err(WsClientError::InvalidCommandArgs {
+                error_code: ServerErrorCode::InvalidArguments,
+                details: format!("discovery_timeout_s must be in (0, {MAX_DISCOVERY_TIMEOUT_S}]"),
+            });
         }
         Ok(())
     }
@@ -4036,15 +4032,14 @@ impl WsClientTransport {
             )));
         }
         for line in header_str.lines().skip(1) {
-            if let Some((k, v)) = line.split_once(':') {
-                if k.trim().eq_ignore_ascii_case("sec-websocket-accept")
-                    && v.trim() != expected_accept
-                {
-                    return Err(WsClientError::WebSocketProtocol(format!(
-                        "Sec-WebSocket-Accept mismatch: expected `{expected_accept}`, got `{}`",
-                        v.trim()
-                    )));
-                }
+            if let Some((k, v)) = line.split_once(':')
+                && k.trim().eq_ignore_ascii_case("sec-websocket-accept")
+                && v.trim() != expected_accept
+            {
+                return Err(WsClientError::WebSocketProtocol(format!(
+                    "Sec-WebSocket-Accept mismatch: expected `{expected_accept}`, got `{}`",
+                    v.trim()
+                )));
             }
         }
 
@@ -4071,19 +4066,19 @@ impl WsClientTransport {
                 match opcode {
                     0x01 => {
                         if fin && fragmented_buf.is_empty() {
-                            if let Ok(text) = String::from_utf8(payload) {
-                                if inbound_tx.send(text).await.is_err() {
-                                    break;
-                                }
+                            if let Ok(text) = String::from_utf8(payload)
+                                && inbound_tx.send(text).await.is_err()
+                            {
+                                break;
                             }
                         } else {
                             fragmented_buf.extend_from_slice(&payload);
                             if fin {
                                 let bytes = std::mem::take(&mut fragmented_buf);
-                                if let Ok(text) = String::from_utf8(bytes) {
-                                    if inbound_tx.send(text).await.is_err() {
-                                        break;
-                                    }
+                                if let Ok(text) = String::from_utf8(bytes)
+                                    && inbound_tx.send(text).await.is_err()
+                                {
+                                    break;
                                 }
                             }
                         }
@@ -4092,10 +4087,10 @@ impl WsClientTransport {
                         fragmented_buf.extend_from_slice(&payload);
                         if fin {
                             let bytes = std::mem::take(&mut fragmented_buf);
-                            if let Ok(text) = String::from_utf8(bytes) {
-                                if inbound_tx.send(text).await.is_err() {
-                                    break;
-                                }
+                            if let Ok(text) = String::from_utf8(bytes)
+                                && inbound_tx.send(text).await.is_err()
+                            {
+                                break;
                             }
                         }
                     }
@@ -4144,10 +4139,10 @@ impl WsClientTransport {
         let header_str = String::from_utf8_lossy(&header_buf);
         let mut sec_key: Option<String> = None;
         for line in header_str.lines().skip(1) {
-            if let Some((k, v)) = line.split_once(':') {
-                if k.trim().eq_ignore_ascii_case("sec-websocket-key") {
-                    sec_key = Some(v.trim().to_string());
-                }
+            if let Some((k, v)) = line.split_once(':')
+                && k.trim().eq_ignore_ascii_case("sec-websocket-key")
+            {
+                sec_key = Some(v.trim().to_string());
             }
         }
         let sec_key = sec_key.ok_or_else(|| {
@@ -4182,10 +4177,10 @@ impl WsClientTransport {
         tokio::spawn(async move {
             while let Ok((fin, opcode, payload)) = read_rfc6455_frame(&mut reader).await {
                 if opcode == 0x01 && fin {
-                    if let Ok(text) = String::from_utf8(payload) {
-                        if inbound_tx.send(text).await.is_err() {
-                            break;
-                        }
+                    if let Ok(text) = String::from_utf8(payload)
+                        && inbound_tx.send(text).await.is_err()
+                    {
+                        break;
                     }
                 } else if opcode == 0x08 {
                     break;
@@ -4423,15 +4418,14 @@ impl MatterWsClient {
         tokio::spawn(async move {
             while let Some(raw_frame) = inbound_rx.recv().await {
                 if let Ok(event_msg) = serde_json::from_str::<EventMessage>(&raw_frame) {
-                    if event_msg.event == EventName::ServerInfoUpdated {
-                        if let Ok(updated_info) =
+                    if event_msg.event == EventName::ServerInfoUpdated
+                        && let Ok(updated_info) =
                             serde_json::from_value::<ServerInfoMessage>(event_msg.data.clone())
-                        {
-                            let mut guard = info_clone
-                                .write()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            *guard = updated_info;
-                        }
+                    {
+                        let mut guard = info_clone
+                            .write()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        *guard = updated_info;
                     }
                     event_tx_clone.send(event_msg).ok();
                     continue;

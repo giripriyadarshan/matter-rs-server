@@ -451,10 +451,10 @@ pub fn normalize_peer_ip(peer: &str) -> String {
     if lower == "127.0.0.1" || lower == "::1" || lower == "::ffff:127.0.0.1" {
         return "loopback".to_string();
     }
-    if let Some(v4_suffix) = lower.strip_prefix("::ffff:") {
-        if let Ok(v4) = v4_suffix.parse::<std::net::Ipv4Addr>() {
-            return normalize_ip_addr(IpAddr::V4(v4));
-        }
+    if let Some(v4_suffix) = lower.strip_prefix("::ffff:")
+        && let Ok(v4) = v4_suffix.parse::<std::net::Ipv4Addr>()
+    {
+        return normalize_ip_addr(IpAddr::V4(v4));
     }
 
     lower
@@ -954,14 +954,13 @@ impl OtaUploadRegistry {
 
     /// Ensure `<base_dir>/ota-uploads` exists as a real non-symlink directory with mode `0o700`.
     pub fn ensure_secure_temp_dir(&self) -> Result<(), OtaUploadError> {
-        if let Some(parent) = self.temp_dir.parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    OtaUploadError::StagingDirectory(format!(
-                        "failed to create parent directory: {e}"
-                    ))
-                })?;
-            }
+        if let Some(parent) = self.temp_dir.parent()
+            && !parent.as_os_str().is_empty()
+            && !parent.exists()
+        {
+            fs::create_dir_all(parent).map_err(|e| {
+                OtaUploadError::StagingDirectory(format!("failed to create parent directory: {e}"))
+            })?;
         }
 
         match fs::symlink_metadata(&self.temp_dir) {
@@ -1294,11 +1293,11 @@ impl OtaUploadRegistry {
         }
 
         // Enforce Content-Length upfront before opening the staging file.
-        if let Some(declared_len) = content_length {
-            if declared_len > max_size_bytes {
-                self.release_slot(clean_ticket_id, false);
-                return OtaHttpUploadResponse::payload_too_large(self.config.max_size_mb);
-            }
+        if let Some(declared_len) = content_length
+            && declared_len > max_size_bytes
+        {
+            self.release_slot(clean_ticket_id, false);
+            return OtaHttpUploadResponse::payload_too_large(self.config.max_size_mb);
         }
 
         if let Err(err) = self.ensure_secure_temp_dir() {

@@ -1154,14 +1154,13 @@ impl StaticFileHandler {
 
         if let Some(override_dir) = &self.config.override_dir {
             let candidate = override_dir.join(&rel_path);
-            if let Ok(meta) = fs::metadata(&candidate) {
-                if meta.is_file() {
-                    if let Ok(bytes) = fs::read(&candidate) {
-                        let mime = content_type_for_path(&rel_path);
-                        let body = if is_head { Vec::new() } else { bytes };
-                        return DashboardResponse::ok(mime, body);
-                    }
-                }
+            if let Ok(meta) = fs::metadata(&candidate)
+                && meta.is_file()
+                && let Ok(bytes) = fs::read(&candidate)
+            {
+                let mime = content_type_for_path(&rel_path);
+                let body = if is_head { Vec::new() } else { bytes };
+                return DashboardResponse::ok(mime, body);
             }
         }
 

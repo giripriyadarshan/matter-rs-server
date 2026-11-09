@@ -559,10 +559,10 @@ impl RotatingFileLogger {
         let path = path.into();
         validate_log_file_path(&path)?;
 
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|err| LoggingError::Io(err.to_string()))?;
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|err| LoggingError::Io(err.to_string()))?;
         }
 
         let new_path = Self::staging_new_path(&path);
@@ -1033,14 +1033,14 @@ impl<S: Subscriber> Layer<S> for MatterTracingLayer {
         let mut seen_paths: Vec<PathBuf> = Vec::new();
         let mut matching_file_loggers: Vec<RotatingFileLogger> = Vec::new();
         for ctrl in controllers.iter().rev() {
-            if let Some(fl) = ctrl.file_logger() {
-                if !fl.is_closed() {
-                    let path = fl.path().to_path_buf();
-                    if !seen_paths.contains(&path) {
-                        seen_paths.push(path);
-                        if ctrl.should_log_file(event_level) {
-                            matching_file_loggers.push(fl);
-                        }
+            if let Some(fl) = ctrl.file_logger()
+                && !fl.is_closed()
+            {
+                let path = fl.path().to_path_buf();
+                if !seen_paths.contains(&path) {
+                    seen_paths.push(path);
+                    if ctrl.should_log_file(event_level) {
+                        matching_file_loggers.push(fl);
                     }
                 }
             }

@@ -201,6 +201,351 @@ fn zero_panic_macros_unwrap_expect_or_unsafe_in_production_sources() {
     );
 }
 
+/// Scans `key = value` lines of a flat TOML file into `(table, key, value)` triples, where
+/// `table` is the enclosing `[table]` header (empty for the root table) and string quotes are
+/// stripped. Sufficient for this repository's manifests; not a general TOML parser.
+fn toml_entries(document: &str) -> Vec<(String, String, String)> {
+    let mut entries = Vec::new();
+    let mut table = String::new();
+    for raw_line in document.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.starts_with('[') {
+            table = line.trim_matches(['[', ']']).trim().to_string();
+        } else if let Some((key, value)) = line.split_once('=') {
+            entries.push((
+                table.clone(),
+                key.trim().to_string(),
+                value.trim().trim_matches('"').to_string(),
+            ));
+        }
+    }
+    entries
+}
+
+fn toml_value<'a>(
+    entries: &'a [(String, String, String)],
+    table: &str,
+    key: &str,
+) -> Option<&'a str> {
+    entries
+        .iter()
+        .find(|(t, k, _)| t == table && k == key)
+        .map(|(_, _, v)| v.as_str())
+}
+
+fn toml_inline_table_value<'a>(inline_table: &'a str, key: &str) -> Option<&'a str> {
+    inline_table
+        .trim()
+        .strip_prefix('{')?
+        .strip_suffix('}')?
+        .split(',')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(k, _)| k.trim() == key)
+        .map(|(_, v)| v.trim().trim_matches('"'))
+}
+
+/// Resolves a package's effective `[package]` `key` the way Cargo does: the package's own value,
+/// or for `key.workspace = true` the `[workspace.package]` value of the nearest `Cargo.toml` (the
+/// package's own, then its ancestors') that declares a `[workspace]` table.
+fn resolve_package_field(package_dir: &Path, key: &str) -> String {
+    let manifest = package_dir.join("Cargo.toml");
+    let entries = toml_entries(
+        &fs::read_to_string(&manifest)
+            .unwrap_or_else(|err| panic!("read `{}`: {err}", manifest.display())),
+    );
+    if let Some(value) = toml_value(&entries, "package", key).filter(|v| !v.is_empty()) {
+        return value.to_string();
+    }
+    let inherit_key = format!("{key}.workspace");
+    assert_eq!(
+        toml_value(&entries, "package", &inherit_key),
+        Some("true"),
+        "`{}` `[package]` declares neither `{key}` nor `{inherit_key} = true`",
+        manifest.display()
+    );
+    let (workspace_manifest, workspace_document) = package_dir
+        .ancestors()
+        .map(|dir| dir.join("Cargo.toml"))
+        .find_map(|candidate| {
+            let document = fs::read_to_string(&candidate).ok()?;
+            let declares_workspace = document.lines().any(|line| {
+                let line = line.split('#').next().unwrap_or("").trim();
+                line == "[workspace]" || line.starts_with("[workspace.")
+            });
+            declares_workspace.then_some((candidate, document))
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "`{}` inherits `{key}`, but no `Cargo.toml` at or above it declares `[workspace]`",
+                manifest.display()
+            )
+        });
+    toml_value(&toml_entries(&workspace_document), "workspace.package", key)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            panic!(
+                "`{}` `[workspace.package]` does not declare `{key}`",
+                workspace_manifest.display()
+            )
+        })
+}
+
+fn is_identifier_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Byte offsets of `token` in `code`, skipping matches inside longer identifiers.
+fn token_offsets(code: &str, token: &str) -> Vec<usize> {
+    code.match_indices(token)
+        .map(|(pos, _)| pos)
+        .filter(|&pos| {
+            !code[..pos].ends_with(is_identifier_char)
+                && !code[pos + token.len()..].starts_with(is_identifier_char)
+        })
+        .collect()
+}
+
+/// Whether the raw `gen` identifier at byte `pos` of `code` names upstream's `cert` submodule,
+/// either as a direct `cert::` path segment or as a direct item of a `cert::{..}` use group.
+fn names_upstream_cert_gen_module(code: &str, pos: usize) -> bool {
+    let mut prefix = code[..pos].trim_end();
+    if prefix.ends_with(['{', ',']) {
+        let mut depth = 0usize;
+        let mut group_open = None;
+        for (idx, ch) in prefix.char_indices().rev() {
+            match ch {
+                '}' => depth += 1,
+                '{' if depth == 0 => {
+                    group_open = Some(idx);
+                    break;
+                }
+                '{' => depth -= 1,
+                ';' if depth == 0 => break,
+                _ => {}
+            }
+        }
+        let Some(group_open) = group_open else {
+            return false;
+        };
+        prefix = prefix[..group_open].trim_end();
+    }
+    prefix
+        .strip_suffix("::")
+        .and_then(|parent| parent.trim_end().strip_suffix("cert"))
+        .is_some_and(|before| !before.ends_with(is_identifier_char))
+}
+
+#[test]
+fn workspace_toolchain_edition_and_msrv_invariants() {
+    let root = repo_root();
+
+    let root_manifest =
+        toml_entries(&fs::read_to_string(root.join("Cargo.toml")).expect("read root Cargo.toml"));
+    assert_eq!(
+        toml_value(&root_manifest, "workspace", "resolver"),
+        Some("3"),
+        "root Cargo.toml `[workspace]` must declare `resolver = \"3\"`"
+    );
+    let workspace_edition = toml_value(&root_manifest, "workspace.package", "edition")
+        .filter(|v| !v.is_empty())
+        .expect("root Cargo.toml `[workspace.package]` must declare `edition`");
+    let workspace_rust_version = toml_value(&root_manifest, "workspace.package", "rust-version")
+        .filter(|v| !v.is_empty())
+        .expect("root Cargo.toml `[workspace.package]` must declare `rust-version`");
+    for (table, key, value) in &root_manifest {
+        let leaf_key = key.rsplit('.').next().unwrap_or(key);
+        assert!(
+            !matches!(leaf_key, "edition" | "rust-version")
+                || (table == "workspace.package" && key == leaf_key),
+            "root Cargo.toml `[{table}]` declares `{key} = {value}`; declare `edition` and \
+             `rust-version` only in `[workspace.package]`"
+        );
+    }
+
+    let mut member_manifests: Vec<PathBuf> = fs::read_dir(root.join("crates"))
+        .expect("read crates directory")
+        .map(|entry| entry.expect("crates dir entry").path().join("Cargo.toml"))
+        .filter(|manifest| manifest.is_file())
+        .collect();
+    member_manifests.sort();
+    assert!(
+        !member_manifests.is_empty(),
+        "no crates/*/Cargo.toml member manifests found"
+    );
+
+    let mut upstream_dependencies = Vec::new();
+    for manifest in &member_manifests {
+        let rel = manifest.strip_prefix(&root).unwrap_or(manifest).display();
+        let entries = toml_entries(&fs::read_to_string(manifest).expect("read member Cargo.toml"));
+        for key in ["edition.workspace", "rust-version.workspace"] {
+            assert_eq!(
+                toml_value(&entries, "package", key),
+                Some("true"),
+                "{rel} `[package]` must declare `{key} = true`"
+            );
+        }
+        assert_eq!(
+            toml_value(&entries, "lints", "workspace"),
+            Some("true"),
+            "{rel} must declare `[lints]` with `workspace = true`"
+        );
+        for (table, key, value) in &entries {
+            let leaf_key = key.rsplit('.').next().unwrap_or(key);
+            assert!(
+                leaf_key != "edition" && leaf_key != "rust-version",
+                "{rel} `[{table}]` declares its own `{key} = {value}`; inherit it from \
+                 `[workspace.package]` instead"
+            );
+            if key == "rs-matter-controller" && table.ends_with("dependencies") {
+                let dependency_path = toml_inline_table_value(value, "path").unwrap_or_else(|| {
+                    panic!(
+                        "{rel} `[{table}]` declares `rs-matter-controller = {value}`; the upstream \
+                         lockstep check needs a `{{ path = \"...\" }}` dependency"
+                    )
+                });
+                let package_dir = manifest
+                    .parent()
+                    .expect("member manifest directory")
+                    .join(dependency_path);
+                upstream_dependencies.push((rel.to_string(), package_dir));
+            }
+        }
+    }
+
+    let rustfmt_toml =
+        toml_entries(&fs::read_to_string(root.join("rustfmt.toml")).expect("read rustfmt.toml"));
+    for key in ["edition", "style_edition"] {
+        assert_eq!(
+            toml_value(&rustfmt_toml, "", key),
+            Some(workspace_edition),
+            "rustfmt.toml `{key}` must equal the workspace edition `{workspace_edition}`"
+        );
+    }
+
+    assert!(
+        !upstream_dependencies.is_empty(),
+        "no crates/*/Cargo.toml declares `rs-matter-controller = {{ path = \"...\" }}`, so the \
+         upstream edition and rust-version lockstep cannot be verified"
+    );
+    for (rel, package_dir) in &upstream_dependencies {
+        let package_dir = fs::canonicalize(package_dir).unwrap_or_else(|err| {
+            panic!(
+                "{rel}: cannot resolve the `rs-matter-controller` path dependency `{}`: {err}",
+                package_dir.display()
+            )
+        });
+        for (key, ours) in [
+            ("edition", workspace_edition),
+            ("rust-version", workspace_rust_version),
+        ] {
+            let upstream = resolve_package_field(&package_dir, key);
+            assert!(
+                upstream == ours,
+                "workspace `{key}` is `{ours}` but upstream `rs-matter-controller` ({}, the path \
+                 dependency of {rel}) resolves `{key}` to `{upstream}`; ADR-0001's 2026-11-09 \
+                 amendment requires changing `edition` and `rust-version` in lockstep with upstream",
+                package_dir.display()
+            );
+        }
+    }
+
+    let blame_ignore_revs = fs::read_to_string(root.join(".git-blame-ignore-revs"))
+        .expect("read .git-blame-ignore-revs");
+    let blame_lines: Vec<&str> = blame_ignore_revs.lines().collect();
+    let mut ignored_rev_count = 0usize;
+    for (line_idx, &line) in blame_lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        ignored_rev_count += 1;
+        let line_no = line_idx + 1;
+        assert!(
+            line.len() == 40
+                && line
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            ".git-blame-ignore-revs:{line_no}: `{line}` must be a full 40-character lowercase hex \
+             commit SHA"
+        );
+        let verify = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["rev-parse", "--verify", "--quiet"])
+            .arg(format!("{line}^{{commit}}"))
+            .output()
+            .expect("run git rev-parse");
+        assert!(
+            verify.status.success(),
+            ".git-blame-ignore-revs:{line_no}: `{line}` does not resolve to a commit with \
+             `git rev-parse --verify`"
+        );
+        let subject = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["log", "-1", "--format=%s", line, "--"])
+            .output()
+            .expect("run git log");
+        assert!(
+            subject.status.success(),
+            ".git-blame-ignore-revs:{line_no}: `git log -1 --format=%s {line}` failed"
+        );
+        let expected_comment = format!("# {}", String::from_utf8_lossy(&subject.stdout).trim_end());
+        let comment_above = line_idx.checked_sub(1).map(|idx| blame_lines[idx]);
+        assert!(
+            comment_above == Some(expected_comment.as_str()),
+            ".git-blame-ignore-revs:{line_no}: the line above `{line}` must be its commit subject \
+             comment `{expected_comment}`, found {comment_above:?}"
+        );
+    }
+    assert!(
+        ignored_rev_count > 0,
+        ".git-blame-ignore-revs must list at least one format-only commit SHA"
+    );
+
+    // Assembled with `concat!` so this file does not match its own needles.
+    let legacy_expr_fragment = concat!("expr", "_2021");
+    let raw_gen_identifier = concat!("r#", "gen");
+    let mut crate_files = Vec::new();
+    collect_files(&root.join("crates"), &mut crate_files);
+    crate_files.sort();
+    let mut violations = Vec::new();
+    for file in crate_files {
+        if file.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        let rel = file.strip_prefix(&root).unwrap_or(&file).display();
+        let code = fs::read_to_string(&file)
+            .expect("read rust source")
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let line_no = |pos: usize| code[..pos].matches('\n').count() + 1;
+        for pos in token_offsets(&code, legacy_expr_fragment) {
+            violations.push(format!(
+                "{rel}:{}: `{legacy_expr_fragment}` fragment specifier; use plain `expr`",
+                line_no(pos)
+            ));
+        }
+        for pos in token_offsets(&code, raw_gen_identifier) {
+            if !names_upstream_cert_gen_module(&code, pos) {
+                violations.push(format!(
+                    "{rel}:{}: `{raw_gen_identifier}` outside upstream's \
+                     `cert::{raw_gen_identifier}` import path",
+                    line_no(pos)
+                ));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "Edition 2024 hygiene violated (CODING_STANDARDS.md Section 6):\n{}",
+        violations.join("\n")
+    );
+}
+
 #[test]
 fn zero_forbidden_glossary_synonyms_in_production_identifiers() {
     let root = repo_root();
@@ -596,12 +941,12 @@ fn extract_markdown_link_targets(line: &str) -> Vec<&str> {
         let after = &rest[mid_pos + 2..];
         if let Some(open_pos) = before.rfind('[') {
             let label = &before[open_pos + 1..];
-            if !label.contains(']') {
-                if let Some(close_pos) = after.find(')') {
-                    targets.push(&after[..close_pos]);
-                    rest = &after[close_pos + 1..];
-                    continue;
-                }
+            if !label.contains(']')
+                && let Some(close_pos) = after.find(')')
+            {
+                targets.push(&after[..close_pos]);
+                rest = &after[close_pos + 1..];
+                continue;
             }
         }
         rest = after;

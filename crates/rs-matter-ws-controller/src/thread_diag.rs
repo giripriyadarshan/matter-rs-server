@@ -272,10 +272,11 @@ pub fn raw_or_ascii_hex(bytes: &[u8], expected_byte_len: Option<usize>) -> Optio
         }
         return None;
     }
-    if bytes.len().is_multiple_of(2) && bytes.iter().all(u8::is_ascii_hexdigit) {
-        if let Ok(s) = std::str::from_utf8(bytes) {
-            return Some(s.to_ascii_uppercase());
-        }
+    if bytes.len().is_multiple_of(2)
+        && bytes.iter().all(u8::is_ascii_hexdigit)
+        && let Ok(s) = std::str::from_utf8(bytes)
+    {
+        return Some(s.to_ascii_uppercase());
     }
     Some(hex::encode_upper(bytes))
 }
@@ -358,15 +359,15 @@ pub fn has_dialable_address(br: &BorderRouterEntry) -> bool {
 #[must_use]
 pub fn border_router_score(br: &BorderRouterEntry) -> u32 {
     let mut score = 0u32;
-    if let Some(sb_hex) = &br.state_bitmap_hex {
-        if let Ok(sb) = u32::from_str_radix(sb_hex, 16) {
-            let bbr_active = (sb & (1 << 7)) != 0;
-            let bbr_primary = (sb & (1 << 8)) != 0;
-            if bbr_active && bbr_primary {
-                score += 4;
-            } else if bbr_active {
-                score += 2;
-            }
+    if let Some(sb_hex) = &br.state_bitmap_hex
+        && let Ok(sb) = u32::from_str_radix(sb_hex, 16)
+    {
+        let bbr_active = (sb & (1 << 7)) != 0;
+        let bbr_primary = (sb & (1 << 8)) != 0;
+        if bbr_active && bbr_primary {
+            score += 4;
+        } else if bbr_active {
+            score += 2;
         }
     }
     if br.addresses.iter().any(|a| is_link_local_address(a)) {
@@ -610,15 +611,16 @@ impl BorderRouterRegistry {
             let meshcop_already_contributed = entry.sources.contains(&BorderRouterSource::Meshcop);
             let can_overwrite = meshcop_wins || !meshcop_already_contributed;
 
-            if let Some(xp_val) = xp {
-                if can_overwrite {
-                    entry.extended_pan_id_hex = Some(xp_val);
-                }
+            if let Some(xp_val) = xp
+                && can_overwrite
+            {
+                entry.extended_pan_id_hex = Some(xp_val);
             }
-            if let Some(target) = ad.srv_target {
-                if !target.trim().is_empty() && can_overwrite {
-                    entry.hostname = Some(target);
-                }
+            if let Some(target) = ad.srv_target
+                && !target.trim().is_empty()
+                && can_overwrite
+            {
+                entry.hostname = Some(target);
             }
             if !sorted_addrs.is_empty() && can_overwrite {
                 entry.addresses = sorted_addrs;
@@ -1937,12 +1939,11 @@ impl<C: ThreadCredentialStore, F: ThreadDiagnosticFetcher> ThreadDiagnosticsServ
             }
             if !force {
                 let now_ms = (self.clock_ms)();
-                if let Some(cached) = st.cache.get(&key) {
-                    if cached.partial_reason.is_none()
-                        && now_ms.saturating_sub(cached.collected_at) < self.config.cache_ttl_ms
-                    {
-                        return Ok(Some(cached.clone()));
-                    }
+                if let Some(cached) = st.cache.get(&key)
+                    && cached.partial_reason.is_none()
+                    && now_ms.saturating_sub(cached.collected_at) < self.config.cache_ttl_ms
+                {
+                    return Ok(Some(cached.clone()));
                 }
             }
         }
@@ -2044,81 +2045,77 @@ impl<C: ThreadCredentialStore, F: ThreadDiagnosticFetcher> ThreadDiagnosticsServ
 
         let window = Duration::from_millis(self.config.window_ms);
 
-        if !rest_only {
-            if let Some(ref dataset_hex) = creds {
-                let mut last_err: Option<ThreadDiagError> = None;
-                for br in ranked_brs {
-                    match self.fetcher.fetch_meshcop(dataset_hex, br, window).await {
-                        Ok(nodes) => {
-                            let batch = ThreadDiagnosticsBatch {
-                                ext_pan_id_hex: key.to_string(),
-                                network_name,
-                                collected_at: (self.clock_ms)(),
-                                source: ThreadDiagnosticsTransportSource::Meshcop,
-                                nodes,
-                                partial_reason: None,
-                            };
-                            return Ok(self.publish(batch));
-                        }
-                        Err(err) => {
-                            last_err = Some(err);
-                        }
-                    }
-                }
-                if !rest_usable {
-                    let reason = match last_err {
-                        Some(ThreadDiagError::PetitionRejected(_)) => {
-                            ThreadDiagnosticsPartialReason::PetitionRejected
-                        }
-                        Some(ThreadDiagError::DtlsFailed(_)) => {
-                            ThreadDiagnosticsPartialReason::DtlsFailed
-                        }
-                        Some(ThreadDiagError::Timeout(_)) => {
-                            ThreadDiagnosticsPartialReason::Timeout
-                        }
-                        _ => ThreadDiagnosticsPartialReason::BorderRouterUnreachable,
-                    };
-                    return Ok(self.publish_partial(
-                        key,
-                        network_name,
-                        ThreadDiagnosticsTransportSource::Meshcop,
-                        reason,
-                    ));
-                }
-            }
-        }
-
-        if let Some(ref cap) = rest_cap {
-            if cap.diagnostics_api != OtbrDiagnosticsApi::None {
-                match self.fetcher.fetch_otbr_rest(cap, window).await {
+        if !rest_only && let Some(ref dataset_hex) = creds {
+            let mut last_err: Option<ThreadDiagError> = None;
+            for br in ranked_brs {
+                match self.fetcher.fetch_meshcop(dataset_hex, br, window).await {
                     Ok(nodes) => {
                         let batch = ThreadDiagnosticsBatch {
                             ext_pan_id_hex: key.to_string(),
                             network_name,
                             collected_at: (self.clock_ms)(),
-                            source: ThreadDiagnosticsTransportSource::OtbrRest,
+                            source: ThreadDiagnosticsTransportSource::Meshcop,
                             nodes,
                             partial_reason: None,
                         };
                         return Ok(self.publish(batch));
                     }
                     Err(err) => {
-                        let reason = match err {
-                            ThreadDiagError::RestUnreachable(_) => {
-                                ThreadDiagnosticsPartialReason::RestUnreachable
-                            }
-                            ThreadDiagError::RestProtocol(_) => {
-                                ThreadDiagnosticsPartialReason::RestProtocol
-                            }
-                            _ => ThreadDiagnosticsPartialReason::Timeout,
-                        };
-                        return Ok(self.publish_partial(
-                            key,
-                            network_name,
-                            ThreadDiagnosticsTransportSource::OtbrRest,
-                            reason,
-                        ));
+                        last_err = Some(err);
                     }
+                }
+            }
+            if !rest_usable {
+                let reason = match last_err {
+                    Some(ThreadDiagError::PetitionRejected(_)) => {
+                        ThreadDiagnosticsPartialReason::PetitionRejected
+                    }
+                    Some(ThreadDiagError::DtlsFailed(_)) => {
+                        ThreadDiagnosticsPartialReason::DtlsFailed
+                    }
+                    Some(ThreadDiagError::Timeout(_)) => ThreadDiagnosticsPartialReason::Timeout,
+                    _ => ThreadDiagnosticsPartialReason::BorderRouterUnreachable,
+                };
+                return Ok(self.publish_partial(
+                    key,
+                    network_name,
+                    ThreadDiagnosticsTransportSource::Meshcop,
+                    reason,
+                ));
+            }
+        }
+
+        if let Some(ref cap) = rest_cap
+            && cap.diagnostics_api != OtbrDiagnosticsApi::None
+        {
+            match self.fetcher.fetch_otbr_rest(cap, window).await {
+                Ok(nodes) => {
+                    let batch = ThreadDiagnosticsBatch {
+                        ext_pan_id_hex: key.to_string(),
+                        network_name,
+                        collected_at: (self.clock_ms)(),
+                        source: ThreadDiagnosticsTransportSource::OtbrRest,
+                        nodes,
+                        partial_reason: None,
+                    };
+                    return Ok(self.publish(batch));
+                }
+                Err(err) => {
+                    let reason = match err {
+                        ThreadDiagError::RestUnreachable(_) => {
+                            ThreadDiagnosticsPartialReason::RestUnreachable
+                        }
+                        ThreadDiagError::RestProtocol(_) => {
+                            ThreadDiagnosticsPartialReason::RestProtocol
+                        }
+                        _ => ThreadDiagnosticsPartialReason::Timeout,
+                    };
+                    return Ok(self.publish_partial(
+                        key,
+                        network_name,
+                        ThreadDiagnosticsTransportSource::OtbrRest,
+                        reason,
+                    ));
                 }
             }
         }
@@ -2789,15 +2786,14 @@ impl NetworkTopologyService {
         if !collected.is_empty() {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             for (node_id, maybe_attrs) in collected {
-                if let Some(new_attrs) = maybe_attrs {
-                    if let Some(node) = st
+                if let Some(new_attrs) = maybe_attrs
+                    && let Some(node) = st
                         .controller_nodes
                         .iter_mut()
                         .find(|n| n.node_id == node_id)
-                    {
-                        for (k, v) in new_attrs {
-                            node.attributes.insert(k, v);
-                        }
+                {
+                    for (k, v) in new_attrs {
+                        node.attributes.insert(k, v);
                     }
                 }
             }

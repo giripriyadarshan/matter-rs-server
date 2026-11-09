@@ -217,10 +217,10 @@ fn extract_revocation_records_from_json(
             return extract_revocation_records_from_json(inner, file_name, out);
         }
     }
-    if let Some(by_issuer) = obj.get("pkiRevocationDistributionPointsByIssuerSubjectKeyID") {
-        if let Some(points) = by_issuer.get("points") {
-            return extract_revocation_records_from_json(points, file_name, out);
-        }
+    if let Some(by_issuer) = obj.get("pkiRevocationDistributionPointsByIssuerSubjectKeyID")
+        && let Some(points) = by_issuer.get("points")
+    {
+        return extract_revocation_records_from_json(points, file_name, out);
     }
 
     if let Ok(rec) = serde_json::from_value::<DclRevocationRecord>(val.clone()) {
@@ -775,10 +775,11 @@ fn find_x509_skid_extension(tbs: &[u8]) -> Option<[u8; 20]> {
         if tbs[idx..idx + oid.len()] == oid {
             let after = &tbs[idx + oid.len()..];
             for offset in 0..after.len().saturating_sub(22).min(8) {
-                if after[offset] == 0x04 && after[offset + 1] == 0x14 {
-                    if let Ok(arr) = <[u8; 20]>::try_from(&after[offset + 2..offset + 22]) {
-                        return Some(arr);
-                    }
+                if after[offset] == 0x04
+                    && after[offset + 1] == 0x14
+                    && let Ok(arr) = <[u8; 20]>::try_from(&after[offset + 2..offset + 22])
+                {
+                    return Some(arr);
                 }
             }
         }
@@ -790,10 +791,10 @@ fn find_x509_p256_pubkey(tbs: &[u8]) -> Option<[u8; PKC_PUBKEY_LEN]> {
     for i in 0..tbs.len().saturating_sub(3 + PKC_PUBKEY_LEN) {
         if tbs[i] == 0x03 && tbs[i + 1] == 0x42 && tbs[i + 2] == 0x00 && tbs[i + 3] == 0x04 {
             let slice = &tbs[i + 3..i + 3 + PKC_PUBKEY_LEN];
-            if CanonPkcPublicKeyRef::try_from_slice(slice).is_ok() {
-                if let Ok(arr) = <[u8; PKC_PUBKEY_LEN]>::try_from(slice) {
-                    return Some(arr);
-                }
+            if CanonPkcPublicKeyRef::try_from_slice(slice).is_ok()
+                && let Ok(arr) = <[u8; PKC_PUBKEY_LEN]>::try_from(slice)
+            {
+                return Some(arr);
             }
         }
     }
@@ -809,12 +810,13 @@ fn extract_printable_subject_from_tbs(tbs: &[u8]) -> Option<String> {
             let tag = tbs[idx + cn_oid.len()];
             let len = usize::from(tbs[idx + cn_oid.len() + 1]);
             let start = idx + cn_oid.len() + 2;
-            if matches!(tag, 0x0C | 0x13 | 0x16) && start + len <= tbs.len() {
-                if let Ok(s) = std::str::from_utf8(&tbs[start..start + len]) {
-                    let trimmed = s.trim();
-                    if !trimmed.is_empty() {
-                        last_cn = Some(format!("CN={trimmed}"));
-                    }
+            if matches!(tag, 0x0C | 0x13 | 0x16)
+                && start + len <= tbs.len()
+                && let Ok(s) = std::str::from_utf8(&tbs[start..start + len])
+            {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    last_cn = Some(format!("CN={trimmed}"));
                 }
             }
         }

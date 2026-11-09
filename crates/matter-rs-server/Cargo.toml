@@ -2,6 +2,7 @@
 name = "matter-rs-server"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Matter Controller Server daemon and CLI binary"
 

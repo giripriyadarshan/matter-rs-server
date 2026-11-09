@@ -1315,14 +1315,14 @@ impl MatterServer {
     /// and return its [`CertificateImportReport`].
     pub async fn wait_for_certificate_import(&self) -> Option<CertificateImportReport> {
         let maybe_task = self.cert_import_task.lock().await.take();
-        if let Some(handle) = maybe_task {
-            if let Ok(Some(report)) = handle.await {
-                *self
-                    .cert_import_slot
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(report.clone());
-                return Some(report);
-            }
+        if let Some(handle) = maybe_task
+            && let Ok(Some(report)) = handle.await
+        {
+            *self
+                .cert_import_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(report.clone());
+            return Some(report);
         }
         self.cert_import_slot
             .lock()
@@ -1427,10 +1427,10 @@ impl MatterServer {
         self.controller.shutdown();
 
         // Flush LegacyDataWriter, ConfigStorage, ControllerStore, and RotatingFileLogger
-        if let Some(ref writer) = self.legacy_data_writer {
-            if let Err(err) = writer.flush().await {
-                tracing::warn!(error = %err, "LegacyDataWriter flush failed during shutdown");
-            }
+        if let Some(ref writer) = self.legacy_data_writer
+            && let Err(err) = writer.flush().await
+        {
+            tracing::warn!(error = %err, "LegacyDataWriter flush failed during shutdown");
         }
         if let Err(err) = self.config_storage.flush() {
             tracing::warn!(error = %err, "ConfigStorage flush failed during shutdown");
@@ -1588,37 +1588,37 @@ async fn cleanup_after_start_failure(
         if let Some(ctrl) = controller {
             ctrl.shutdown();
         }
-        if let Some(writer) = legacy_data_writer {
-            if let Err(err) = writer.flush().await {
-                tracing::warn!(
-                    error = %err,
-                    "LegacyDataWriter flush failed during startup error cleanup"
-                );
-            }
+        if let Some(writer) = legacy_data_writer
+            && let Err(err) = writer.flush().await
+        {
+            tracing::warn!(
+                error = %err,
+                "LegacyDataWriter flush failed during startup error cleanup"
+            );
         }
-        if let Some(cfg) = config_storage {
-            if let Err(err) = cfg.flush() {
-                tracing::warn!(
-                    error = %err,
-                    "ConfigStorage flush failed during startup error cleanup"
-                );
-            }
+        if let Some(cfg) = config_storage
+            && let Err(err) = cfg.flush()
+        {
+            tracing::warn!(
+                error = %err,
+                "ConfigStorage flush failed during startup error cleanup"
+            );
         }
-        if let Some(ctrl) = controller {
-            if let Err(err) = ctrl.store().flush().await {
-                tracing::warn!(
-                    error = %err,
-                    "ControllerStore flush failed during startup error cleanup"
-                );
-            }
+        if let Some(ctrl) = controller
+            && let Err(err) = ctrl.store().flush().await
+        {
+            tracing::warn!(
+                error = %err,
+                "ControllerStore flush failed during startup error cleanup"
+            );
         }
-        if let Some(fl) = file_logger {
-            if let Err(err) = fl.shutdown() {
-                tracing::warn!(
-                    error = %err,
-                    "RotatingFileLogger shutdown failed during startup error cleanup"
-                );
-            }
+        if let Some(fl) = file_logger
+            && let Err(err) = fl.shutdown()
+        {
+            tracing::warn!(
+                error = %err,
+                "RotatingFileLogger shutdown failed during startup error cleanup"
+            );
         }
     };
 
@@ -1649,12 +1649,12 @@ fn build_dcl_source_config(
             custom_urls.push(trimmed.to_string());
         }
     }
-    if options.enable_test_net_dcl {
-        if let Some(ref test_url) = options.dcl_test_url {
-            let trimmed = test_url.trim();
-            if !trimmed.is_empty() {
-                custom_urls.push(trimmed.to_string());
-            }
+    if options.enable_test_net_dcl
+        && let Some(ref test_url) = options.dcl_test_url
+    {
+        let trimmed = test_url.trim();
+        if !trimmed.is_empty() {
+            custom_urls.push(trimmed.to_string());
         }
     }
     if !custom_urls.is_empty() {
@@ -1763,13 +1763,13 @@ async fn bind_all_listeners(options: &CliOptions) -> Result<BoundListeners, Serv
                     cleanup_bound_unix_files(&bound_unix_paths);
                     return Err(ServerError::Cli(err));
                 }
-                if let Some(parent) = path.parent() {
-                    if !parent.as_os_str().is_empty() && !parent.exists() {
-                        if let Err(err) = fs::create_dir_all(parent) {
-                            cleanup_bound_unix_files(&bound_unix_paths);
-                            return Err(ServerError::Io(err.to_string()));
-                        }
-                    }
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                    && !parent.exists()
+                    && let Err(err) = fs::create_dir_all(parent)
+                {
+                    cleanup_bound_unix_files(&bound_unix_paths);
+                    return Err(ServerError::Io(err.to_string()));
                 }
                 #[cfg(unix)]
                 {
@@ -2287,61 +2287,61 @@ async fn dispatch_ws_text_frame(
 ) {
     // Intercept `get_loglevel` and `set_loglevel` so `DynamicLogController` and `RotatingFileLogger`
     // stay authoritative and synchronized.
-    if let Ok(raw_cmd) = serde_json::from_str::<RawCommandMessage>(raw_text) {
-        if let Ok(cmd) = CommandMessage::try_from(raw_cmd) {
-            match cmd.command {
-                ApiCommand::GetLoglevel => {
-                    session.record_inbound_activity();
-                    let resp = ctx.log_controller.get_loglevel();
-                    let result_val = serde_json::to_value(resp)
-                        .unwrap_or_else(|_| ctx.log_controller.get_loglevel_json());
-                    let msg = WsResultMessage::Success(SuccessResultMessage {
-                        message_id: cmd.message_id,
-                        result: result_val,
-                    });
-                    session.send_result_message(&msg).ok();
-                    return;
-                }
-                ApiCommand::SetLoglevel => {
-                    session.record_inbound_activity();
-                    match ctx.log_controller.set_loglevel_from_json(&cmd.args) {
-                        Ok(resp) => {
-                            if let Some(ref fl) = ctx.file_logger {
-                                fl.write_line(&format!(
-                                    "log levels updated: console={}, file={:?}",
-                                    resp.console_loglevel, resp.file_loglevel
-                                ))
-                                .ok();
-                                fl.flush().ok();
-                            }
-                            let result_val = serde_json::to_value(resp)
-                                .unwrap_or_else(|_| ctx.log_controller.get_loglevel_json());
-                            let msg = WsResultMessage::Success(SuccessResultMessage {
-                                message_id: cmd.message_id,
-                                result: result_val,
-                            });
-                            session.send_result_message(&msg).ok();
-                        }
-                        Err(err) => {
-                            let err_msg = ErrorResultMessage {
-                                message_id: cmd.message_id,
-                                error_code: ServerErrorCode::InvalidArguments,
-                                details: Some(err.to_string()),
-                                status: None,
-                                cluster_status: None,
-                                reason: None,
-                                admin_vendor_ids: None,
-                                missing_clusters: None,
-                            };
-                            session
-                                .send_result_message(&WsResultMessage::Error(err_msg))
-                                .ok();
-                        }
-                    }
-                    return;
-                }
-                _ => {}
+    if let Ok(raw_cmd) = serde_json::from_str::<RawCommandMessage>(raw_text)
+        && let Ok(cmd) = CommandMessage::try_from(raw_cmd)
+    {
+        match cmd.command {
+            ApiCommand::GetLoglevel => {
+                session.record_inbound_activity();
+                let resp = ctx.log_controller.get_loglevel();
+                let result_val = serde_json::to_value(resp)
+                    .unwrap_or_else(|_| ctx.log_controller.get_loglevel_json());
+                let msg = WsResultMessage::Success(SuccessResultMessage {
+                    message_id: cmd.message_id,
+                    result: result_val,
+                });
+                session.send_result_message(&msg).ok();
+                return;
             }
+            ApiCommand::SetLoglevel => {
+                session.record_inbound_activity();
+                match ctx.log_controller.set_loglevel_from_json(&cmd.args) {
+                    Ok(resp) => {
+                        if let Some(ref fl) = ctx.file_logger {
+                            fl.write_line(&format!(
+                                "log levels updated: console={}, file={:?}",
+                                resp.console_loglevel, resp.file_loglevel
+                            ))
+                            .ok();
+                            fl.flush().ok();
+                        }
+                        let result_val = serde_json::to_value(resp)
+                            .unwrap_or_else(|_| ctx.log_controller.get_loglevel_json());
+                        let msg = WsResultMessage::Success(SuccessResultMessage {
+                            message_id: cmd.message_id,
+                            result: result_val,
+                        });
+                        session.send_result_message(&msg).ok();
+                    }
+                    Err(err) => {
+                        let err_msg = ErrorResultMessage {
+                            message_id: cmd.message_id,
+                            error_code: ServerErrorCode::InvalidArguments,
+                            details: Some(err.to_string()),
+                            status: None,
+                            cluster_status: None,
+                            reason: None,
+                            admin_vendor_ids: None,
+                            missing_clusters: None,
+                        };
+                        session
+                            .send_result_message(&WsResultMessage::Error(err_msg))
+                            .ok();
+                    }
+                }
+                return;
+            }
+            _ => {}
         }
     }
 

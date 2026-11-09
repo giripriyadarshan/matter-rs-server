@@ -1,7 +1,6 @@
 //! Background schedulers (`NodeProcessor`, `CustomClusterPoller`, `TimeSyncManager`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -964,10 +963,10 @@ pub fn check_polled_attributes(attributes: &AttributesData) -> BTreeSet<String> 
         if cluster_id == ELECTRICAL_POWER_MEASUREMENT_CLUSTER_ID {
             return BTreeSet::new();
         }
-        if cluster_id == EVE_CLUSTER_ID {
-            if let Ok(ep) = ep_str.parse::<u16>() {
-                eve_endpoints.insert(ep);
-            }
+        if cluster_id == EVE_CLUSTER_ID
+            && let Ok(ep) = ep_str.parse::<u16>()
+        {
+            eve_endpoints.insert(ep);
         }
     }
 
@@ -1238,10 +1237,10 @@ pub fn resolve_host_time_zone() -> String {
     }
     if let Ok(target) = std::fs::read_link("/etc/localtime") {
         let path_str = target.to_string_lossy();
-        if let Some((_, zone)) = path_str.split_once("zoneinfo/") {
-            if !zone.is_empty() {
-                return zone.to_string();
-            }
+        if let Some((_, zone)) = path_str.split_once("zoneinfo/")
+            && !zone.is_empty()
+        {
+            return zone.to_string();
         }
     }
     if let Ok(contents) = std::fs::read_to_string("/etc/timezone") {
@@ -1687,16 +1686,15 @@ where
         }
     }
 
-    if let Some(last) = dst_windows.last().cloned() {
-        if let Some(until_ms) = last.valid_until_ms {
-            if dst_windows.len() < window_limit {
-                dst_windows.push(DstWindow {
-                    offset_seconds: 0,
-                    valid_starting_ms: Some(until_ms),
-                    valid_until_ms: None,
-                });
-            }
-        }
+    if let Some(last) = dst_windows.last().cloned()
+        && let Some(until_ms) = last.valid_until_ms
+        && dst_windows.len() < window_limit
+    {
+        dst_windows.push(DstWindow {
+            offset_seconds: 0,
+            valid_starting_ms: Some(until_ms),
+            valid_until_ms: None,
+        });
     }
 
     TimeZonePlan {

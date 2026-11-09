@@ -19,7 +19,7 @@ use rs_matter_controller::domain::{
 use rs_matter_controller::error::{AuthorityError, ControllerError, SealError, StorageError};
 use rs_matter_controller::rs_matter::cert::{
     DecodedMatterCert, MAX_CERT_TLV_LEN, MatterCertSubject, convert_x509_der_to_matter_tlv,
-    gen::{CertBuilder, MatterCertType},
+    r#gen::{CertBuilder, MatterCertType},
 };
 use rs_matter_controller::rs_matter::crypto::{
     CanonPkcPublicKey, CanonPkcPublicKeyRef, CanonPkcSecretKey, PKC_PRIVKEY_LEN, PKC_PUBKEY_LEN,
@@ -303,176 +303,175 @@ impl ChipConfigData {
                 continue;
             }
 
-            if let Some(rest) = key.strip_prefix("f/") {
-                if let Some((hex_idx_str, sub_key)) = rest.split_once('/') {
-                    let fab_idx = u8::from_str_radix(hex_idx_str, 16).map_err(|e| {
-                        LegacyMigrationError::Codec(format!(
-                            "invalid fabric hex index `{hex_idx_str}` in `{key}`: {e}"
-                        ))
-                    })?;
-                    let fabric_entry =
-                        data.fabrics
-                            .entry(fab_idx)
-                            .or_insert_with(|| ChipFabricEntry {
-                                fabric_index: fab_idx,
-                                ..ChipFabricEntry::default()
-                            });
+            if let Some(rest) = key.strip_prefix("f/")
+                && let Some((hex_idx_str, sub_key)) = rest.split_once('/')
+            {
+                let fab_idx = u8::from_str_radix(hex_idx_str, 16).map_err(|e| {
+                    LegacyMigrationError::Codec(format!(
+                        "invalid fabric hex index `{hex_idx_str}` in `{key}`: {e}"
+                    ))
+                })?;
+                let fabric_entry = data
+                    .fabrics
+                    .entry(fab_idx)
+                    .or_insert_with(|| ChipFabricEntry {
+                        fabric_index: fab_idx,
+                        ..ChipFabricEntry::default()
+                    });
 
-                    match sub_key {
-                        "n" => {
-                            let cert_tlv = parse_matter_or_der_cert(&raw)?;
-                            fabric_entry.noc_tlv = Some(cert_tlv);
-                        }
-                        "i" => {
-                            let cert_tlv = parse_matter_or_der_cert(&raw)?;
-                            fabric_entry.icac_tlv = Some(cert_tlv);
-                        }
-                        "r" => {
-                            let cert_tlv = parse_matter_or_der_cert(&raw)?;
-                            fabric_entry.rcac_tlv = Some(cert_tlv);
-                        }
-                        "m" => {
-                            fabric_entry.metadata = Some(decode_fabric_metadata(&raw)?);
-                        }
-                        _ if sub_key.starts_with("k/") => {
-                            let key_idx_str = &sub_key[2..];
-                            let key_idx = key_idx_str.parse::<u16>().map_err(|e| {
-                                LegacyMigrationError::Codec(format!(
-                                    "invalid group key index `{key_idx_str}` in `{key}`: {e}"
-                                ))
-                            })?;
-                            let key_set = decode_group_key_set(&raw)?;
-                            fabric_entry.group_key_sets.insert(key_idx, key_set);
-                        }
-                        _ if sub_key.starts_with("s/") => {
-                            let node_hex = &sub_key[2..];
-                            if let Ok(node_id) = u64::from_str_radix(node_hex, 16) {
-                                if let Ok(details) = decode_session_resumption_details(&raw) {
-                                    fabric_entry.session_resumptions.insert(node_id, details);
-                                    continue;
-                                }
-                            }
-                            fabric_entry.other_keys.insert(sub_key.to_string(), raw);
-                        }
-                        _ => {
-                            fabric_entry.other_keys.insert(sub_key.to_string(), raw);
-                        }
+                match sub_key {
+                    "n" => {
+                        let cert_tlv = parse_matter_or_der_cert(&raw)?;
+                        fabric_entry.noc_tlv = Some(cert_tlv);
                     }
-                    continue;
-                }
-            }
-
-            if let Some(idx_str) = key.strip_prefix("ExampleOpCredsCAKey") {
-                if let Ok(set_idx) = idx_str.parse::<u32>() {
-                    let kp = parse_p256_keypair(&raw)?;
-                    let set =
-                        data.ca_credentials
-                            .entry(set_idx)
-                            .or_insert_with(|| ChipCaCredentialSet {
-                                set_index: set_idx,
-                                root_ca_key: None,
-                                root_ca_cert_tlv: None,
-                                root_cert_id: None,
-                                ica_key: None,
-                                ica_cert_tlv: None,
-                                ica_cert_id: None,
-                                next_certificate_id: 2,
-                            });
-                    set.root_ca_key = Some(kp);
-                    continue;
-                }
-            }
-
-            if let Some(idx_str) = key.strip_prefix("ExampleCARootCert") {
-                if let Ok(set_idx) = idx_str.parse::<u32>() {
-                    let cert_tlv = parse_matter_or_der_cert(&raw)?;
-                    let decoded = DecodedMatterCert::decode_tlv(&cert_tlv).map_err(|e| {
-                        LegacyMigrationError::Certificate(format!(
-                            "failed to decode RCAC TLV in `{key}`: {e}"
-                        ))
-                    })?;
-                    let rcac_id = match decoded.subject {
-                        MatterCertSubject::Rcac { rcac_id, .. } => rcac_id,
-                        _ => 1,
-                    };
-                    let set =
-                        data.ca_credentials
-                            .entry(set_idx)
-                            .or_insert_with(|| ChipCaCredentialSet {
-                                set_index: set_idx,
-                                root_ca_key: None,
-                                root_ca_cert_tlv: None,
-                                root_cert_id: None,
-                                ica_key: None,
-                                ica_cert_tlv: None,
-                                ica_cert_id: None,
-                                next_certificate_id: 2,
-                            });
-                    set.root_ca_cert_tlv = Some(cert_tlv);
-                    set.root_cert_id = Some(rcac_id);
-                    if rcac_id.saturating_add(1) > set.next_certificate_id {
-                        set.next_certificate_id = rcac_id.saturating_add(1);
+                    "i" => {
+                        let cert_tlv = parse_matter_or_der_cert(&raw)?;
+                        fabric_entry.icac_tlv = Some(cert_tlv);
                     }
-                    continue;
+                    "r" => {
+                        let cert_tlv = parse_matter_or_der_cert(&raw)?;
+                        fabric_entry.rcac_tlv = Some(cert_tlv);
+                    }
+                    "m" => {
+                        fabric_entry.metadata = Some(decode_fabric_metadata(&raw)?);
+                    }
+                    _ if sub_key.starts_with("k/") => {
+                        let key_idx_str = &sub_key[2..];
+                        let key_idx = key_idx_str.parse::<u16>().map_err(|e| {
+                            LegacyMigrationError::Codec(format!(
+                                "invalid group key index `{key_idx_str}` in `{key}`: {e}"
+                            ))
+                        })?;
+                        let key_set = decode_group_key_set(&raw)?;
+                        fabric_entry.group_key_sets.insert(key_idx, key_set);
+                    }
+                    _ if sub_key.starts_with("s/") => {
+                        let node_hex = &sub_key[2..];
+                        if let Ok(node_id) = u64::from_str_radix(node_hex, 16)
+                            && let Ok(details) = decode_session_resumption_details(&raw)
+                        {
+                            fabric_entry.session_resumptions.insert(node_id, details);
+                            continue;
+                        }
+                        fabric_entry.other_keys.insert(sub_key.to_string(), raw);
+                    }
+                    _ => {
+                        fabric_entry.other_keys.insert(sub_key.to_string(), raw);
+                    }
                 }
+                continue;
             }
 
-            if let Some(idx_str) = key.strip_prefix("ExampleOpCredsICAKey") {
-                if let Ok(set_idx) = idx_str.parse::<u32>() {
-                    let kp = parse_p256_keypair(&raw)?;
-                    let set =
-                        data.ca_credentials
-                            .entry(set_idx)
-                            .or_insert_with(|| ChipCaCredentialSet {
-                                set_index: set_idx,
-                                root_ca_key: None,
-                                root_ca_cert_tlv: None,
-                                root_cert_id: None,
-                                ica_key: None,
-                                ica_cert_tlv: None,
-                                ica_cert_id: None,
-                                next_certificate_id: 2,
-                            });
-                    set.ica_key = Some(kp);
-                    continue;
+            if let Some(idx_str) = key.strip_prefix("ExampleOpCredsCAKey")
+                && let Ok(set_idx) = idx_str.parse::<u32>()
+            {
+                let kp = parse_p256_keypair(&raw)?;
+                let set =
+                    data.ca_credentials
+                        .entry(set_idx)
+                        .or_insert_with(|| ChipCaCredentialSet {
+                            set_index: set_idx,
+                            root_ca_key: None,
+                            root_ca_cert_tlv: None,
+                            root_cert_id: None,
+                            ica_key: None,
+                            ica_cert_tlv: None,
+                            ica_cert_id: None,
+                            next_certificate_id: 2,
+                        });
+                set.root_ca_key = Some(kp);
+                continue;
+            }
+
+            if let Some(idx_str) = key.strip_prefix("ExampleCARootCert")
+                && let Ok(set_idx) = idx_str.parse::<u32>()
+            {
+                let cert_tlv = parse_matter_or_der_cert(&raw)?;
+                let decoded = DecodedMatterCert::decode_tlv(&cert_tlv).map_err(|e| {
+                    LegacyMigrationError::Certificate(format!(
+                        "failed to decode RCAC TLV in `{key}`: {e}"
+                    ))
+                })?;
+                let rcac_id = match decoded.subject {
+                    MatterCertSubject::Rcac { rcac_id, .. } => rcac_id,
+                    _ => 1,
+                };
+                let set =
+                    data.ca_credentials
+                        .entry(set_idx)
+                        .or_insert_with(|| ChipCaCredentialSet {
+                            set_index: set_idx,
+                            root_ca_key: None,
+                            root_ca_cert_tlv: None,
+                            root_cert_id: None,
+                            ica_key: None,
+                            ica_cert_tlv: None,
+                            ica_cert_id: None,
+                            next_certificate_id: 2,
+                        });
+                set.root_ca_cert_tlv = Some(cert_tlv);
+                set.root_cert_id = Some(rcac_id);
+                if rcac_id.saturating_add(1) > set.next_certificate_id {
+                    set.next_certificate_id = rcac_id.saturating_add(1);
                 }
+                continue;
+            }
+
+            if let Some(idx_str) = key.strip_prefix("ExampleOpCredsICAKey")
+                && let Ok(set_idx) = idx_str.parse::<u32>()
+            {
+                let kp = parse_p256_keypair(&raw)?;
+                let set =
+                    data.ca_credentials
+                        .entry(set_idx)
+                        .or_insert_with(|| ChipCaCredentialSet {
+                            set_index: set_idx,
+                            root_ca_key: None,
+                            root_ca_cert_tlv: None,
+                            root_cert_id: None,
+                            ica_key: None,
+                            ica_cert_tlv: None,
+                            ica_cert_id: None,
+                            next_certificate_id: 2,
+                        });
+                set.ica_key = Some(kp);
+                continue;
             }
 
             if let Some(idx_str) = key
                 .strip_prefix("ExampleCAIntermediateCert")
                 .or_else(|| key.strip_prefix("ExampleICACert"))
+                && let Ok(set_idx) = idx_str.parse::<u32>()
             {
-                if let Ok(set_idx) = idx_str.parse::<u32>() {
-                    let cert_tlv = parse_matter_or_der_cert(&raw)?;
-                    let decoded = DecodedMatterCert::decode_tlv(&cert_tlv).map_err(|e| {
-                        LegacyMigrationError::Certificate(format!(
-                            "failed to decode ICAC TLV in `{key}`: {e}"
-                        ))
-                    })?;
-                    let icac_id = match decoded.subject {
-                        MatterCertSubject::Icac { icac_id, .. } => icac_id,
-                        _ => 2,
-                    };
-                    let set =
-                        data.ca_credentials
-                            .entry(set_idx)
-                            .or_insert_with(|| ChipCaCredentialSet {
-                                set_index: set_idx,
-                                root_ca_key: None,
-                                root_ca_cert_tlv: None,
-                                root_cert_id: None,
-                                ica_key: None,
-                                ica_cert_tlv: None,
-                                ica_cert_id: None,
-                                next_certificate_id: 2,
-                            });
-                    set.ica_cert_tlv = Some(cert_tlv);
-                    set.ica_cert_id = Some(icac_id);
-                    if icac_id >= set.next_certificate_id {
-                        set.next_certificate_id = icac_id.saturating_add(1);
-                    }
-                    continue;
+                let cert_tlv = parse_matter_or_der_cert(&raw)?;
+                let decoded = DecodedMatterCert::decode_tlv(&cert_tlv).map_err(|e| {
+                    LegacyMigrationError::Certificate(format!(
+                        "failed to decode ICAC TLV in `{key}`: {e}"
+                    ))
+                })?;
+                let icac_id = match decoded.subject {
+                    MatterCertSubject::Icac { icac_id, .. } => icac_id,
+                    _ => 2,
+                };
+                let set =
+                    data.ca_credentials
+                        .entry(set_idx)
+                        .or_insert_with(|| ChipCaCredentialSet {
+                            set_index: set_idx,
+                            root_ca_key: None,
+                            root_ca_cert_tlv: None,
+                            root_cert_id: None,
+                            ica_key: None,
+                            ica_cert_tlv: None,
+                            ica_cert_id: None,
+                            next_certificate_id: 2,
+                        });
+                set.ica_cert_tlv = Some(cert_tlv);
+                set.ica_cert_id = Some(icac_id);
+                if icac_id >= set.next_certificate_id {
+                    set.next_certificate_id = icac_id.saturating_add(1);
                 }
+                continue;
             }
 
             data.generic_keys.insert(key.clone(), raw);
@@ -639,10 +638,11 @@ impl ChipConfigData {
         target_fabric_id: u64,
     ) -> Result<(usize, ResolvedChipFabricConfig), LegacyMigrationError> {
         for (ordinal, fab_idx) in self.fabric_indices().into_iter().enumerate() {
-            if let Ok(cfg) = self.get_fabric_config(fab_idx) {
-                if cfg.vendor_id == target_vendor_id && cfg.fabric_id == target_fabric_id {
-                    return Ok((ordinal, cfg));
-                }
+            if let Ok(cfg) = self.get_fabric_config(fab_idx)
+                && cfg.vendor_id == target_vendor_id
+                && cfg.fabric_id == target_fabric_id
+            {
+                return Ok((ordinal, cfg));
             }
         }
         Err(LegacyMigrationError::FabricNotFound {
@@ -935,10 +935,10 @@ fn decode_fabric_index_list(raw: &[u8]) -> Result<ChipFabricIndexList, LegacyMig
             }
             (1, TlvValue::List(items)) => {
                 for (_, item) in items {
-                    if let TlvValue::Unsigned(idx) = item {
-                        if let Ok(b) = u8::try_from(idx) {
-                            fabric_indices.push(b);
-                        }
+                    if let TlvValue::Unsigned(idx) = item
+                        && let Ok(b) = u8::try_from(idx)
+                    {
+                        fabric_indices.push(b);
                     }
                 }
             }
@@ -960,10 +960,10 @@ fn decode_last_known_good_time(raw: &[u8]) -> Result<ChipLastKnownGoodTime, Lega
     };
     let mut epoch_seconds = 0u32;
     for (tag, v) in fields {
-        if tag == 0 {
-            if let TlvValue::Unsigned(u) = v {
-                epoch_seconds = u32::try_from(u).unwrap_or(u32::MAX);
-            }
+        if tag == 0
+            && let TlvValue::Unsigned(u) = v
+        {
+            epoch_seconds = u32::try_from(u).unwrap_or(u32::MAX);
         }
     }
     Ok(ChipLastKnownGoodTime { epoch_seconds })
@@ -1221,10 +1221,10 @@ fn extract_sec1_private_scalar(der: &[u8]) -> Result<[u8; 32], LegacyMigrationEr
                 return Ok(arr);
             }
             // PKCS#8 PrivateKeyInfo wraps inner SEC1 ECPrivateKey inside OCTET STRING
-            if elem_body.first() == Some(&0x30) {
-                if let Ok(arr) = extract_sec1_private_scalar(elem_body) {
-                    return Ok(arr);
-                }
+            if elem_body.first() == Some(&0x30)
+                && let Ok(arr) = extract_sec1_private_scalar(elem_body)
+            {
+                return Ok(arr);
             }
         }
     }
@@ -1403,11 +1403,10 @@ fn decode_chip_spec_tlv_cert(bytes: &[u8]) -> Result<DecodedMatterCert, LegacyMi
                         }
                         (3, TlvValue::Struct(akid_fields)) => {
                             for (atag, aval) in akid_fields {
-                                if atag == 1 {
-                                    if let TlvValue::Octets(akid) = aval {
-                                        authority_key_id =
-                                            <[u8; 20]>::try_from(akid.as_slice()).ok();
-                                    }
+                                if atag == 1
+                                    && let TlvValue::Octets(akid) = aval
+                                {
+                                    authority_key_id = <[u8; 20]>::try_from(akid.as_slice()).ok();
                                 }
                             }
                         }
@@ -1426,11 +1425,10 @@ fn decode_chip_spec_tlv_cert(bytes: &[u8]) -> Result<DecodedMatterCert, LegacyMi
                         }
                         (3, TlvValue::Struct(akid_fields)) => {
                             for (atag, aval) in akid_fields {
-                                if atag == 1 {
-                                    if let TlvValue::Octets(akid) = aval {
-                                        authority_key_id =
-                                            <[u8; 20]>::try_from(akid.as_slice()).ok();
-                                    }
+                                if atag == 1
+                                    && let TlvValue::Octets(akid) = aval
+                                {
+                                    authority_key_id = <[u8; 20]>::try_from(akid.as_slice()).ok();
                                 }
                             }
                         }
@@ -1520,19 +1518,19 @@ fn decode_asn1_der_matter_cert(der: &[u8]) -> Result<DecodedMatterCert, LegacyMi
             let attr_type = outer_body[idx + matter_oid_prefix.len()];
             let val_pos = idx + matter_oid_prefix.len() + 1;
             let mut cursor = val_pos;
-            if let Ok((_vtag, vbody)) = read_asn1_element(outer_body, &mut cursor) {
-                if let Some(parsed_u64) = parse_asn1_oid_value_u64(vbody) {
-                    match attr_type {
-                        1 => node_id = Some(parsed_u64),
-                        3 => icac_id = Some(parsed_u64),
-                        4 => {
-                            if rcac_id.is_none() {
-                                rcac_id = Some(parsed_u64);
-                            }
+            if let Ok((_vtag, vbody)) = read_asn1_element(outer_body, &mut cursor)
+                && let Some(parsed_u64) = parse_asn1_oid_value_u64(vbody)
+            {
+                match attr_type {
+                    1 => node_id = Some(parsed_u64),
+                    3 => icac_id = Some(parsed_u64),
+                    4 => {
+                        if rcac_id.is_none() {
+                            rcac_id = Some(parsed_u64);
                         }
-                        5 => fabric_id = Some(parsed_u64),
-                        _ => {}
                     }
+                    5 => fabric_id = Some(parsed_u64),
+                    _ => {}
                 }
             }
         }
@@ -1576,10 +1574,10 @@ fn find_uncompressed_p256_pubkey_in_der(der: &[u8]) -> Option<[u8; PKC_PUBKEY_LE
     for i in 0..der.len().saturating_sub(3 + PKC_PUBKEY_LEN) {
         if der[i] == 0x03 && der[i + 1] == 0x42 && der[i + 2] == 0x00 && der[i + 3] == 0x04 {
             let slice = &der[i + 3..i + 3 + PKC_PUBKEY_LEN];
-            if CanonPkcPublicKeyRef::try_from_slice(slice).is_ok() {
-                if let Ok(arr) = <[u8; PKC_PUBKEY_LEN]>::try_from(slice) {
-                    return Some(arr);
-                }
+            if CanonPkcPublicKeyRef::try_from_slice(slice).is_ok()
+                && let Ok(arr) = <[u8; PKC_PUBKEY_LEN]>::try_from(slice)
+            {
+                return Some(arr);
             }
         }
     }
@@ -1707,10 +1705,10 @@ fn parse_bigint_aware_u64(val: &serde_json::Value) -> Option<u64> {
     }
     if let Some(s) = val.as_str() {
         let trimmed = s.trim();
-        if let Some(rest) = trimmed.strip_prefix('\u{e000}') {
-            if let Some((_marker, num_part)) = rest.split_once(':') {
-                return num_part.trim().parse::<u64>().ok();
-            }
+        if let Some(rest) = trimmed.strip_prefix('\u{e000}')
+            && let Some((_marker, num_part)) = rest.split_once(':')
+        {
+            return num_part.trim().parse::<u64>().ok();
         }
         return trimmed.parse::<u64>().ok();
     }
@@ -1749,19 +1747,18 @@ pub fn extract_most_common_fabric_label(server_file: &LegacyServerFile) -> Optio
                 .or_else(|| obj.get("fabricIndex"))
                 .or_else(|| obj.get("fabric_index"))
                 .and_then(parse_bigint_aware_u64);
-            if entry_fab_idx == Some(current_fab_idx) {
-                if let Some(label) = obj
+            if entry_fab_idx == Some(current_fab_idx)
+                && let Some(label) = obj
                     .get("5")
                     .or_else(|| obj.get("label"))
                     .and_then(serde_json::Value::as_str)
-                {
-                    let trimmed = label.trim();
-                    if !trimmed.is_empty() {
-                        if !counts.contains_key(trimmed) {
-                            first_seen_order.push(trimmed.to_string());
-                        }
-                        *counts.entry(trimmed.to_string()).or_insert(0) += 1;
+            {
+                let trimmed = label.trim();
+                if !trimmed.is_empty() {
+                    if !counts.contains_key(trimmed) {
+                        first_seen_order.push(trimmed.to_string());
                     }
+                    *counts.entry(trimmed.to_string()).or_insert(0) += 1;
                 }
             }
         }
@@ -1887,7 +1884,7 @@ impl LegacyDataInjector {
         )?;
 
         let (authority_mode, sealed_icac_key, icac_tlv) =
-            if let (Some(icac_id), Some(ref ica_kp)) = (fabric_cfg.icac_id, &fabric_cfg.ica_key) {
+            if let (Some(icac_id), Some(ica_kp)) = (fabric_cfg.icac_id, &fabric_cfg.ica_key) {
                 let signed_icac_tlv = CertBuilder::build(
                     &icac_id.to_be_bytes(),
                     MatterCertType::Icac {
@@ -1953,7 +1950,7 @@ impl LegacyDataInjector {
 
         // For 2-tier, `bootstrap_noc` is signed by RCAC, so sign the final rotated Controller NOC
         // with the ICAC (or RCAC for 1-tier) and seal it into `FabricMetadataRecord`.
-        let rotated_noc = if let (Some(icac_id), Some(ref ica_kp), Some(ref icac_bytes)) =
+        let rotated_noc = if let (Some(icac_id), Some(ica_kp), Some(icac_bytes)) =
             (fabric_cfg.icac_id, &fabric_cfg.ica_key, &icac_tlv)
         {
             let (noc_sk, noc_pk) = rs_matter_controller::rs_matter::crypto::generate_p256_keypair()
@@ -2261,10 +2258,9 @@ fn extract_endpoint_descriptors(
                         for item in arr {
                             if let Some(cl) =
                                 parse_bigint_aware_u64(item).and_then(|v| u32::try_from(v).ok())
+                                && !ep_entry.server_clusters.contains(&cl)
                             {
-                                if !ep_entry.server_clusters.contains(&cl) {
-                                    ep_entry.server_clusters.push(cl);
-                                }
+                                ep_entry.server_clusters.push(cl);
                             }
                         }
                     }
@@ -2274,10 +2270,9 @@ fn extract_endpoint_descriptors(
                         for item in arr {
                             if let Some(cl) =
                                 parse_bigint_aware_u64(item).and_then(|v| u32::try_from(v).ok())
+                                && !ep_entry.client_clusters.contains(&cl)
                             {
-                                if !ep_entry.client_clusters.contains(&cl) {
-                                    ep_entry.client_clusters.push(cl);
-                                }
+                                ep_entry.client_clusters.push(cl);
                             }
                         }
                     }
@@ -2287,10 +2282,9 @@ fn extract_endpoint_descriptors(
                         for item in arr {
                             if let Some(part) =
                                 parse_bigint_aware_u64(item).and_then(|v| u16::try_from(v).ok())
+                                && !ep_entry.parts_list.contains(&part)
                             {
-                                if !ep_entry.parts_list.contains(&part) {
-                                    ep_entry.parts_list.push(part);
-                                }
+                                ep_entry.parts_list.push(part);
                             }
                         }
                     }
@@ -2433,17 +2427,16 @@ fn json_value_to_tlv_value(val: &serde_json::Value) -> Option<TlvValue> {
             Some(TlvValue::Utf8(raw_str))
         }
         serde_json::Value::String(s) => {
-            if let Some(rest) = s.strip_prefix('\u{e000}') {
-                if let Some((_marker, num_part)) = rest.split_once(':') {
-                    if let Ok(u) = num_part.trim().parse::<u64>() {
-                        return Some(TlvValue::Unsigned(u));
-                    }
-                }
+            if let Some(rest) = s.strip_prefix('\u{e000}')
+                && let Some((_marker, num_part)) = rest.split_once(':')
+                && let Ok(u) = num_part.trim().parse::<u64>()
+            {
+                return Some(TlvValue::Unsigned(u));
             }
-            if let Some(hex_str) = s.strip_prefix("hex:") {
-                if let Ok(bytes) = hex::decode(hex_str.trim()) {
-                    return Some(TlvValue::Octets(bytes));
-                }
+            if let Some(hex_str) = s.strip_prefix("hex:")
+                && let Ok(bytes) = hex::decode(hex_str.trim())
+            {
+                return Some(TlvValue::Octets(bytes));
             }
             Some(TlvValue::Utf8(s.clone()))
         }

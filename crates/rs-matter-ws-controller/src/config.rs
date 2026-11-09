@@ -400,13 +400,13 @@ impl NamedCredentialEntry {
             if ssid.is_empty() || ssid.len() > MAX_WIFI_SSID_BYTES {
                 return Err(ConfigStorageError::InvalidWifiSsid(ssid.clone()));
             }
-            if let Some(ref creds) = self.credentials {
-                if creds.len() > MAX_WIFI_CREDENTIALS_BYTES {
-                    return Err(ConfigStorageError::InvalidWifiCredentials(format!(
-                        "Wi-Fi password byte length {} exceeds maximum {MAX_WIFI_CREDENTIALS_BYTES}",
-                        creds.len()
-                    )));
-                }
+            if let Some(ref creds) = self.credentials
+                && creds.len() > MAX_WIFI_CREDENTIALS_BYTES
+            {
+                return Err(ConfigStorageError::InvalidWifiCredentials(format!(
+                    "Wi-Fi password byte length {} exceeds maximum {MAX_WIFI_CREDENTIALS_BYTES}",
+                    creds.len()
+                )));
             }
             if let Some(ref sealed) = self.sealed_credentials {
                 sealed.validate()?;
@@ -733,18 +733,18 @@ impl ServerConfigRecord {
         if !is_valid_next_node_id_cursor(self.next_node_id) {
             return Err(ConfigStorageError::InvalidNextNodeId(self.next_node_id));
         }
-        if let Some(ref ssid) = self.wifi_ssid {
-            if ssid.is_empty() || ssid.len() > MAX_WIFI_SSID_BYTES {
-                return Err(ConfigStorageError::InvalidWifiSsid(ssid.clone()));
-            }
+        if let Some(ref ssid) = self.wifi_ssid
+            && (ssid.is_empty() || ssid.len() > MAX_WIFI_SSID_BYTES)
+        {
+            return Err(ConfigStorageError::InvalidWifiSsid(ssid.clone()));
         }
-        if let Some(ref creds) = self.wifi_credentials {
-            if creds.len() > MAX_WIFI_CREDENTIALS_BYTES {
-                return Err(ConfigStorageError::InvalidWifiCredentials(format!(
-                    "Wi-Fi credentials length {} exceeds {MAX_WIFI_CREDENTIALS_BYTES} bytes",
-                    creds.len()
-                )));
-            }
+        if let Some(ref creds) = self.wifi_credentials
+            && creds.len() > MAX_WIFI_CREDENTIALS_BYTES
+        {
+            return Err(ConfigStorageError::InvalidWifiCredentials(format!(
+                "Wi-Fi credentials length {} exceeds {MAX_WIFI_CREDENTIALS_BYTES} bytes",
+                creds.len()
+            )));
         }
         if let Some(ref sealed) = self.sealed_wifi_credentials {
             sealed.validate()?;
@@ -925,10 +925,10 @@ impl ConfigStorageSnapshot {
         if !is_valid_next_node_id_cursor(self.next_node_id) {
             return Err(ConfigStorageError::InvalidNextNodeId(self.next_node_id));
         }
-        if let Some(ref ssid) = self.wifi_ssid {
-            if ssid.is_empty() || ssid.len() > MAX_WIFI_SSID_BYTES {
-                return Err(ConfigStorageError::InvalidWifiSsid(ssid.clone()));
-            }
+        if let Some(ref ssid) = self.wifi_ssid
+            && (ssid.is_empty() || ssid.len() > MAX_WIFI_SSID_BYTES)
+        {
+            return Err(ConfigStorageError::InvalidWifiSsid(ssid.clone()));
         }
         for id in &self.named_wifi_ids {
             if id.trim().is_empty() || is_reserved_credential_id(id) {
@@ -1091,34 +1091,27 @@ impl ServerIdResolver {
         expected_vendor_id: u16,
     ) -> Option<bool> {
         let fabric_json = legacy_dir.join("fabric.json");
-        if fabric_json.is_file() {
-            if let Ok(bytes) = fs::read(&fabric_json) {
-                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    if let Some(matched) = Self::json_value_matches_single_fabric(
-                        &val,
-                        expected_fabric_id,
-                        expected_vendor_id,
-                    ) {
-                        return Some(matched);
-                    }
-                }
-            }
+        if fabric_json.is_file()
+            && let Ok(bytes) = fs::read(&fabric_json)
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Some(matched) =
+                Self::json_value_matches_single_fabric(&val, expected_fabric_id, expected_vendor_id)
+        {
+            return Some(matched);
         }
 
         for candidate_name in ["fabrics.json", "fabrics", "context.json", "config.json"] {
             let path = legacy_dir.join(candidate_name);
-            if path.is_file() {
-                if let Ok(bytes) = fs::read(&path) {
-                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                        if let Some(matched) = Self::json_value_matches_single_fabric(
-                            &val,
-                            expected_fabric_id,
-                            expected_vendor_id,
-                        ) {
-                            return Some(matched);
-                        }
-                    }
-                }
+            if path.is_file()
+                && let Ok(bytes) = fs::read(&path)
+                && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                && let Some(matched) = Self::json_value_matches_single_fabric(
+                    &val,
+                    expected_fabric_id,
+                    expected_vendor_id,
+                )
+            {
+                return Some(matched);
             }
         }
 
@@ -1894,13 +1887,13 @@ impl ConfigStorage {
     pub fn get_all_credentials(&self) -> CredentialsSummary {
         let guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
         let mut wifi = Vec::new();
-        if guard.wifi_credentials_set() {
-            if let Some(ref ssid) = guard.wifi_ssid {
-                wifi.push(WifiCredentialSummary {
-                    id: "default".to_string(),
-                    ssid: ssid.clone(),
-                });
-            }
+        if guard.wifi_credentials_set()
+            && let Some(ref ssid) = guard.wifi_ssid
+        {
+            wifi.push(WifiCredentialSummary {
+                id: "default".to_string(),
+                ssid: ssid.clone(),
+            });
         }
         for entry in &guard.additional_wifi_credentials {
             if let Some(ssid) = entry.ssid() {

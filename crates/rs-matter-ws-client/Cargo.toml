@@ -2,6 +2,7 @@
 name = "rs-matter-ws-client"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Wire-protocol models and async WebSocket client for Matter Controller Server"
 

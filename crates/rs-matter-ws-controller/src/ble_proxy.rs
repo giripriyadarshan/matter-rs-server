@@ -992,10 +992,9 @@ impl GattHandleObserver {
         if payload.len() == 6
             && payload[0] == BtpFlags::HANDSHAKE_CTRL
             && payload[1] == BtpFlags::HANDSHAKE_OPCODE
+            && let Some(waiter) = self.handshake_waiter.take()
         {
-            if let Some(waiter) = self.handshake_waiter.take() {
-                waiter.send(payload.clone()).ok();
-            }
+            waiter.send(payload.clone()).ok();
         }
         if let Some(ref tx) = self.c2_tx {
             if tx.try_send(payload).is_err() {
@@ -1348,20 +1347,19 @@ impl BleProxyConnection {
                 if let Some(handle_u64) = data
                     .get("connection_handle")
                     .and_then(serde_json::Value::as_u64)
+                    && let Ok(handle) = u16::try_from(handle_u64)
                 {
-                    if let Ok(handle) = u16::try_from(handle_u64) {
-                        let removed = {
-                            let mut observers = self
-                                .gatt_observers
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            observers.remove(&handle)
-                        };
-                        if let Some(obs) = removed {
-                            obs.disconnected_flag.store(true, Ordering::SeqCst);
-                            if obs.counted_active.swap(false, Ordering::SeqCst) {
-                                self.handler_inner.decrement_active_btp();
-                            }
+                    let removed = {
+                        let mut observers = self
+                            .gatt_observers
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        observers.remove(&handle)
+                    };
+                    if let Some(obs) = removed {
+                        obs.disconnected_flag.store(true, Ordering::SeqCst);
+                        if obs.counted_active.swap(false, Ordering::SeqCst) {
+                            self.handler_inner.decrement_active_btp();
                         }
                     }
                 }
@@ -1380,22 +1378,18 @@ impl BleProxyConnection {
                 let val_opt = data.get("value").and_then(serde_json::Value::as_str);
                 if let (Some(handle), Some(char_uuid), Some(val_b64)) =
                     (handle_opt, uuid_opt, val_opt)
+                    && let Ok(decoded) = BASE64.decode(val_b64.as_bytes())
+                    && !decoded.is_empty()
                 {
-                    if let Ok(decoded) = BASE64.decode(val_b64.as_bytes()) {
-                        if !decoded.is_empty() {
-                            let canonical = to_canonical_uuid(char_uuid);
-                            let mut observers = self
-                                .gatt_observers
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            if let Some(obs) = observers.get_mut(&handle) {
-                                if canonical == obs.c2_uuid_canonical
-                                    || is_matter_c2_uuid(char_uuid)
-                                {
-                                    obs.deliver_c2_frame(decoded);
-                                }
-                            }
-                        }
+                    let canonical = to_canonical_uuid(char_uuid);
+                    let mut observers = self
+                        .gatt_observers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(obs) = observers.get_mut(&handle)
+                        && (canonical == obs.c2_uuid_canonical || is_matter_c2_uuid(char_uuid))
+                    {
+                        obs.deliver_c2_frame(decoded);
                     }
                 }
             }
@@ -1683,13 +1677,12 @@ impl BleProxyHandlerInner {
 
         let mut matter_service_bytes: Option<Vec<u8>> = None;
         for (uuid, b64_val) in &data.service_data {
-            if is_matter_service_uuid(uuid) {
-                if let Ok(decoded) = BASE64.decode(b64_val.as_bytes()) {
-                    if decoded.len() == 8 {
-                        matter_service_bytes = Some(decoded);
-                        break;
-                    }
-                }
+            if is_matter_service_uuid(uuid)
+                && let Ok(decoded) = BASE64.decode(b64_val.as_bytes())
+                && decoded.len() == 8
+            {
+                matter_service_bytes = Some(decoded);
+                break;
             }
         }
         let Some(service_bytes) = matter_service_bytes else {
@@ -2015,22 +2008,22 @@ impl BleProxyHandler {
             return None;
         }
 
-        if let Some(conn) = connections.get(&entry.owner) {
-            if conn.is_connected() {
-                return Some(Arc::clone(conn));
-            }
+        if let Some(conn) = connections.get(&entry.owner)
+            && conn.is_connected()
+        {
+            return Some(Arc::clone(conn));
         }
 
         // Lazy failover to a remaining connected seer.
         entry
             .seers
             .retain(|s| BleProxyHandlerInner::is_conn_connected_locked(&connections, s));
-        if let Some(next_seer_id) = entry.seers.iter().next().cloned() {
-            if let Some(next_conn) = connections.get(&next_seer_id) {
-                entry.owner = next_seer_id;
-                self.inner.failover_count.fetch_add(1, Ordering::SeqCst);
-                return Some(Arc::clone(next_conn));
-            }
+        if let Some(next_seer_id) = entry.seers.iter().next().cloned()
+            && let Some(next_conn) = connections.get(&next_seer_id)
+        {
+            entry.owner = next_seer_id;
+            self.inner.failover_count.fetch_add(1, Ordering::SeqCst);
+            return Some(Arc::clone(next_conn));
         }
 
         owners.remove(&norm_addr);
@@ -2379,12 +2372,12 @@ async fn read_characteristic_value(
         .await
         .map_err(BleError::from)?;
 
-    if let Some(val_b64) = result.get("value").and_then(serde_json::Value::as_str) {
-        if !val_b64.is_empty() {
-            return BASE64.decode(val_b64.as_bytes()).map_err(|e| {
-                BleError::Framing(format!("invalid base64 in read_characteristic result: {e}"))
-            });
-        }
+    if let Some(val_b64) = result.get("value").and_then(serde_json::Value::as_str)
+        && !val_b64.is_empty()
+    {
+        return BASE64.decode(val_b64.as_bytes()).map_err(|e| {
+            BleError::Framing(format!("invalid base64 in read_characteristic result: {e}"))
+        });
     }
 
     match tokio::time::timeout(Duration::from_secs(5), bin_rx).await {

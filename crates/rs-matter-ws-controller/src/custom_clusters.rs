@@ -378,20 +378,18 @@ impl CustomClusterSchema {
     #[must_use]
     pub fn command_by_name(&self, command_name: &str) -> Option<&CustomCommandDef> {
         let trimmed = command_name.trim();
-        if let Ok(id) = trimmed.parse::<u32>() {
-            if let Some(cmd) = self.command(id) {
-                return Some(cmd);
-            }
+        if let Ok(id) = trimmed.parse::<u32>()
+            && let Some(cmd) = self.command(id)
+        {
+            return Some(cmd);
         }
         if let Some(hex_part) = trimmed
             .strip_prefix("0x")
             .or_else(|| trimmed.strip_prefix("0X"))
+            && let Ok(id) = u32::from_str_radix(hex_part, 16)
+            && let Some(cmd) = self.command(id)
         {
-            if let Ok(id) = u32::from_str_radix(hex_part, 16) {
-                if let Some(cmd) = self.command(id) {
-                    return Some(cmd);
-                }
-            }
+            return Some(cmd);
         }
         let target = normalize_cluster_identifier(trimmed);
         self.commands
