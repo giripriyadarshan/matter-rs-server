@@ -1565,3 +1565,270 @@ async fn disable_auto_subscription_raw_subscribe_unsubscribe_and_session_disconn
 
     controller.shutdown();
 }
+
+#[test]
+fn endpoint_added_pre_flushes_node_updated_as_pinned_ordered_under_backpressure(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let clock = Arc::new(AtomicU64::new(50_000));
+    let clock_clone = Arc::clone(&clock);
+    let info = sample_server_info();
+
+    // Case 1: `node_updated` is in `pending_node_updates` when `endpoint_added` arrives under backpressure
+    // with an outbox of capacity 2 already holding 1 pinned entry and 1 coalescable entry.
+    let session = WebSocketSession::with_config(
+        "sess-ep-pinned-1",
+        "loopback",
+        &info,
+        2,
+        Arc::new(move || clock_clone.load(Ordering::Relaxed)),
+    )?;
+    assert!(session.try_recv_text().is_some());
+    session.set_listening_started(true);
+    session.enter_queued_mode();
+
+    let node1_added = EventMessage::node_added(&sample_node_data(1, false))?;
+    session.deliver_event(&node1_added)?;
+    let attr1 = EventMessage::attribute_updated(
+        1,
+        &AttributePath::new(1, 6, 0),
+        serde_json::Value::Bool(true),
+    )?;
+    session.deliver_event(&attr1)?;
+    assert_eq!(session.snapshot().outbox_len, 2);
+    assert_eq!(session.snapshot().pinned_outbox_count, 1);
+    assert_eq!(session.snapshot().coalescable_outbox_count, 1);
+
+    // Schedule debounced `node_updated` for node 2, then deliver `endpoint_added` for node 2.
+    // Because outbox capacity is 2 and `node1_added` is pinned, replace the capacity to 3 so
+    // `node1_added` + pre-flushed `node_updated(2)` + `endpoint_added(2)` all fit as pinned after evicting `attr1`.
+    session.set_outbox_capacity(2);
+    // Use capacity 2 without `node1_added`: start a fresh queued session of capacity 2 where slot 0
+    // is a coalescable `attr1`, then `endpoint_added(2)` pre-flushes `node_updated(2)` as pinned (slot 1)
+    // and enqueues `endpoint_added(2)` as pinned (evicting `attr1`, NEVER evicting `node_updated(2)`).
+    let clock2 = Arc::new(AtomicU64::new(60_000));
+    let clock2_clone = Arc::clone(&clock2);
+    let session_cap2 = WebSocketSession::with_config(
+        "sess-ep-pinned-cap2",
+        "loopback",
+        &info,
+        2,
+        Arc::new(move || clock2_clone.load(Ordering::Relaxed)),
+    )?;
+    assert!(session_cap2.try_recv_text().is_some());
+    session_cap2.set_listening_started(true);
+    session_cap2.enter_queued_mode();
+
+    session_cap2.deliver_event(&attr1)?;
+    assert!(session_cap2.schedule_node_updated(sample_node_data(2, true)));
+    let ep_added = EventMessage::try_new(
+        EventName::EndpointAdded,
+        serde_json::json!({"node_id": 2, "endpoint_id": 4}),
+    )?;
+    session_cap2.deliver_event(&ep_added)?;
+
+    let snap_cap2 = session_cap2.snapshot();
+    assert_eq!(snap_cap2.outbox_len, 2);
+    assert_eq!(snap_cap2.pinned_outbox_count, 2);
+    assert_eq!(snap_cap2.coalescable_outbox_count, 0);
+    assert_eq!(snap_cap2.dropped_event_count, 1);
+
+    session_cap2.resume_direct_mode();
+    let drained_cap2 = session_cap2.drain_outbound_texts();
+    assert_eq!(drained_cap2.len(), 2);
+    let ev0: EventMessage = serde_json::from_str(&drained_cap2[0])?;
+    let ev1: EventMessage = serde_json::from_str(&drained_cap2[1])?;
+    assert_eq!(ev0.event, EventName::NodeUpdated);
+    assert_eq!(ev0.data["node_id"], serde_json::json!(2));
+    assert_eq!(ev1.event, EventName::EndpointAdded);
+    assert_eq!(ev1.data["node_id"], serde_json::json!(2));
+    assert_eq!(ev1.data["endpoint_id"], serde_json::json!(4));
+
+    // Case 2: `OutboxEntry::Coalescable` for `node_id` is ALREADY in the queued outbox when
+    // `endpoint_added` is delivered; it must be promoted in-place to pinned `Ordered` ahead of
+    // `endpoint_added` and never evicted by `evict_for_pinned`.
+    let clock3 = Arc::new(AtomicU64::new(70_000));
+    let clock3_clone = Arc::clone(&clock3);
+    let session_promote = WebSocketSession::with_config(
+        "sess-ep-promote",
+        "loopback",
+        &info,
+        2,
+        Arc::new(move || clock3_clone.load(Ordering::Relaxed)),
+    )?;
+    assert!(session_promote.try_recv_text().is_some());
+    session_promote.set_listening_started(true);
+    session_promote.enter_queued_mode();
+
+    let node2_updated = EventMessage::node_updated(&sample_node_data(2, false))?;
+    session_promote.deliver_event(&node2_updated)?;
+    session_promote.deliver_event(&attr1)?;
+    assert_eq!(session_promote.snapshot().coalescable_outbox_count, 2);
+    assert_eq!(session_promote.snapshot().pinned_outbox_count, 0);
+
+    // Schedule a newer `node_updated` for node 2 and deliver `endpoint_added(2)`:
+    // The existing `OutboxEntry::Coalescable` for node 2 at index 0 is updated with the latest
+    // payload and promoted in-place to `Ordered { pinned: true }`, and `attr1` is evicted to make
+    // room for `endpoint_added(2)`.
+    assert!(session_promote.schedule_node_updated(sample_node_data(2, true)));
+    session_promote.deliver_event(&ep_added)?;
+
+    let snap_promote = session_promote.snapshot();
+    assert_eq!(snap_promote.outbox_len, 2);
+    assert_eq!(snap_promote.pinned_outbox_count, 2);
+    assert_eq!(snap_promote.coalescable_outbox_count, 0);
+    assert_eq!(snap_promote.coalesced_event_count, 1);
+    assert_eq!(snap_promote.dropped_event_count, 1);
+
+    session_promote.resume_direct_mode();
+    let drained_promote = session_promote.drain_outbound_texts();
+    assert_eq!(drained_promote.len(), 2);
+    let p0: EventMessage = serde_json::from_str(&drained_promote[0])?;
+    let p1: EventMessage = serde_json::from_str(&drained_promote[1])?;
+    assert_eq!(p0.event, EventName::NodeUpdated);
+    assert_eq!(p0.data["node_id"], serde_json::json!(2));
+    assert_eq!(p0.data["attributes"]["1/6/0"], serde_json::json!(true));
+    assert_eq!(p1.event, EventName::EndpointAdded);
+    assert_eq!(p1.data["node_id"], serde_json::json!(2));
+    Ok(())
+}
+
+#[test]
+fn subscription_ended_is_classified_and_delivered_as_reliable(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use rs_matter_ws_controller::session::{classify_event, DeliveryClass};
+
+    let sub_ended_ev = EventMessage::try_new(
+        EventName::SubscriptionEnded,
+        serde_json::json!({"node_id": 7, "subscription_id": 42}),
+    )?;
+    assert_eq!(classify_event(&sub_ended_ev), DeliveryClass::Reliable);
+
+    // Create a session in `Queued` mode whose outbox (capacity 1) is completely full with a pinned event.
+    let info = sample_server_info();
+    let session = WebSocketSession::with_config(
+        "sess-sub-ended-reliable",
+        "loopback",
+        &info,
+        1,
+        Arc::new(|| 1_000),
+    )?;
+    assert!(session.try_recv_text().is_some());
+    session.set_listening_started(true);
+    session.register_raw_subscription(
+        7,
+        42,
+        vec![AttributePath::new(1, 6, 0)],
+        Vec::new(),
+        1,
+        30,
+        false,
+        None,
+    );
+    session.enter_queued_mode();
+
+    let pinned_ev = EventMessage::node_added(&sample_node_data(1, false))?;
+    session.deliver_event(&pinned_ev)?;
+    assert_eq!(session.snapshot().outbox_len, 1);
+    assert_eq!(session.snapshot().pinned_outbox_count, 1);
+
+    // Ending the raw subscription unexpectedly emits `subscription_ended` via `send_reliable`,
+    // bypassing the full pinned outbox without dropping or overflowing.
+    assert!(session.end_raw_subscription_unexpectedly(7, 42)?);
+    let snap = session.snapshot();
+    assert_eq!(snap.dropped_event_count, 0);
+    assert_eq!(snap.outbox_len, 1);
+    assert!(!session.is_closed());
+
+    // Because `subscription_ended` went straight to `wire_frames` via `send_reliable`, it is
+    // immediately receivable even while the session remains in `Queued` mode.
+    let immediate_text = session
+        .try_recv_text()
+        .ok_or("expected reliable subscription_ended frame")?;
+    let immediate_ev: EventMessage = serde_json::from_str(&immediate_text)?;
+    assert_eq!(immediate_ev.event, EventName::SubscriptionEnded);
+    assert_eq!(
+        immediate_ev.data,
+        serde_json::json!({"node_id": 7, "subscription_id": 42})
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn in_flight_dedup_keys_redact_payload_with_sha256_digest(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let secret_pin = "super-secret-pin-987654321";
+    let secret_wifi = "top-secret-wifi-passphrase";
+    let payload_1 = serde_json::json!({
+        "pinCode": secret_pin,
+        "wifiCredentials": secret_wifi,
+    });
+    let payload_2 = serde_json::json!({
+        "pinCode": "different-pin-00000000",
+        "wifiCredentials": secret_wifi,
+    });
+
+    let key_1a = build_device_command_dedup_key(5, 1, 257, "LockDoor", &payload_1);
+    let key_1b = build_device_command_dedup_key(
+        5,
+        1,
+        257,
+        "lock_door",
+        &serde_json::json!({
+            "wifiCredentials": secret_wifi,
+            "pinCode": secret_pin,
+        }),
+    );
+    let key_2 = build_device_command_dedup_key(5, 1, 257, "LockDoor", &payload_2);
+
+    // In-memory equality compares the full canonical JSON payload
+    assert_eq!(key_1a, key_1b);
+    assert_ne!(key_1a, key_2);
+
+    let display_1 = key_1a.to_string();
+    assert!(display_1.starts_with("5:1:257:lockdoor:sha256:"));
+    assert_eq!(
+        display_1.len(),
+        "5:1:257:lockdoor:sha256:".len() + 64,
+        "SHA-256 hex digest must be 64 hex chars"
+    );
+    assert!(!display_1.contains(secret_pin));
+    assert!(!display_1.contains(secret_wifi));
+
+    let info = sample_server_info();
+    let session = Arc::new(WebSocketSession::new(
+        "sess-dedup-redact",
+        "loopback",
+        &info,
+    )?);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+
+    let sess_bg = Arc::clone(&session);
+    let started_bg = Arc::clone(&started);
+    let release_bg = Arc::clone(&release);
+    let key_bg = key_1a.clone();
+    let handle = tokio::spawn(async move {
+        sess_bg
+            .deduplicate_unicast_invoke(key_bg, || async move {
+                started_bg.notify_one();
+                release_bg.notified().await;
+                Ok(serde_json::json!({"ok": true}))
+            })
+            .await
+    });
+
+    started.notified().await;
+
+    // Inspect `WebSocketSessionSnapshot` while the command is in flight
+    let snap = session.snapshot();
+    assert_eq!(snap.in_flight_dedup_keys, vec![display_1]);
+    let snap_json = serde_json::to_string(&snap)?;
+    assert!(!snap_json.contains(secret_pin));
+    assert!(!snap_json.contains(secret_wifi));
+
+    release.notify_one();
+    let outcome = handle.await?;
+    assert_eq!(outcome, Ok(serde_json::json!({"ok": true})));
+    assert!(session.snapshot().in_flight_dedup_keys.is_empty());
+    Ok(())
+}

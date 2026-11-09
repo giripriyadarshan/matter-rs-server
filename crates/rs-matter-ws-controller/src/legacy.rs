@@ -1637,7 +1637,10 @@ pub struct LegacyNodeData {
     pub date_commissioned: String,
     #[serde(default = "default_iso_timestamp")]
     pub last_interview: String,
-    #[serde(default = "default_interview_version")]
+    #[serde(
+        default = "default_interview_version",
+        deserialize_with = "deserialize_interview_version"
+    )]
     pub interview_version: u32,
     #[serde(default)]
     pub available: bool,
@@ -1651,6 +1654,26 @@ pub struct LegacyNodeData {
 
 const fn default_interview_version() -> u32 {
     LEGACY_INTERVIEW_VERSION
+}
+
+fn deserialize_interview_version<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize as _;
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(val) = val else {
+        return Ok(0);
+    };
+    if val.is_null() {
+        return Ok(0);
+    }
+    if let Some(n) = parse_bigint_aware_u64(&val) {
+        return Ok(u32::try_from(n).unwrap_or(u32::MAX));
+    }
+    Err(serde::de::Error::custom(format!(
+        "expected u32 interview_version or null, got {val}"
+    )))
 }
 
 fn default_iso_timestamp() -> String {
@@ -1771,6 +1794,8 @@ pub struct LegacyMigrationReport {
     pub most_common_fabric_label: Option<String>,
     pub next_node_id: u64,
     pub imported_node_ids: Vec<u64>,
+    pub nodes_requiring_reinterview: Vec<u64>,
+    pub node_interview_versions: BTreeMap<u64, u32>,
     pub imported_endpoint_count: usize,
     pub imported_attribute_count: usize,
 }
@@ -1781,6 +1806,46 @@ pub struct LegacyMigrationReport {
 pub struct LegacyDataInjector;
 
 impl LegacyDataInjector {
+    /// Return the deterministic sorted list of valid operational `node_id`s in `server_file`
+    /// whose `interview_version < 6` (`LEGACY_INTERVIEW_VERSION`), requiring re-interview (`ADR-0003`).
+    #[must_use]
+    pub fn nodes_requiring_reinterview(server_file: &LegacyServerFile) -> Vec<u64> {
+        let mut nodes = Vec::new();
+        for (node_key, node_data) in &server_file.nodes {
+            let node_id = if node_data.node_id != 0 {
+                node_data.node_id
+            } else {
+                node_key.parse::<u64>().unwrap_or(0)
+            };
+            if !is_valid_operational_node_id(node_id) {
+                continue;
+            }
+            if node_data.interview_version < LEGACY_INTERVIEW_VERSION {
+                nodes.push(node_id);
+            }
+        }
+        nodes.sort_unstable();
+        nodes.dedup();
+        nodes
+    }
+
+    /// Return the map of valid operational `node_id` to migrated `interview_version` from `server_file`.
+    #[must_use]
+    pub fn node_interview_versions(server_file: &LegacyServerFile) -> BTreeMap<u64, u32> {
+        let mut versions = BTreeMap::new();
+        for (node_key, node_data) in &server_file.nodes {
+            let node_id = if node_data.node_id != 0 {
+                node_data.node_id
+            } else {
+                node_key.parse::<u64>().unwrap_or(0)
+            };
+            if !is_valid_operational_node_id(node_id) {
+                continue;
+            }
+            versions.insert(node_id, node_data.interview_version);
+        }
+        versions
+    }
     /// Rotate the Controller's ephemeral P-256 Operational Certificate (NOC) under the migrated
     /// RCAC/ICAC chain, seal all keys with `SecretSeal`, and persist `FabricMetadataRecord` to `store`.
     pub async fn inject_fabric_credentials(
@@ -2531,6 +2596,7 @@ impl LegacyDataLoader {
             .storage_path
             .join(format!("{compressed_fabric_id}.json.backup"));
 
+        let mut main_err: Option<LegacyMigrationError> = None;
         if main_path.is_file() {
             match Self::parse_server_file(&main_path) {
                 Ok(file) => return Ok(Some((file, true))),
@@ -2540,6 +2606,7 @@ impl LegacyDataLoader {
                         error = %err,
                         "failed to parse main legacy server file; attempting .backup fallback"
                     );
+                    main_err = Some(err);
                 }
             }
         }
@@ -2549,7 +2616,19 @@ impl LegacyDataLoader {
             return Ok(Some((file, false)));
         }
 
+        if let Some(err) = main_err {
+            return Err(err);
+        }
+
         Ok(None)
+    }
+
+    /// Alias for [`Self::load_server_file_by_compressed_fabric_id`].
+    pub fn load_server_file_with_backup(
+        &self,
+        compressed_fabric_id: u64,
+    ) -> Result<Option<(LegacyServerFile, bool)>, LegacyMigrationError> {
+        self.load_server_file_by_compressed_fabric_id(compressed_fabric_id)
     }
 
     /// Load `<storage_path>/<server_id>.json` when migrating from a `matterjs-server` layout.
@@ -2623,6 +2702,8 @@ impl LegacyDataLoader {
 
             let mut most_common_label = None;
             let mut imported_node_ids = Vec::new();
+            let mut nodes_requiring_reinterview = Vec::new();
+            let mut node_interview_versions = BTreeMap::new();
             let mut imported_endpoint_count = 0usize;
             let mut imported_attribute_count = 0usize;
 
@@ -2643,6 +2724,10 @@ impl LegacyDataLoader {
                         store.save_fabric_metadata(&meta).await?;
                     }
                 }
+
+                nodes_requiring_reinterview =
+                    LegacyDataInjector::nodes_requiring_reinterview(server_file);
+                node_interview_versions = LegacyDataInjector::node_interview_versions(server_file);
 
                 let (nodes, eps, attrs) = LegacyDataInjector::inject_node_data(
                     store,
@@ -2668,6 +2753,8 @@ impl LegacyDataLoader {
                 most_common_fabric_label: most_common_label,
                 next_node_id: config_storage.next_node_id(),
                 imported_node_ids,
+                nodes_requiring_reinterview,
+                node_interview_versions,
                 imported_endpoint_count,
                 imported_attribute_count,
             });
@@ -2686,6 +2773,9 @@ impl LegacyDataLoader {
                     .min(MAX_OPERATIONAL_NODE_ID);
                 config_storage.advance_next_node_id(target_next)?;
             }
+            let nodes_requiring_reinterview =
+                LegacyDataInjector::nodes_requiring_reinterview(&server_file);
+            let node_interview_versions = LegacyDataInjector::node_interview_versions(&server_file);
             let (imported_node_ids, imported_endpoint_count, imported_attribute_count) =
                 LegacyDataInjector::inject_node_data(
                     store,
@@ -2707,6 +2797,8 @@ impl LegacyDataLoader {
                 most_common_fabric_label: most_common_label,
                 next_node_id: config_storage.next_node_id(),
                 imported_node_ids,
+                nodes_requiring_reinterview,
+                node_interview_versions,
                 imported_endpoint_count,
                 imported_attribute_count,
             });
@@ -2890,6 +2982,11 @@ impl LegacyDataWriter {
 
     /// Immediately cancel any active debounce timer and flush all queued node additions and removals to disk.
     pub async fn flush(&self) -> Result<(), LegacyMigrationError> {
+        self.flush_now()
+    }
+
+    /// Synchronously cancel any active debounce timer and flush all queued node additions and removals to disk.
+    pub fn flush_now(&self) -> Result<(), LegacyMigrationError> {
         let prev_handle = {
             let mut timer_guard = self.active_timer.lock().unwrap_or_else(|e| e.into_inner());
             timer_guard.take()
@@ -2941,12 +3038,18 @@ impl LegacyDataWriter {
                 main_path.display()
             )));
         }
+        if fs::metadata(&backup_path).is_ok_and(|m| m.is_dir()) {
+            return Err(LegacyMigrationError::Io(format!(
+                "legacy backup server file path `{}` is a directory",
+                backup_path.display()
+            )));
+        }
 
         let loader = LegacyDataLoader::new(&self.storage_path, 0xFFF1, 1);
         let mut server_file =
-            match loader.load_server_file_by_compressed_fabric_id(self.compressed_fabric_id) {
-                Ok(Some((existing, _))) => existing,
-                _ => LegacyServerFile::default(),
+            match loader.load_server_file_with_backup(self.compressed_fabric_id)? {
+                Some((existing, _)) => existing,
+                None => LegacyServerFile::default(),
             };
 
         for task in tasks {

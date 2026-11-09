@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::{watch, Notify};
 
@@ -143,8 +144,150 @@ fn canonicalize_json_value(value: &serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// Build the per-connection deduplication key for a unicast `device_command` invocation:
-/// `"<node_id>:<endpoint_id>:<cluster_id>:<command_name_or_id>:<canonical_json_payload>"`.
+/// Per-connection deduplication key for a unicast `device_command` invocation.
+///
+/// Compares the full canonical `payload_json` in memory (`PartialEq`, `Eq`, `Hash`) for
+/// collision-free deduplication, while [`fmt::Display`] formats a redacted diagnostic string
+/// (`"{node_id}:{endpoint_id}:{cluster_id}:{command_name}:sha256:{hex}"`) for
+/// [`WebSocketSessionSnapshot::in_flight_dedup_keys`] so sensitive command arguments
+/// (PINs, Wi-Fi/Thread credentials) are never exposed in diagnostic snapshots.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct InvokeDedupKey {
+    pub node_id: u64,
+    pub endpoint_id: u16,
+    pub cluster_id: u32,
+    pub command_name: String,
+    pub timed_timeout_ms: Option<u64>,
+    pub interaction_timeout_ms: Option<u64>,
+    pub payload_json: String,
+}
+
+impl InvokeDedupKey {
+    /// Construct a new [`InvokeDedupKey`] for a unicast `device_command` invocation.
+    #[must_use]
+    pub fn new(
+        node_id: u64,
+        endpoint_id: u16,
+        cluster_id: u32,
+        command_name: &str,
+        payload: &serde_json::Value,
+    ) -> Self {
+        Self::with_timeouts(
+            node_id,
+            endpoint_id,
+            cluster_id,
+            command_name,
+            None,
+            None,
+            payload,
+        )
+    }
+
+    /// Construct a new [`InvokeDedupKey`] incorporating optional timed and interaction timeout parameters.
+    #[must_use]
+    pub fn with_timeouts(
+        node_id: u64,
+        endpoint_id: u16,
+        cluster_id: u32,
+        command_name: &str,
+        timed_timeout_ms: Option<u64>,
+        interaction_timeout_ms: Option<u64>,
+        payload: &serde_json::Value,
+    ) -> Self {
+        Self {
+            node_id,
+            endpoint_id,
+            cluster_id,
+            command_name: canonical_key(command_name),
+            timed_timeout_ms,
+            interaction_timeout_ms,
+            payload_json: canonical_json_string(payload),
+        }
+    }
+
+    /// Compute the lowercase hex SHA-256 digest of the canonical `payload_json`.
+    #[must_use]
+    pub fn payload_sha256_hex(&self) -> String {
+        let digest = Sha256::digest(self.payload_json.as_bytes());
+        hex::encode(digest)
+    }
+}
+
+impl fmt::Display for InvokeDedupKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let hex = self.payload_sha256_hex();
+        match (self.timed_timeout_ms, self.interaction_timeout_ms) {
+            (None, None) => write!(
+                f,
+                "{}:{}:{}:{}:sha256:{hex}",
+                self.node_id, self.endpoint_id, self.cluster_id, self.command_name
+            ),
+            (t, i) => write!(
+                f,
+                "{}:{}:{}:{}:t={t:?}:i={i:?}:sha256:{hex}",
+                self.node_id, self.endpoint_id, self.cluster_id, self.command_name
+            ),
+        }
+    }
+}
+
+impl fmt::Debug for InvokeDedupKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InvokeDedupKey")
+            .field("node_id", &self.node_id)
+            .field("endpoint_id", &self.endpoint_id)
+            .field("cluster_id", &self.cluster_id)
+            .field("command_name", &self.command_name)
+            .field("timed_timeout_ms", &self.timed_timeout_ms)
+            .field("interaction_timeout_ms", &self.interaction_timeout_ms)
+            .field("payload_sha256", &self.payload_sha256_hex())
+            .finish()
+    }
+}
+
+impl From<&str> for InvokeDedupKey {
+    fn from(raw: &str) -> Self {
+        let mut parts = raw.splitn(5, ':');
+        if let (Some(n), Some(ep), Some(cl), Some(cmd), Some(payload)) = (
+            parts.next().and_then(|s| s.parse::<u64>().ok()),
+            parts.next().and_then(|s| s.parse::<u16>().ok()),
+            parts.next().and_then(|s| s.parse::<u32>().ok()),
+            parts.next(),
+            parts.next(),
+        ) {
+            Self {
+                node_id: n,
+                endpoint_id: ep,
+                cluster_id: cl,
+                command_name: canonical_key(cmd),
+                timed_timeout_ms: None,
+                interaction_timeout_ms: None,
+                payload_json: payload.to_string(),
+            }
+        } else {
+            Self {
+                node_id: 0,
+                endpoint_id: 0,
+                cluster_id: 0,
+                command_name: "raw".to_string(),
+                timed_timeout_ms: None,
+                interaction_timeout_ms: None,
+                payload_json: raw.to_string(),
+            }
+        }
+    }
+}
+
+impl From<String> for InvokeDedupKey {
+    fn from(raw: String) -> Self {
+        Self::from(raw.as_str())
+    }
+}
+
+/// Build the per-connection deduplication key for a unicast `device_command` invocation.
+///
+/// Compares the full canonical JSON payload in memory while formatting diagnostic snapshots
+/// as `"<node_id>:<endpoint_id>:<cluster_id>:<command_name>:sha256:<hex>"`.
 #[must_use]
 pub fn build_device_command_dedup_key(
     node_id: u64,
@@ -152,10 +295,8 @@ pub fn build_device_command_dedup_key(
     cluster_id: u32,
     command_name: &str,
     payload: &serde_json::Value,
-) -> String {
-    let cmd_canon = canonical_key(command_name);
-    let payload_canon = canonical_json_string(payload);
-    format!("{node_id}:{endpoint_id}:{cluster_id}:{cmd_canon}:{payload_canon}")
+) -> InvokeDedupKey {
+    InvokeDedupKey::new(node_id, endpoint_id, cluster_id, command_name, payload)
 }
 
 /// Build an extended per-connection deduplication key that also incorporates optional timeout parameters.
@@ -168,13 +309,16 @@ pub fn build_device_command_dedup_key_with_timeouts(
     timed_timeout_ms: Option<u64>,
     interaction_timeout_ms: Option<u64>,
     payload: &serde_json::Value,
-) -> String {
-    let base =
-        build_device_command_dedup_key(node_id, endpoint_id, cluster_id, command_name, payload);
-    match (timed_timeout_ms, interaction_timeout_ms) {
-        (None, None) => base,
-        (t, i) => format!("{base}:t={t:?}:i={i:?}"),
-    }
+) -> InvokeDedupKey {
+    InvokeDedupKey::with_timeouts(
+        node_id,
+        endpoint_id,
+        cluster_id,
+        command_name,
+        timed_timeout_ms,
+        interaction_timeout_ms,
+        payload,
+    )
 }
 
 /// Typed errors produced by [`WebSocketSession`] operations (`CODING_STANDARDS.md`).
@@ -281,6 +425,82 @@ impl WsOutboundFrame {
     }
 }
 
+/// Priority tier for ordered outbound notifications (`send_ordered`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OrderedPriority {
+    /// Pinned lifecycle notification (`pinned == true`); never dropped.
+    Pinned,
+    /// Droppable notification (`pinned == false`); evicted oldest-first when the outbox is full.
+    Droppable,
+}
+
+/// Outbound delivery classification for an [`EventMessage`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeliveryClass {
+    /// Tier 1 (`send_reliable`): bypasses the outbox so it is never dropped.
+    Reliable,
+    /// Tier 2 (`send_ordered`): enqueued in the ordered outbox with the given [`OrderedPriority`].
+    Ordered(OrderedPriority),
+    /// Tier 3 (`send_coalescable`): latest-wins in-place coalescing by canonical key.
+    Coalescable { key: String },
+}
+
+/// Classify the outbound [`DeliveryClass`] for an [`EventMessage`] (`ADR-0002`, `spec.md` Section 3).
+#[must_use]
+pub fn classify_event(event: &EventMessage) -> DeliveryClass {
+    match event.event {
+        EventName::ServerInfoUpdated | EventName::ServerShutdown | EventName::SubscriptionEnded => {
+            DeliveryClass::Reliable
+        }
+        EventName::NodeAdded
+        | EventName::NodeRemoved
+        | EventName::EndpointAdded
+        | EventName::EndpointRemoved
+        | EventName::WebrtcCallback
+        | EventName::CameraSessionEnded
+        | EventName::CameraStreamEvicted => DeliveryClass::Ordered(OrderedPriority::Pinned),
+        EventName::NodeEvent | EventName::OtaUpdateProgress | EventName::SubscriptionReport => {
+            DeliveryClass::Ordered(OrderedPriority::Droppable)
+        }
+        EventName::AttributeUpdated => {
+            let key = if let Some(arr) = event.data.as_array() {
+                let nid = arr.first().and_then(serde_json::Value::as_u64).unwrap_or(0);
+                let path = arr
+                    .get(1)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("*");
+                format!("attr:{nid}:{path}")
+            } else {
+                "attr:0:*".to_string()
+            };
+            DeliveryClass::Coalescable { key }
+        }
+        EventName::NodeUpdated => {
+            let nid = event
+                .data
+                .get("node_id")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            DeliveryClass::Coalescable {
+                key: format!("node_updated:{nid}"),
+            }
+        }
+        EventName::ThreadDiagnosticsUpdated => {
+            let key = event
+                .data
+                .get("extPanId")
+                .or_else(|| event.data.get("ext_pan_id_hex"))
+                .and_then(serde_json::Value::as_str)
+                .map(|xp| format!("thread_diagnostics_updated:{}", xp.to_ascii_uppercase()))
+                .unwrap_or_else(|| "thread_diagnostics_updated".to_string());
+            DeliveryClass::Coalescable { key }
+        }
+        EventName::NetworkTopologyUpdated => DeliveryClass::Coalescable {
+            key: "network_topology_updated".to_string(),
+        },
+    }
+}
+
 enum OutboxEntry {
     Ordered {
         frame: String,
@@ -362,7 +582,7 @@ impl fmt::Debug for RawSubscriptionEntry {
 /// Leader guard for an in-flight deduplicated `device_command` invocation on a [`WebSocketSession`].
 pub struct InFlightInvokeLeader {
     session: WebSocketSession,
-    dedup_key: String,
+    dedup_key: InvokeDedupKey,
     tx: watch::Sender<Option<Result<serde_json::Value, ErrorResultMessage>>>,
     completed: bool,
 }
@@ -607,7 +827,7 @@ struct SessionState {
     coalesced_event_count: u64,
     deduplicated_invoke_count: u64,
     pending_node_updates: BTreeMap<u64, PendingNodeUpdated>,
-    in_flight_invokes: HashMap<String, InFlightInvokeRx>,
+    in_flight_invokes: HashMap<InvokeDedupKey, InFlightInvokeRx>,
     raw_subscriptions: BTreeMap<(u64, u32), RawSubscriptionEntry>,
     unanswered_pings: u32,
     last_inbound_at_ms: u64,
@@ -638,6 +858,20 @@ impl SessionState {
         self.buffered_bytes = self.buffered_bytes.saturating_add(len);
         self.wire_frames.push_back(frame);
         self.update_flush_watchdog_clock(now_ms);
+    }
+
+    fn evict_for_pinned(&mut self) -> bool {
+        if let Some(drop_idx) = self.outbox.iter().position(OutboxEntry::is_droppable) {
+            self.outbox.remove(drop_idx);
+            self.dropped_event_count = self.dropped_event_count.saturating_add(1);
+            true
+        } else if let Some(coal_idx) = self.outbox.iter().position(OutboxEntry::is_coalescable) {
+            self.outbox.remove(coal_idx);
+            self.dropped_event_count = self.dropped_event_count.saturating_add(1);
+            true
+        } else {
+            false
+        }
     }
 
     fn close_internal(
@@ -984,7 +1218,7 @@ impl WebSocketSession {
     // ========================================================================
 
     /// Tier 1 (`send_reliable`): Send a critical frame (`ServerInfoMessage`, command responses,
-    /// `server_info_updated`, `server_shutdown`), bypassing the outbox so it is never dropped.
+    /// `server_info_updated`, `subscription_ended`, `server_shutdown`), bypassing the outbox so it is never dropped.
     pub fn send_reliable(&self, frame: impl Into<String>) -> Result<(), SessionError> {
         let text = frame.into();
         let now_ms = (self.clock_ms)();
@@ -1030,11 +1264,11 @@ impl WebSocketSession {
     /// Tier 2 (`send_ordered`): Enqueue an ordered notification frame.
     ///
     /// - `pinned == true` (`node_added`, `node_removed`, `endpoint_added`, `endpoint_removed`,
-    ///   `webrtc_callback`, `camera_session_ended`, `camera_stream_evicted`):
+    ///   `webrtc_callback`, `camera_session_ended`, `camera_stream_evicted`, and pre-`endpoint_added`
+    ///   flushed `node_updated`):
     ///   Never dropped; if pinned entries alone exceed `outbox_capacity`, closes the session with `1011`
     ///   so the client reconnects and resynchronizes via `start_listening`.
-    /// - `pinned == false` (droppable: `node_event`, `ota_update_progress`, `subscription_report`,
-    ///   `subscription_ended`):
+    /// - `pinned == false` (droppable: `node_event`, `ota_update_progress`, `subscription_report`):
     ///   When the outbox exceeds `outbox_capacity`, the oldest droppable entry is evicted first.
     pub fn send_ordered(&self, frame: impl Into<String>, pinned: bool) -> Result<(), SessionError> {
         let text = frame.into();
@@ -1055,35 +1289,25 @@ impl WebSocketSession {
 
         let cap = st.outbox_capacity;
         if pinned {
-            if st.outbox.len() >= cap {
-                if let Some(drop_idx) = st.outbox.iter().position(OutboxEntry::is_droppable) {
-                    st.outbox.remove(drop_idx);
-                    st.dropped_event_count = st.dropped_event_count.saturating_add(1);
-                } else if let Some(coal_idx) =
-                    st.outbox.iter().position(OutboxEntry::is_coalescable)
-                {
-                    st.outbox.remove(coal_idx);
-                    st.dropped_event_count = st.dropped_event_count.saturating_add(1);
-                } else {
-                    // All entries in outbox are pinned and capacity is exhausted: close with 1011
-                    let cleanups = st.close_internal(
-                        CLOSE_CODE_STALL_OR_OVERFLOW,
-                        "Pinned outbox capacity exceeded",
-                        now_ms,
-                    );
-                    self.closed_flag.store(true, Ordering::Relaxed);
-                    drop(st);
-                    for (nid, sid, cb) in cleanups {
-                        if let Some(f) = cb {
-                            f(nid, sid);
-                        }
+            if st.outbox.len() >= cap && !st.evict_for_pinned() {
+                // All entries in outbox are pinned and capacity is exhausted: close with 1011
+                let cleanups = st.close_internal(
+                    CLOSE_CODE_STALL_OR_OVERFLOW,
+                    "Pinned outbox capacity exceeded",
+                    now_ms,
+                );
+                self.closed_flag.store(true, Ordering::Relaxed);
+                drop(st);
+                for (nid, sid, cb) in cleanups {
+                    if let Some(f) = cb {
+                        f(nid, sid);
                     }
-                    self.outbound_notify.notify_waiters();
-                    return Err(SessionError::PinnedOutboxOverflow {
-                        session_id: self.session_id.clone(),
-                        capacity: cap,
-                    });
                 }
+                self.outbound_notify.notify_waiters();
+                return Err(SessionError::PinnedOutboxOverflow {
+                    session_id: self.session_id.clone(),
+                    capacity: cap,
+                });
             }
             st.outbox.push_back(OutboxEntry::Ordered {
                 frame: text,
@@ -1242,22 +1466,72 @@ impl WebSocketSession {
 
     /// Immediately flush any pending debounced `node_updated` for `node_id` (called before
     /// emitting `endpoint_added` for `node_id` so the client receives the updated `MatterNodeData` first).
+    ///
+    /// Enqueues the pre-flushed `EventMessage::NodeUpdated` as `OrderedPriority::Pinned` (or
+    /// promotes any existing `OutboxEntry::Coalescable` for `node_id` in the outbox in-place to a
+    /// pinned `Ordered` entry) so `evict_for_pinned` never drops the pre-flushed `node_updated`
+    /// when `endpoint_added` is enqueued under backpressure.
     pub fn flush_node_updated_for(&self, node_id: u64) -> Result<bool, SessionError> {
+        let norm_key = normalize_coalesce_key(&format!("node_updated:{node_id}"));
         let pending = self
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pending_node_updates
             .remove(&node_id);
-        let Some(entry) = pending else {
-            return Ok(false);
-        };
-        let event = EventMessage::node_updated(&entry.latest_node)
-            .map_err(|e| SessionError::Codec(e.to_string()))?;
-        let json =
-            format_json_unquoted_bigint(&event).map_err(|e| SessionError::Codec(e.to_string()))?;
-        self.send_coalescable(format!("node_updated:{node_id}"), json)?;
-        Ok(true)
+
+        if let Some(entry) = pending {
+            let event = EventMessage::node_updated(&entry.latest_node)
+                .map_err(|e| SessionError::Codec(e.to_string()))?;
+            let json = format_json_unquoted_bigint(&event)
+                .map_err(|e| SessionError::Codec(e.to_string()))?;
+
+            let now_ms = (self.clock_ms)();
+            {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                Self::ensure_open_locked(&st, &self.session_id)?;
+                if let Some(idx) = st.outbox.iter().position(
+                    |e| matches!(e, OutboxEntry::Coalescable { key, .. } if *key == norm_key),
+                ) {
+                    st.outbox[idx] = OutboxEntry::Ordered {
+                        frame: json,
+                        pinned: true,
+                    };
+                    st.coalesced_event_count = st.coalesced_event_count.saturating_add(1);
+                    st.update_flush_watchdog_clock(now_ms);
+                    return Ok(true);
+                }
+            }
+
+            self.send_ordered(json, true)?;
+            return Ok(true);
+        }
+
+        let now_ms = (self.clock_ms)();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::ensure_open_locked(&st, &self.session_id)?;
+        if let Some(idx) = st
+            .outbox
+            .iter()
+            .position(|e| matches!(e, OutboxEntry::Coalescable { key, .. } if *key == norm_key))
+        {
+            let old = std::mem::replace(
+                &mut st.outbox[idx],
+                OutboxEntry::Ordered {
+                    frame: String::new(),
+                    pinned: true,
+                },
+            );
+            let frame = old.into_frame_string();
+            st.outbox[idx] = OutboxEntry::Ordered {
+                frame,
+                pinned: true,
+            };
+            st.update_flush_watchdog_clock(now_ms);
+            return Ok(true);
+        }
+
+        Ok(false)
     }
 
     /// Flush all pending `node_updated` entries whose `due_at_ms <= now_ms`.
@@ -1354,58 +1628,18 @@ impl WebSocketSession {
         let json =
             format_json_unquoted_bigint(event).map_err(|e| SessionError::Codec(e.to_string()))?;
 
-        match event.event {
-            EventName::ServerInfoUpdated | EventName::ServerShutdown => {
+        match classify_event(event) {
+            DeliveryClass::Reliable => {
                 self.send_reliable(json)?;
             }
-            EventName::NodeAdded
-            | EventName::NodeRemoved
-            | EventName::EndpointAdded
-            | EventName::EndpointRemoved
-            | EventName::WebrtcCallback
-            | EventName::CameraSessionEnded
-            | EventName::CameraStreamEvicted => {
+            DeliveryClass::Ordered(OrderedPriority::Pinned) => {
                 self.send_ordered(json, true)?;
             }
-            EventName::NodeEvent
-            | EventName::OtaUpdateProgress
-            | EventName::SubscriptionReport
-            | EventName::SubscriptionEnded => {
+            DeliveryClass::Ordered(OrderedPriority::Droppable) => {
                 self.send_ordered(json, false)?;
             }
-            EventName::AttributeUpdated => {
-                let key = if let Some(arr) = event.data.as_array() {
-                    let nid = arr.first().and_then(serde_json::Value::as_u64).unwrap_or(0);
-                    let path = arr
-                        .get(1)
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("*");
-                    format!("attr:{nid}:{path}")
-                } else {
-                    "attr:0:*".to_string()
-                };
+            DeliveryClass::Coalescable { key } => {
                 self.send_coalescable(key, json)?;
-            }
-            EventName::NodeUpdated => {
-                let nid = event
-                    .data
-                    .get("node_id")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0);
-                self.send_coalescable(format!("node_updated:{nid}"), json)?;
-            }
-            EventName::ThreadDiagnosticsUpdated => {
-                let key = event
-                    .data
-                    .get("extPanId")
-                    .or_else(|| event.data.get("ext_pan_id_hex"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(|xp| format!("thread_diagnostics_updated:{}", xp.to_ascii_uppercase()))
-                    .unwrap_or_else(|| "thread_diagnostics_updated".to_string());
-                self.send_coalescable(key, json)?;
-            }
-            EventName::NetworkTopologyUpdated => {
-                self.send_coalescable("network_topology_updated", json)?;
             }
         }
 
@@ -1512,23 +1746,23 @@ impl WebSocketSession {
     // Per-Connection In-Flight `device_command` Deduplication
     // ========================================================================
 
-    fn acquire_dedup_slot(&self, dedup_key: &str) -> DedupAcquire {
+    fn acquire_dedup_slot(&self, dedup_key: &InvokeDedupKey) -> DedupAcquire {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(rx) = st.in_flight_invokes.get(dedup_key).cloned() {
             st.deduplicated_invoke_count = st.deduplicated_invoke_count.saturating_add(1);
             return DedupAcquire::Follower(rx);
         }
         let (tx, rx) = watch::channel(None);
-        st.in_flight_invokes.insert(dedup_key.to_string(), rx);
+        st.in_flight_invokes.insert(dedup_key.clone(), rx);
         DedupAcquire::Leader(InFlightInvokeLeader {
             session: self.clone(),
-            dedup_key: dedup_key.to_string(),
+            dedup_key: dedup_key.clone(),
             tx,
             completed: false,
         })
     }
 
-    fn finish_in_flight_invoke(&self, dedup_key: &str) {
+    fn finish_in_flight_invoke(&self, dedup_key: &InvokeDedupKey) {
         self.state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1540,16 +1774,18 @@ impl WebSocketSession {
     ///
     /// If an identical unicast `device_command` is already in flight on this [`WebSocketSession`],
     /// awaits and shares the leader's result without issuing a duplicate Matter exchange.
-    pub async fn deduplicate_unicast_invoke<F, Fut>(
+    pub async fn deduplicate_unicast_invoke<K, F, Fut>(
         &self,
-        dedup_key: String,
+        dedup_key: K,
         invoke_fut: F,
     ) -> Result<serde_json::Value, ErrorResultMessage>
     where
+        K: Into<InvokeDedupKey>,
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<serde_json::Value, ErrorResultMessage>>,
     {
-        match self.acquire_dedup_slot(&dedup_key) {
+        let key = dedup_key.into();
+        match self.acquire_dedup_slot(&key) {
             DedupAcquire::Leader(leader) => {
                 let outcome = invoke_fut().await;
                 leader.complete(outcome.clone());
@@ -1887,7 +2123,11 @@ impl WebSocketSession {
                 coalescable_outbox_count += 1;
             }
         }
-        let mut in_flight_dedup_keys: Vec<String> = st.in_flight_invokes.keys().cloned().collect();
+        let mut in_flight_dedup_keys: Vec<String> = st
+            .in_flight_invokes
+            .keys()
+            .map(ToString::to_string)
+            .collect();
         in_flight_dedup_keys.sort();
         let active_raw_subscriptions: Vec<(u64, u32)> =
             st.raw_subscriptions.keys().copied().collect();

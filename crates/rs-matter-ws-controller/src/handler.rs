@@ -77,14 +77,17 @@ use crate::config::{
     parse_thread_dataset_hex, truncate_utf8_bytes, ConfigStorage, ConfigStorageError,
     ConfigStorageSnapshot, LEGACY_DEFAULT_FABRIC_LABEL, MAX_FABRIC_LABEL_BYTES,
 };
-use crate::legacy::LegacyDataWriter;
+use crate::legacy::{
+    LegacyDataInjector, LegacyDataLoader, LegacyDataWriter, LegacyMigrationReport, LegacyServerFile,
+};
 use crate::ota_upload::{
     MatterSoftwareVersion, OtaUploadError, OtaUploadRegistry, OtaUploadRegistrySnapshot,
 };
 use crate::services::{
     is_long_idle_time_capable, is_long_idle_time_device, json_as_u64, push_node_time,
     BoxServiceFuture, ControllerAttributeReader, ControllerNodeTimeInvokers, CustomClusterPoller,
-    NodeProcessorSnapshot, ServiceError, TimeSyncConnector, TimeSyncManager,
+    NodeProcessor, NodeProcessorSnapshot, NodeProcessorTask, ServiceError, TimeSyncConnector,
+    TimeSyncManager,
 };
 use crate::session::{
     build_device_command_dedup_key_with_timeouts, SessionError, WebSocketSession,
@@ -1565,10 +1568,53 @@ struct HandlerMutableState {
     sessions: BTreeMap<String, Arc<WebSocketSession>>,
     fabric_label_owner: Option<String>,
     last_interview_dates: BTreeMap<u64, String>,
+    node_interview_versions: BTreeMap<u64, u16>,
+    nodes_requiring_reinterview: BTreeSet<u64>,
     event_history: VecDeque<MatterNodeEvent>,
     auto_subscribed_nodes: BTreeSet<u64>,
     updating_nodes: BTreeSet<u64>,
     vendor_overrides: BTreeMap<u16, String>,
+}
+
+struct ReinterviewNodeProcessorTask {
+    controller: MatterController,
+    state: Arc<Mutex<HandlerMutableState>>,
+    handler: Mutex<std::sync::Weak<WebSocketControllerHandler>>,
+}
+
+impl NodeProcessorTask for ReinterviewNodeProcessorTask {
+    fn should_process(&self, node_id: u64) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .nodes_requiring_reinterview
+            .contains(&node_id)
+    }
+
+    fn process_node<'a>(&'a self, node_id: u64) -> BoxServiceFuture<'a, ()> {
+        Box::pin(async move {
+            let maybe_handler = self
+                .handler
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .upgrade();
+            if let Some(handler) = maybe_handler {
+                handler
+                    .cmd_interview_node(&serde_json::json!({ "node_id": node_id }))
+                    .await
+                    .ok();
+            } else if let Ok(node) = self.controller.node(node_id).await {
+                if node.read_paths(&[AttrPath::wildcard()]).await.is_ok() {
+                    let now_str = get_date_as_string(SystemTime::now());
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.last_interview_dates.insert(node_id, now_str);
+                    st.node_interview_versions
+                        .insert(node_id, INTERVIEW_VERSION);
+                    st.nodes_requiring_reinterview.remove(&node_id);
+                }
+            }
+        })
+    }
 }
 
 /// Multi-session `/ws` controller command dispatcher implementing all 44 `APICommands`
@@ -1592,6 +1638,7 @@ pub struct WebSocketControllerHandler {
     custom_cluster_poller: Option<CustomClusterPoller<ControllerAttributeReader>>,
     time_sync: TimeSyncManager<ControllerTimeSyncConnector>,
     thread_details_poller: Option<ThreadDetailsPoller<ControllerAttributeReader>>,
+    reinterview_processor: NodeProcessor<ReinterviewNodeProcessorTask>,
     camera_io: Arc<ControllerCameraDeviceIo>,
     camera_manager: CameraStreamSessionManager<ControllerCameraDeviceIo>,
     log_controller: Arc<dyn LogLevelController>,
@@ -1677,6 +1724,29 @@ impl WebSocketControllerHandler {
         ));
         let camera_manager = CameraStreamSessionManager::new(Arc::clone(&camera_io));
 
+        let state = Arc::new(Mutex::new(HandlerMutableState {
+            sessions: BTreeMap::new(),
+            fabric_label_owner: None,
+            last_interview_dates: BTreeMap::new(),
+            node_interview_versions: BTreeMap::new(),
+            nodes_requiring_reinterview: BTreeSet::new(),
+            event_history: VecDeque::with_capacity(MAX_EVENT_HISTORY),
+            auto_subscribed_nodes: BTreeSet::new(),
+            updating_nodes: BTreeSet::new(),
+            vendor_overrides: BTreeMap::new(),
+        }));
+        let reinterview_task = Arc::new(ReinterviewNodeProcessorTask {
+            controller: controller.clone(),
+            state: Arc::clone(&state),
+            handler: Mutex::new(std::sync::Weak::new()),
+        });
+        let reinterview_processor = NodeProcessor::new(
+            "legacy_reinterview",
+            Duration::from_secs(30),
+            Duration::from_secs(60),
+            Arc::clone(&reinterview_task),
+        );
+
         let handler = Arc::new(Self {
             controller,
             config,
@@ -1693,6 +1763,7 @@ impl WebSocketControllerHandler {
             custom_cluster_poller,
             time_sync,
             thread_details_poller,
+            reinterview_processor,
             camera_io,
             camera_manager,
             log_controller: Arc::new(AtomicLogLevelController::default()),
@@ -1700,17 +1771,15 @@ impl WebSocketControllerHandler {
             fabric_label_sem: Arc::new(Semaphore::new(MAX_FABRIC_LABEL_CONCURRENCY)),
             shutting_down: Arc::new(AtomicBool::new(false)),
             next_session_seq: Arc::new(AtomicU64::new(1)),
-            state: Arc::new(Mutex::new(HandlerMutableState {
-                sessions: BTreeMap::new(),
-                fabric_label_owner: None,
-                last_interview_dates: BTreeMap::new(),
-                event_history: VecDeque::with_capacity(MAX_EVENT_HISTORY),
-                auto_subscribed_nodes: BTreeSet::new(),
-                updating_nodes: BTreeSet::new(),
-                vendor_overrides: BTreeMap::new(),
-            })),
+            state,
         });
 
+        *reinterview_task
+            .handler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&handler);
+
+        handler.seed_legacy_migration_from_storage_path();
         handler.spawn_event_bridges();
         handler
     }
@@ -1728,6 +1797,165 @@ impl WebSocketControllerHandler {
             .legacy_data_writer
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(writer);
+        let is_empty = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .node_interview_versions
+            .is_empty();
+        if is_empty {
+            self.seed_legacy_migration_from_storage_path();
+        }
+    }
+
+    /// Apply a first-start [`LegacyMigrationReport`], preserving each migrated node's
+    /// `interview_version` and scheduling any node with `interview_version < 6` for re-interview (`ADR-0003`).
+    pub fn apply_legacy_migration(&self, report: &LegacyMigrationReport) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            for (&node_id, &raw_ver) in &report.node_interview_versions {
+                let ver = u16::try_from(raw_ver).unwrap_or(INTERVIEW_VERSION);
+                st.node_interview_versions.insert(node_id, ver);
+                if ver < INTERVIEW_VERSION {
+                    st.nodes_requiring_reinterview.insert(node_id);
+                } else {
+                    st.nodes_requiring_reinterview.remove(&node_id);
+                }
+            }
+            for &node_id in &report.nodes_requiring_reinterview {
+                st.nodes_requiring_reinterview.insert(node_id);
+                st.node_interview_versions.entry(node_id).or_insert(0);
+            }
+        }
+
+        for node_id in self.nodes_requiring_reinterview() {
+            self.reinterview_processor
+                .register_node_entry(node_id, false);
+        }
+        if self.config.auto_subscription_enabled {
+            self.reinterview_processor.schedule_if_needed();
+        }
+    }
+
+    /// Seed migrated node `interview_version` values and `interview_version < 6` re-interview
+    /// entries directly from a parsed [`LegacyServerFile`].
+    pub fn seed_from_legacy_server_file(&self, server_file: &LegacyServerFile) {
+        let versions = LegacyDataInjector::node_interview_versions(server_file);
+        let requires_reinterview = LegacyDataInjector::nodes_requiring_reinterview(server_file);
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            for (node_id, raw_ver) in versions {
+                let ver = u16::try_from(raw_ver).unwrap_or(INTERVIEW_VERSION);
+                st.node_interview_versions.entry(node_id).or_insert(ver);
+            }
+            for &node_id in &requires_reinterview {
+                let current_ver = st
+                    .node_interview_versions
+                    .get(&node_id)
+                    .copied()
+                    .unwrap_or(0);
+                if current_ver < INTERVIEW_VERSION {
+                    st.nodes_requiring_reinterview.insert(node_id);
+                }
+            }
+        }
+
+        for node_id in requires_reinterview {
+            let is_lit = server_file
+                .nodes
+                .get(&node_id.to_string())
+                .is_some_and(|n| is_long_idle_time_device(&n.attributes));
+            self.reinterview_processor
+                .register_node_entry(node_id, is_lit);
+        }
+        if self.config.auto_subscription_enabled {
+            self.reinterview_processor.schedule_if_needed();
+        }
+    }
+
+    fn seed_legacy_migration_from_storage_path(&self) {
+        let Some(storage_path) = self
+            .config_storage
+            .config_path()
+            .parent()
+            .and_then(std::path::Path::parent)
+        else {
+            return;
+        };
+        let identity = self.controller.identity();
+        let loader = LegacyDataLoader::new(
+            storage_path,
+            identity.admin_vendor_id(),
+            identity.fabric_id().get(),
+        );
+        if let Ok(Some((server_file, _))) =
+            loader.load_server_file_by_compressed_fabric_id(identity.compressed_fabric_id())
+        {
+            self.seed_from_legacy_server_file(&server_file);
+            return;
+        }
+        if let Ok(Some(server_file)) = loader.load_server_id_file(self.config_storage.server_id()) {
+            self.seed_from_legacy_server_file(&server_file);
+        }
+    }
+
+    /// Record `interview_version` for `node_id` and queue it for re-interview when `interview_version < 6`.
+    pub fn queue_node_reinterview(&self, node_id: u64, interview_version: u16) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.node_interview_versions
+                .insert(node_id, interview_version);
+            if interview_version < INTERVIEW_VERSION {
+                st.nodes_requiring_reinterview.insert(node_id);
+            } else {
+                st.nodes_requiring_reinterview.remove(&node_id);
+            }
+        }
+        if interview_version < INTERVIEW_VERSION {
+            self.reinterview_processor
+                .register_node_entry(node_id, false);
+            if self.config.auto_subscription_enabled {
+                self.reinterview_processor.schedule_if_needed();
+            }
+        } else {
+            self.reinterview_processor.unregister_node_entry(node_id);
+        }
+    }
+
+    /// Return the deterministic sorted list of `node_id`s currently flagged and queued for re-interview.
+    #[must_use]
+    pub fn nodes_requiring_reinterview(&self) -> Vec<u64> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .nodes_requiring_reinterview
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    /// Return the current `interview_version` for `node_id` (preserving a migrated node's
+    /// original `interview_version` until it is re-interviewed, or [`INTERVIEW_VERSION`] = `6`).
+    #[must_use]
+    pub fn node_interview_version(&self, node_id: u64) -> u16 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .node_interview_versions
+            .get(&node_id)
+            .copied()
+            .unwrap_or(INTERVIEW_VERSION)
+    }
+
+    /// Capture a point-in-time [`NodeProcessorSnapshot`] of the legacy re-interview processor.
+    #[must_use]
+    pub fn reinterview_processor_snapshot(&self) -> NodeProcessorSnapshot {
+        self.reinterview_processor.snapshot()
+    }
+
+    /// Execute one immediate re-interview processing cycle for all queued legacy nodes with `interview_version < 6`.
+    pub async fn run_pending_reinterviews(&self) -> usize {
+        self.reinterview_processor.run_cycle().await
     }
 
     /// Return the attached [`LegacyDataWriter`], if any.
@@ -2907,12 +3135,13 @@ impl WebSocketControllerHandler {
         let matter_version = determine_matter_version(&attributes);
         let ep_parents = compute_endpoint_parents(&attributes);
         let endpoint_parents = (!ep_parents.is_empty()).then_some(ep_parents);
+        let interview_version = self.node_interview_version(node_id);
 
         Ok(MatterNodeData {
             node_id,
             date_commissioned,
             last_interview,
-            interview_version: INTERVIEW_VERSION,
+            interview_version,
             available,
             is_bridge,
             attributes,
@@ -3582,11 +3811,13 @@ impl WebSocketControllerHandler {
                 Ok(commissioned_node) => {
                     let nid = commissioned_node.id();
                     let now_str = get_date_as_string(SystemTime::now());
-                    self.state
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .last_interview_dates
-                        .insert(nid, now_str);
+                    {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.last_interview_dates.insert(nid, now_str);
+                        st.node_interview_versions.insert(nid, INTERVIEW_VERSION);
+                        st.nodes_requiring_reinterview.remove(&nid);
+                    }
+                    self.reinterview_processor.unregister_node_entry(nid);
                     let node_data = self.build_commissioned_node_data(nid).await?;
                     if let Some(ref poller) = self.custom_cluster_poller {
                         poller.register_node(nid, &node_data.attributes);
@@ -4008,11 +4239,14 @@ impl WebSocketControllerHandler {
             .map_err(|e| ServerCommandError::NodeInterviewFailed(e.to_string()))?;
 
         let now_str = get_date_as_string(SystemTime::now());
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .last_interview_dates
-            .insert(node_id, now_str);
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.last_interview_dates.insert(node_id, now_str);
+            st.node_interview_versions
+                .insert(node_id, INTERVIEW_VERSION);
+            st.nodes_requiring_reinterview.remove(&node_id);
+        }
+        self.reinterview_processor.unregister_node_entry(node_id);
 
         let updated = self.build_commissioned_node_data(node_id).await?;
         if let Ok(ev) = EventMessage::node_updated(&updated) {
@@ -4049,9 +4283,12 @@ impl WebSocketControllerHandler {
         if let Some(ref td_poller) = self.thread_details_poller {
             td_poller.unregister_node(node_id);
         }
+        self.reinterview_processor.unregister_node_entry(node_id);
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.last_interview_dates.remove(&node_id);
+            st.node_interview_versions.remove(&node_id);
+            st.nodes_requiring_reinterview.remove(&node_id);
             st.auto_subscribed_nodes.remove(&node_id);
             st.updating_nodes.remove(&node_id);
         }

@@ -1132,3 +1132,82 @@ async fn ota_upload_registry_orphan_cleanup_symlink_rejection_and_all_http_statu
         .await;
     assert_eq!(resp_mem.status(), 200);
 }
+
+#[tokio::test]
+async fn ble_proxy_command_id_wrap_around_skips_in_flight_command_without_overwriting_pending_channel(
+) {
+    let handler = BleProxyHandler::new();
+    let (conn, mut out) = handler.register_connection();
+
+    conn.handle_text(r#"{"type":"hello","version":1}"#).await;
+    let hello_resp = recv_next_json(&mut out).await;
+    assert_eq!(hello_resp["type"], "hello_response");
+
+    // 1. Start an initial command (`cmd_id == 1`) and keep it in-flight without replying yet.
+    let conn_first = Arc::clone(&conn);
+    let first_cmd_handle =
+        tokio::spawn(async move { conn_first.send_command("start_scan", None).await });
+
+    let first_outbound = recv_next_json(&mut out).await;
+    assert_eq!(first_outbound["command"], "start_scan");
+    assert_eq!(first_outbound["id"], 1);
+
+    // 2. Advance `next_command_id` through `2..=u16::MAX` so the next allocation wraps around to `1`.
+    let conn_responder = Arc::clone(&conn);
+    let responder_handle = tokio::spawn(async move {
+        for expected_id in 2..=u16::MAX {
+            let outbound = recv_next_json(&mut out).await;
+            assert_eq!(outbound["id"], u64::from(expected_id));
+            conn_responder
+                .handle_text(&format!(
+                    r#"{{"id":{expected_id},"success":true,"result":{{"ack":{expected_id}}}}}"#
+                ))
+                .await;
+        }
+        out
+    });
+
+    for expected_id in 2..=u16::MAX {
+        let res = conn
+            .send_command("stop_scan", None)
+            .await
+            .expect("intermediate command succeeded");
+        assert_eq!(res["ack"], u64::from(expected_id));
+    }
+
+    let mut out = responder_handle.await.expect("responder finished");
+
+    // 3. `cmd_id == 1` is still in-flight; the next command after wrap-around must skip `1` and allocate `2`.
+    let conn_wrapped = Arc::clone(&conn);
+    let wrapped_cmd_handle =
+        tokio::spawn(async move { conn_wrapped.send_command("disconnect", None).await });
+
+    let wrapped_outbound = recv_next_json(&mut out).await;
+    assert_eq!(wrapped_outbound["command"], "disconnect");
+    assert_eq!(wrapped_outbound["id"], 2);
+
+    let snap = handler.diagnostic_snapshot();
+    assert_eq!(snap.in_flight_gatt_commands, 2);
+    assert_eq!(snap.in_flight_commands[0].command_id, 1);
+    assert_eq!(snap.in_flight_commands[0].command, "start_scan");
+    assert_eq!(snap.in_flight_commands[1].command_id, 2);
+    assert_eq!(snap.in_flight_commands[1].command, "disconnect");
+
+    // 4. Reply to both commands and verify the original `cmd_id == 1` channel was never overwritten.
+    conn.handle_text(r#"{"id":2,"success":true,"result":{"wrapped":true}}"#)
+        .await;
+    conn.handle_text(r#"{"id":1,"success":true,"result":{"first":true}}"#)
+        .await;
+
+    let wrapped_res = wrapped_cmd_handle
+        .await
+        .expect("wrapped join")
+        .expect("wrapped command succeeded");
+    assert_eq!(wrapped_res["wrapped"], true);
+
+    let first_res = first_cmd_handle
+        .await
+        .expect("first join")
+        .expect("first in-flight command succeeded without channel overwrite");
+    assert_eq!(first_res["first"], true);
+}

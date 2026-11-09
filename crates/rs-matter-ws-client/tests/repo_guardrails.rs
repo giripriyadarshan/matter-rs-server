@@ -377,22 +377,29 @@ fn serde_boundary_and_layering_invariants_enforced() {
 
     for struct_name in required_boundary_structs {
         let pub_struct_decl = format!("pub struct {struct_name}");
+        let impl_decl = format!("impl {struct_name}");
         let try_from_attr = format!("try_from = \"Raw{struct_name}\"");
+        let try_from_impl = format!("impl TryFrom<Raw{struct_name}> for {struct_name}");
         let deny_unknown_pub =
             format!("#[serde(deny_unknown_fields)]\npub struct Raw{struct_name}");
         let deny_unknown_priv = format!("#[serde(deny_unknown_fields)]\nstruct Raw{struct_name}");
+        let requires_try_new = !struct_name.ends_with("Snapshot");
 
         let matched = source_contents.iter().any(|(_, content)| {
             let normalized = content.replace("\r\n", "\n");
             normalized.contains(&pub_struct_decl)
+                && normalized.contains(&impl_decl)
                 && normalized.contains(&try_from_attr)
+                && normalized.contains(&try_from_impl)
                 && (normalized.contains(&deny_unknown_pub)
                     || normalized.contains(&deny_unknown_priv))
+                && normalized.contains("pub fn validate(")
+                && (!requires_try_new || normalized.contains("pub fn try_new"))
         });
 
         assert!(
             matched,
-            "missing #[serde(try_from = \"Raw{struct_name}\")] + #[serde(deny_unknown_fields)] boundary struct for `{struct_name}`"
+            "missing #[serde(try_from = \"Raw{struct_name}\")] + #[serde(deny_unknown_fields)] + try_new/validate boundary struct for `{struct_name}`"
         );
     }
 
@@ -400,11 +407,14 @@ fn serde_boundary_and_layering_invariants_enforced() {
         let normalized = content.replace("\r\n", "\n");
         normalized.contains(
             "#[serde(try_from = \"RawAttributePath\", into = \"String\")]\npub struct AttributePath",
-        )
+        ) && normalized.contains("impl AttributePath")
+            && normalized.contains("pub fn try_new")
+            && normalized.contains("pub fn parse")
+            && normalized.contains("pub fn validate(")
     });
     assert!(
         has_attribute_path_serde,
-        "AttributePath must have #[serde(try_from = \"RawAttributePath\", into = \"String\")]"
+        "AttributePath must have #[serde(try_from = \"RawAttributePath\", into = \"String\")], `pub fn try_new`, `pub fn parse`, and `pub fn validate`"
     );
 
     let has_ble_btp_frame_validation = source_contents.iter().any(|(_, content)| {
@@ -413,12 +423,67 @@ fn serde_boundary_and_layering_invariants_enforced() {
             && normalized.contains("impl BleBtpFrame")
             && normalized.contains("pub fn try_new")
             && normalized.contains("pub fn decode")
-            && normalized.contains("pub fn validate")
+            && normalized.contains("pub fn validate(")
     });
     assert!(
         has_ble_btp_frame_validation,
         "BleBtpFrame must define `pub fn try_new`, `pub fn decode`, and `pub fn validate`"
     );
+
+    let required_diagnostic_snapshots = [
+        (
+            "crates/matter-rs-server/src/server.rs",
+            "MatterServer",
+            "MatterServerSnapshot",
+        ),
+        (
+            "crates/rs-matter-ws-controller/src/handler.rs",
+            "WebSocketControllerHandler",
+            "WebSocketControllerSnapshot",
+        ),
+        (
+            "crates/rs-matter-ws-controller/src/ble_proxy.rs",
+            "BleProxyHandler",
+            "BleProxyHubSnapshot",
+        ),
+        (
+            "crates/rs-matter-ws-controller/src/ota_upload.rs",
+            "OtaUploadRegistry",
+            "OtaUploadRegistrySnapshot",
+        ),
+        (
+            "crates/rs-matter-ws-controller/src/codec.rs",
+            "ClusterCodecRegistry",
+            "ClusterCodecRegistrySnapshot",
+        ),
+        (
+            "crates/rs-matter-ws-controller/src/config.rs",
+            "ConfigStorage",
+            "ConfigStorageSnapshot",
+        ),
+    ];
+    assert_eq!(required_diagnostic_snapshots.len(), 6);
+
+    for (expected_rel_path, owner_type, snapshot_type) in required_diagnostic_snapshots {
+        let (_, file_content) = source_contents
+            .iter()
+            .find(|(rel_path, _)| rel_path.replace('\\', "/") == expected_rel_path)
+            .unwrap_or_else(|| {
+                panic!("missing canonical diagnostic snapshot module `{expected_rel_path}`")
+            });
+        let normalized = file_content.replace("\r\n", "\n");
+        let impl_owner = format!("impl {owner_type}");
+        let sync_sig = format!("pub fn diagnostic_snapshot(&self) -> {snapshot_type}");
+        let async_sig = format!("pub async fn diagnostic_snapshot(&self) -> {snapshot_type}");
+        let result_sig = format!("pub fn diagnostic_snapshot(&self) -> Result<{snapshot_type},");
+        assert!(
+            normalized.contains(&impl_owner)
+                && (normalized.contains(&sync_sig)
+                    || normalized.contains(&async_sig)
+                    || normalized.contains(&result_sig)),
+            "`{owner_type}::diagnostic_snapshot(&self) -> {snapshot_type}` missing in `{expected_rel_path}`"
+        );
+    }
 
     let issues_dir = root
         .join(".scratch")

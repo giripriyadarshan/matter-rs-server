@@ -916,6 +916,104 @@ async fn thread_details_poller_and_network_topology_service_sha256_deduplication
     topo_svc.stop();
 }
 
+struct ReadAbortGuard {
+    completed: bool,
+    aborted_reads: Arc<AtomicUsize>,
+}
+
+impl Drop for ReadAbortGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.aborted_reads.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+struct SlowNodeAttributeReader {
+    hold_duration: Duration,
+    started_reads: Arc<AtomicUsize>,
+    aborted_reads: Arc<AtomicUsize>,
+    completed_reads: Arc<AtomicUsize>,
+}
+
+impl NodeAttributeReader for SlowNodeAttributeReader {
+    fn handle_read_attributes<'a>(
+        &'a self,
+        _node_id: u64,
+        _attribute_paths: &'a [String],
+        _fabric_filtered: bool,
+    ) -> BoxServiceFuture<'a, Result<AttributesData, ServiceError>> {
+        Box::pin(async move {
+            self.started_reads.fetch_add(1, Ordering::SeqCst);
+            let mut abort_guard = ReadAbortGuard {
+                completed: false,
+                aborted_reads: Arc::clone(&self.aborted_reads),
+            };
+            tokio::time::sleep(self.hold_duration).await;
+            abort_guard.completed = true;
+            self.completed_reads.fetch_add(1, Ordering::SeqCst);
+            Ok(AttributesData::new())
+        })
+    }
+
+    fn node_connected(&self, _node_id: u64) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn network_topology_service_refresh_aborts_slow_node_read_tasks_on_timeout() {
+    let mut thread_attrs = AttributesData::new();
+    thread_attrs.insert("0/49/65532".to_string(), serde_json::json!(2));
+
+    let started_reads = Arc::new(AtomicUsize::new(0));
+    let aborted_reads = Arc::new(AtomicUsize::new(0));
+    let completed_reads = Arc::new(AtomicUsize::new(0));
+
+    let reader = Arc::new(SlowNodeAttributeReader {
+        hold_duration: Duration::from_millis(250),
+        started_reads: Arc::clone(&started_reads),
+        aborted_reads: Arc::clone(&aborted_reads),
+        completed_reads: Arc::clone(&completed_reads),
+    });
+
+    let topo_svc = NetworkTopologyService::with_config(
+        BorderRouterRegistry::new(),
+        Duration::from_secs(2),
+        Duration::from_millis(30),
+        4,
+        Arc::new(|| 1_700_000_000_000),
+    );
+    topo_svc.update_controller_nodes(vec![
+        TopologyNodeRecord {
+            node_id: 1,
+            available: true,
+            is_bridge: false,
+            attributes: thread_attrs.clone(),
+        },
+        TopologyNodeRecord {
+            node_id: 2,
+            available: true,
+            is_bridge: false,
+            attributes: thread_attrs,
+        },
+    ]);
+
+    let topology = topo_svc.refresh(&reader).await;
+    assert_eq!(topology.nodes.len(), 2);
+    tokio::task::yield_now().await;
+
+    assert_eq!(started_reads.load(Ordering::SeqCst), 2);
+    assert_eq!(aborted_reads.load(Ordering::SeqCst), 2);
+    assert_eq!(completed_reads.load(Ordering::SeqCst), 0);
+
+    // Wait past the slow read duration to confirm detached tasks do not complete in the background.
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    assert_eq!(completed_reads.load(Ordering::SeqCst), 0);
+
+    topo_svc.stop();
+}
+
 #[test]
 fn test_node_command_handler_imports_dumps_and_serves_all_in_memory_commands() {
     assert_eq!(TEST_NODE_START, 0xffff_fffe_0000_0000);

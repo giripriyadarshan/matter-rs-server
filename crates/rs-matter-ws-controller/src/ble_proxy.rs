@@ -1403,7 +1403,7 @@ impl BleProxyConnection {
         }
     }
 
-    /// Send a JSON GATT command (`id: 0..=0xffff`) and await the correlated response up to `COMMAND_TIMEOUT` (`60s`).
+    /// Send a JSON GATT command (`id: 1..=0xffff`) and await the correlated response up to `COMMAND_TIMEOUT` (`60s`).
     pub async fn send_command(
         &self,
         command: &str,
@@ -1415,24 +1415,42 @@ impl BleProxyConnection {
             ));
         }
 
-        let cmd_id = loop {
-            let current = self.next_command_id.load(Ordering::SeqCst);
-            let next = current.wrapping_add(1);
-            if self
-                .next_command_id
-                .compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-            {
-                break current;
-            }
-        };
-
         let (reply_tx, reply_rx) = oneshot::channel();
-        {
+        let cmd_id = {
             let mut pending = self
                 .pending_commands
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            if pending.len() >= usize::from(u16::MAX) {
+                return Err(BleProxyError::CommandFailed {
+                    code: BleProxyErrorCode::InternalError,
+                    message: "all 65535 BLE proxy command IDs are currently in flight".to_string(),
+                });
+            }
+            let mut candidate = self.next_command_id.load(Ordering::SeqCst);
+            if candidate == 0 {
+                candidate = 1;
+            }
+            let mut allocated = None;
+            for _ in 0..u16::MAX {
+                let next = if candidate == u16::MAX {
+                    1
+                } else {
+                    candidate + 1
+                };
+                if !pending.contains_key(&candidate) {
+                    self.next_command_id.store(next, Ordering::SeqCst);
+                    allocated = Some(candidate);
+                    break;
+                }
+                candidate = next;
+            }
+            let Some(cmd_id) = allocated else {
+                return Err(BleProxyError::CommandFailed {
+                    code: BleProxyErrorCode::InternalError,
+                    message: "all 65535 BLE proxy command IDs are currently in flight".to_string(),
+                });
+            };
             pending.insert(
                 cmd_id,
                 PendingCommandEntry {
@@ -1440,7 +1458,8 @@ impl BleProxyConnection {
                     reply_tx,
                 },
             );
-        }
+            cmd_id
+        };
 
         let mut envelope = serde_json::Map::new();
         envelope.insert("id".to_string(), serde_json::Value::from(cmd_id));
@@ -1892,7 +1911,7 @@ impl BleProxyHandler {
             handshake_complete: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             last_seen: Mutex::new(Instant::now()),
-            next_command_id: AtomicU16::new(0),
+            next_command_id: AtomicU16::new(1),
             pending_commands: Mutex::new(BTreeMap::new()),
             gatt_observers: Mutex::new(HashMap::new()),
             handler_inner: Arc::clone(&self.inner),

@@ -2766,9 +2766,9 @@ impl NetworkTopologyService {
         }
 
         let refresh_timeout = self.refresh_timeout;
-        let collected = tokio::time::timeout(refresh_timeout, async {
-            let mut results = Vec::new();
-            for h in handles {
+        let collected = match tokio::time::timeout(refresh_timeout, async {
+            let mut results = Vec::with_capacity(handles.len());
+            for h in &mut handles {
                 if let Ok(pair) = h.await {
                     results.push(pair);
                 }
@@ -2776,7 +2776,15 @@ impl NetworkTopologyService {
             results
         })
         .await
-        .unwrap_or_default();
+        {
+            Ok(results) => results,
+            Err(_) => {
+                for h in &handles {
+                    h.abort();
+                }
+                Vec::new()
+            }
+        };
 
         if !collected.is_empty() {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());

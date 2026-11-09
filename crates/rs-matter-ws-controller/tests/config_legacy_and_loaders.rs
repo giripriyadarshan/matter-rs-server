@@ -32,13 +32,15 @@ use rs_matter_ws_controller::config::{
     ConfigStorage, ConfigStorageError, ConfigStorageSnapshot, NamedCredentialEntry,
     ServerConfigRecord, ServerIdResolver, DEFAULT_FABRIC_LABEL,
 };
+use rs_matter_ws_controller::handler::{WebSocketControllerConfig, WebSocketControllerHandler};
 use rs_matter_ws_controller::legacy::{
     extract_most_common_fabric_label, parse_matter_or_der_cert, parse_p256_keypair, ChipConfigData,
-    LegacyDataLoader, LegacyDataWriter, LegacyServerFile, CHIP_DEFAULT_IPK,
+    LegacyDataInjector, LegacyDataLoader, LegacyDataWriter, LegacyServerFile, CHIP_DEFAULT_IPK,
 };
 use rs_matter_ws_controller::loaders::{
     import_certificates_dir, import_ota_provider_dir, load_revocation_sets_dir,
 };
+use rs_matter_ws_controller::ota_upload::{OtaUploadConfig, OtaUploadRegistry};
 
 static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -1059,4 +1061,292 @@ async fn matterjs_server_json_migration_cert_context_and_writer_backup_preservat
         serde_json::from_slice(&fs::read(writer.main_file_path()).unwrap()).unwrap();
     assert_eq!(main_after.last_node_id, 77);
     assert!(main_after.nodes.contains_key("77"));
+}
+
+#[tokio::test]
+async fn legacy_migration_interview_version_reinterview_scheduling_and_corrupt_file_preservation() {
+    use rs_matter_controller::authority::{
+        AuthorityTopology, CertValidity, SelfManagedAuthorityConfig,
+    };
+    use rs_matter_controller::controller::MatterControllerBuilder;
+
+    let temp = ScopedProjectTempDir::new("legacy-reinterview-and-corrupt");
+    let storage_dir = temp.path();
+
+    // 1. Test `interview_version < 6` vs `interview_version == 6` migration and re-interview scheduling
+    let (rcac_sk, rcac_pk) = generate_p256_keypair().unwrap();
+    let (_old_noc_sk, old_noc_pk) = generate_p256_keypair().unwrap();
+
+    let rcac_tlv = CertBuilder::build(
+        &1u64.to_be_bytes(),
+        MatterCertType::Rcac {
+            rcac_id: 1,
+            fabric_id: Some(1),
+        },
+        Some(1),
+        None,
+        700_000_000,
+        1_331_152_000,
+        rcac_pk.as_ref(),
+        rcac_pk.as_ref(),
+        rcac_sk.as_ref(),
+    )
+    .unwrap();
+
+    let old_noc_tlv = CertBuilder::build(
+        &2u64.to_be_bytes(),
+        MatterCertType::Noc {
+            node_id: 112_233,
+            fabric_id: 1,
+            cat_ids: Vec::new(),
+        },
+        Some(1),
+        None,
+        700_000_000,
+        1_331_152_000,
+        old_noc_pk.as_ref(),
+        rcac_pk.as_ref(),
+        rcac_sk.as_ref(),
+    )
+    .unwrap();
+
+    let mut raw_97_root_key = Vec::with_capacity(97);
+    raw_97_root_key.extend_from_slice(rcac_pk.as_bytes());
+    raw_97_root_key.extend_from_slice(rcac_sk.as_bytes());
+
+    let fidx_tlv = encode_tlv(&TlvValue::Struct(vec![
+        (0, TlvValue::Unsigned(2)),
+        (1, TlvValue::List(vec![(None, TlvValue::Unsigned(1))])),
+    ]))
+    .unwrap();
+    let meta_tlv = encode_tlv(&TlvValue::Struct(vec![
+        (0, TlvValue::Unsigned(0xFFF1)),
+        (1, TlvValue::Utf8("HomeAssistant".to_string())),
+    ]))
+    .unwrap();
+    let keyset0_tlv = encode_tlv(&TlvValue::Struct(vec![
+        (1, TlvValue::Unsigned(0)),
+        (2, TlvValue::Unsigned(1)),
+        (
+            3,
+            TlvValue::List(vec![(
+                None,
+                TlvValue::Struct(vec![
+                    (4, TlvValue::Unsigned(0)),
+                    (5, TlvValue::Unsigned(1)),
+                    (6, TlvValue::Octets(vec![0xBB; 16])),
+                ]),
+            )]),
+        ),
+        (7, TlvValue::Unsigned(65535)),
+    ]))
+    .unwrap();
+
+    let mut sdk_config = serde_json::Map::new();
+    sdk_config.insert(
+        "g/fidx".to_string(),
+        serde_json::Value::String(BASE64.encode(&fidx_tlv)),
+    );
+    sdk_config.insert(
+        "f/1/n".to_string(),
+        serde_json::Value::String(BASE64.encode(&old_noc_tlv)),
+    );
+    sdk_config.insert(
+        "f/1/r".to_string(),
+        serde_json::Value::String(BASE64.encode(&rcac_tlv)),
+    );
+    sdk_config.insert(
+        "f/1/m".to_string(),
+        serde_json::Value::String(BASE64.encode(&meta_tlv)),
+    );
+    sdk_config.insert(
+        "f/1/k/0".to_string(),
+        serde_json::Value::String(BASE64.encode(&keyset0_tlv)),
+    );
+    sdk_config.insert(
+        "ExampleOpCredsCAKey1".to_string(),
+        serde_json::Value::String(BASE64.encode(&raw_97_root_key)),
+    );
+    sdk_config.insert(
+        "ExampleCARootCert1".to_string(),
+        serde_json::Value::String(BASE64.encode(&rcac_tlv)),
+    );
+
+    let chip_json = serde_json::json!({
+        "sdk-config": sdk_config,
+        "repl-config": {}
+    });
+    fs::write(
+        storage_dir.join("chip.json"),
+        serde_json::to_vec_pretty(&chip_json).unwrap(),
+    )
+    .unwrap();
+
+    let compressed_fabric_id = derive_compressed_fabric_id(rcac_pk.as_ref(), 1).unwrap();
+    let legacy_server_json = serde_json::json!({
+        "vendor_info": {},
+        "last_node_id": 10,
+        "nodes": {
+            "4": {
+                "node_id": 4,
+                "date_commissioned": "2024-03-10T12:00:00.000000",
+                "last_interview": "2024-06-15T15:30:00.000000",
+                "interview_version": 5,
+                "available": true,
+                "is_bridge": false,
+                "attributes": {
+                    "0/29/0": [{"0": 22, "1": 2}],
+                    "0/29/1": [29, 40, 62],
+                    "0/29/2": [],
+                    "0/29/3": [1],
+                    "0/40/1": "LegacyVendorV5",
+                    "0/40/2": 4874,
+                    "0/40/3": "PlugV5",
+                    "0/40/4": 100,
+                    "1/29/0": [{"0": 266, "1": 2}],
+                    "1/29/1": [6, 29],
+                    "1/29/2": [],
+                    "1/29/3": [],
+                    "1/6/0": true
+                },
+                "attribute_subscriptions": []
+            },
+            "7": {
+                "node_id": 7,
+                "date_commissioned": "2024-03-11T12:00:00.000000",
+                "last_interview": "2024-06-16T15:30:00.000000",
+                "interview_version": 6,
+                "available": true,
+                "is_bridge": false,
+                "attributes": {
+                    "0/29/0": [{"0": 22, "1": 2}],
+                    "0/29/1": [29, 40, 62],
+                    "0/29/2": [],
+                    "0/29/3": [1],
+                    "0/40/1": "CurrentVendorV6",
+                    "0/40/2": 4874,
+                    "0/40/3": "PlugV6",
+                    "0/40/4": 101,
+                    "1/29/0": [{"0": 266, "1": 2}],
+                    "1/29/1": [6, 29],
+                    "1/29/2": [],
+                    "1/29/3": [],
+                    "1/6/0": false
+                },
+                "attribute_subscriptions": []
+            }
+        }
+    });
+    let main_server_file_path = storage_dir.join(format!("{compressed_fabric_id}.json"));
+    fs::write(
+        &main_server_file_path,
+        serde_json::to_vec_pretty(&legacy_server_json).unwrap(),
+    )
+    .unwrap();
+
+    let store = Arc::new(MemoryControllerStore::new());
+    let seal = Arc::new(AeadSecretSeal::try_from_random("legacy-reinterview-seal").unwrap());
+    let config_storage =
+        ConfigStorage::open_with_seal(storage_dir, "server-1-fff1", seal.clone()).unwrap();
+    let attr_cache = AttributeCache::new(
+        store.clone(),
+        AttributeCachePersistencePolicy::AllSubscribedAttributes,
+    );
+
+    let loader = LegacyDataLoader::new(storage_dir, 0xFFF1, 1);
+    let (parsed_server_file, _) = loader
+        .load_server_file_by_compressed_fabric_id(compressed_fabric_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        LegacyDataInjector::nodes_requiring_reinterview(&parsed_server_file),
+        vec![4]
+    );
+
+    let report = loader
+        .migrate_if_needed(&*store, &*seal, &config_storage, Some(&attr_cache))
+        .await
+        .unwrap();
+    assert!(report.migrated);
+    assert_eq!(report.imported_node_ids, vec![4, 7]);
+    assert_eq!(report.nodes_requiring_reinterview, vec![4]);
+    assert_eq!(report.node_interview_versions.get(&4), Some(&5));
+    assert_eq!(report.node_interview_versions.get(&7), Some(&6));
+
+    // Build MatterController and WebSocketControllerHandler and verify node 4 (`interview_version == 5`)
+    // is queued for re-interview while preserving its original `interview_version` until re-interviewed
+    let auth_cfg = SelfManagedAuthorityConfig::try_new(
+        1,
+        112_233,
+        1,
+        0xFFF1,
+        Vec::new(),
+        AuthorityTopology::DirectRoot,
+        CertValidity::default(),
+    )
+    .unwrap();
+    let controller = MatterControllerBuilder::new(store.clone(), seal.clone())
+        .with_self_managed_authority(auth_cfg)
+        .build()
+        .await
+        .unwrap();
+    let ota_uploads = OtaUploadRegistry::new(storage_dir, OtaUploadConfig::default());
+    let ws_controller = WebSocketControllerHandler::new(
+        controller,
+        config_storage,
+        ota_uploads,
+        None,
+        WebSocketControllerConfig::default(),
+    );
+
+    assert_eq!(ws_controller.nodes_requiring_reinterview(), vec![4]);
+    assert_eq!(ws_controller.node_interview_version(4), 5);
+    assert_eq!(ws_controller.node_interview_version(7), 6);
+    assert_eq!(
+        ws_controller
+            .reinterview_processor_snapshot()
+            .registered_node_count,
+        1
+    );
+
+    let node4_before = ws_controller.build_commissioned_node_data(4).await.unwrap();
+    let node7_before = ws_controller.build_commissioned_node_data(7).await.unwrap();
+    assert_eq!(node4_before.interview_version, 5);
+    assert_eq!(node7_before.interview_version, 6);
+
+    // Run the pending re-interview cycle and verify node 4 advances to `interview_version == 6`
+    let processed = ws_controller.run_pending_reinterviews().await;
+    assert_eq!(processed, 1);
+    assert!(ws_controller.nodes_requiring_reinterview().is_empty());
+    assert_eq!(ws_controller.node_interview_version(4), 6);
+    assert_eq!(
+        ws_controller
+            .reinterview_processor_snapshot()
+            .registered_node_count,
+        0
+    );
+    let node4_after = ws_controller.build_commissioned_node_data(4).await.unwrap();
+    assert_eq!(node4_after.interview_version, 6);
+
+    // 2. Test `LegacyDataWriter::flush_now` refuses to overwrite a corrupt `<compressed_fabric_id>.json`
+    //    when no valid `.backup` exists, preserving the original corrupt bytes on disk
+    let corrupt_fabric_id = 7_777_888_999u64;
+    let corrupt_writer = LegacyDataWriter::new(storage_dir, corrupt_fabric_id, true)
+        .with_debounce_delay(Duration::from_secs(3600));
+    let corrupt_main_path = corrupt_writer.main_file_path();
+    let corrupt_bytes = b"{corrupt legacy server json - do not overwrite!";
+    fs::write(&corrupt_main_path, corrupt_bytes).unwrap();
+    assert!(!corrupt_writer.backup_file_path().exists());
+
+    corrupt_writer.queue_addition(99, "2024-10-01T00:00:00.000000");
+    assert_eq!(corrupt_writer.pending_task_count(), 1);
+
+    let flush_err = corrupt_writer.flush_now();
+    assert!(flush_err.is_err());
+    assert_eq!(
+        fs::read(&corrupt_main_path).unwrap(),
+        corrupt_bytes.as_slice()
+    );
+    assert_eq!(corrupt_writer.pending_task_count(), 1);
+    assert_eq!(corrupt_writer.flush_count(), 0);
 }
