@@ -9,6 +9,7 @@ On 2026-11-09, over base `matter-rs-server@cf7c915` (which keeps the pre-compact
 
 ## Standards & Environment
 
+- [Dependency Policy and Upgrades](dependency-policy.md) - On 2026-11-10, established from the dependency upgrades spec at `matter-rs-server@1cd4f82` to record the upstream-first lockstep, TLS policy, known-answer fixtures, and two-phase plan for the 10 crates behind latest.
 - [Pit-of-Success Coding Standards](pit-of-success-standards.md) - On 2026-11-09, established with the adoption of `CODING_STANDARDS.md` at `matter-rs-server@9af34c6` to track dated enforcement of constrained types, serde boundaries, workspace lints, and diagnostic snapshots.
 - [Toolchain, Edition, and MSRV](toolchain-and-edition.md) - On 2026-11-09, established for the edition 2024, resolver 3, and MSRV 1.92 upgrade at `matter-rs-server@734c889` and `matter-rs-server@cf7c915` to record toolchain decisions, their rationale, and the Schedule 5 drift log.
 
