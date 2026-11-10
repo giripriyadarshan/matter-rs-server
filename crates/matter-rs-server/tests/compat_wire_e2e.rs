@@ -10,10 +10,11 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod support;
+
 use std::fs;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,7 +23,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
-use matter_rs_server::{CliOptions, MatterServer, MatterServerBuilder};
+use matter_rs_server::{MatterServer, MatterServerBuilder};
 use rs_matter_controller::btp::{BleCentral, BleGattConnection};
 use rs_matter_controller::domain::{Discriminator, Passcode};
 use rs_matter_controller::onboarding::OnboardingPayload;
@@ -37,6 +38,8 @@ use rs_matter_ws_controller::ble_proxy::{BinaryFrameOpcode, BleBtpFrame, format_
 use rs_matter_ws_controller::custom_clusters::UNIT_TESTING_CLUSTER_ID;
 use rs_matter_ws_controller::ota_upload::MatterSoftwareVersion;
 
+use support::{ScopedScratchDir, local_options_with, workspace_root};
+
 // ============================================================================
 // Shared helpers
 // ============================================================================
@@ -49,49 +52,8 @@ const RFC6455_EXAMPLE_ACCEPT: &str = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
 const OTA_FIXTURE_IMAGE: &str = "synthetic-fff1-8000-v2.ota";
 const OTA_FIXTURE_EXPECTED_DIGESTS: &str = "expected-digests.json";
 
-static NEXT_SCRATCH_ID: AtomicU64 = AtomicU64::new(1);
-
-fn repo_root() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir
-        .parent()
-        .and_then(Path::parent)
-        .expect("crate must live under <repo>/crates/matter-rs-server")
-        .to_path_buf()
-}
-
 fn ota_fixture_dir() -> PathBuf {
-    repo_root().join("fixtures").join("compat").join("ota")
-}
-
-struct ScopedScratchDir {
-    path: PathBuf,
-}
-
-impl ScopedScratchDir {
-    fn new(prefix: &str) -> Self {
-        let id = NEXT_SCRATCH_ID.fetch_add(1, Ordering::SeqCst);
-        let pid = std::process::id();
-        let path = repo_root()
-            .join("target")
-            .join("test-scratch")
-            .join(format!("{prefix}-{pid}-{id}"));
-        if path.exists() {
-            fs::remove_dir_all(&path).ok();
-        }
-        fs::create_dir_all(&path).expect("create scratch dir under target/");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for ScopedScratchDir {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.path).ok();
-    }
+    workspace_root().join("fixtures").join("compat").join("ota")
 }
 
 async fn start_matter_server(
@@ -100,18 +62,7 @@ async fn start_matter_server(
     vnet: Arc<VirtualFabricNetwork>,
 ) -> Arc<MatterServer> {
     let storage_dir = scratch.path().join("storage");
-    let mut args = vec![
-        "matter-server",
-        "--storage-path",
-        storage_dir.to_str().expect("UTF-8 scratch path"),
-        "--port",
-        "0",
-        "--listen-address",
-        "127.0.0.1",
-    ];
-    args.extend_from_slice(extra_args);
-    let options = CliOptions::parse_from(args).expect("parse CLI options");
-    MatterServerBuilder::new(options)
+    MatterServerBuilder::new(local_options_with(&storage_dir, extra_args))
         .with_virtual_network(vnet)
         .start()
         .await
@@ -666,19 +617,15 @@ async fn e2e_write_attribute_octet_string_base64_variants_decode_or_reject_as_co
     server.stop().await.expect("stop server");
 }
 
+/// [`support::read_attribute_value`], with `null` when `read_attribute` serves no value for `path`.
 async fn read_attribute_value(
     client: &MatterWsClient,
     node_id: u64,
     path: &str,
 ) -> serde_json::Value {
-    let read = client
-        .send_command(
-            ApiCommand::ReadAttribute,
-            Some(json!({"node_id": node_id, "attribute_path": path})),
-        )
+    support::read_attribute_value(client, node_id, path)
         .await
-        .expect("read_attribute");
-    read[path].clone()
+        .unwrap_or_default()
 }
 
 // ============================================================================

@@ -1,10 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod support;
+
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -47,41 +48,21 @@ use rs_matter_ws_controller::config::ServerConfigRecord;
 use rs_matter_ws_controller::legacy::LegacyServerFile;
 use rs_matter_ws_controller::ota_upload::{MatterSoftwareVersion, OTA_UPLOAD_ERROR_CODE};
 
-static E2E_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+use support::{
+    ScopedScratchDir, SealKey, add_commissionable_device, edit_node_file, prepare_scratch_storage,
+};
 
-struct ScopedE2eDir {
-    path: PathBuf,
-}
+/// A scratch directory under `target/e2e/`: the short directory name keeps Unix domain socket paths
+/// well within `SUN_LEN` (108 bytes).
+struct ScopedE2eDir(ScopedScratchDir);
 
 impl ScopedE2eDir {
     fn new(prefix: &str) -> Self {
-        let seq = E2E_DIR_SEQ.fetch_add(1, Ordering::SeqCst);
-        let pid = std::process::id();
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let workspace_root = manifest_dir
-            .parent()
-            .and_then(Path::parent)
-            .expect("workspace root");
-        // Use a short directory name so Unix domain socket paths stay well within SUN_LEN (108 bytes)
-        let path = workspace_root
-            .join("target")
-            .join("e2e")
-            .join(format!("{prefix}-{pid}-{seq}"));
-        if path.exists() {
-            fs::remove_dir_all(&path).ok();
-        }
-        fs::create_dir_all(&path).expect("create e2e scratch dir");
-        Self { path }
+        Self(ScopedScratchDir::new_in("e2e", prefix))
     }
 
     fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for ScopedE2eDir {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.path).ok();
+        self.0.path()
     }
 }
 
@@ -2102,35 +2083,7 @@ async fn e2e_startup_failure_cleanup_after_controller_start() {
 /// Copy the committed golden storage set (`fixtures/compat/golden-storage/`) into
 /// `<scratch>/storage`, with `seal-master.key.bin` as `seal-master.key`, and return that path.
 fn copy_golden_storage(scratch: &Path) -> PathBuf {
-    fn copy_dir(src: &Path, dst: &Path) {
-        fs::create_dir_all(dst).unwrap();
-        for entry in fs::read_dir(src).unwrap() {
-            let entry = entry.unwrap();
-            let target = dst.join(entry.file_name());
-            if entry.file_type().unwrap().is_dir() {
-                copy_dir(&entry.path(), &target);
-            } else {
-                fs::copy(entry.path(), &target).unwrap();
-            }
-        }
-    }
-
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let golden_dir = manifest_dir
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root")
-        .join("fixtures")
-        .join("compat")
-        .join("golden-storage");
-    let storage_dir = scratch.join("storage");
-    copy_dir(&golden_dir.join("storage"), &storage_dir);
-    fs::copy(
-        golden_dir.join("seal-master.key.bin"),
-        storage_dir.join(DEFAULT_SEAL_KEY_FILE),
-    )
-    .unwrap();
-    storage_dir
+    prepare_scratch_storage(scratch, SealKey::CommittedRaw)
 }
 
 /// Open the `RedbControllerStore` that both starts of a test share: the store of a stopped
@@ -2516,30 +2469,6 @@ async fn e2e_thread_diagnostics_probe_otbr_rest_on_thread_rest_probe_port() {
 //    the `SIGUSR2` Dump, and the Final Snapshot of `stop()`
 // ============================================================================
 
-/// Add a commissionable virtual device to `vnet` and return its QR code Onboarding Payload.
-fn add_commissionable_device(
-    vnet: &VirtualFabricNetwork,
-    instance_name: &str,
-    discriminator: u16,
-    product_id: u16,
-    ip_address: &str,
-) -> String {
-    let passcode = Passcode::try_new(20_202_021).unwrap();
-    let mut vdev = VirtualCommissionableDevice::new_with_valid_attestation(
-        instance_name,
-        discriminator,
-        passcode,
-        0xFFF1,
-        product_id,
-    );
-    vdev.ip_addresses = vec![ip_address.parse::<SocketAddr>().unwrap()];
-    vnet.add_device(vdev);
-    OnboardingPayload::from_raw(passcode, Discriminator::try_long(discriminator).unwrap())
-        .with_vendor_product(0xFFF1, product_id)
-        .encode_qr()
-        .unwrap()
-}
-
 async fn commission_with_code(client: &MatterWsClient, qr_code: &str) -> u64 {
     let commissioned = client
         .send_command(
@@ -2565,24 +2494,18 @@ fn controller_node_ids(snapshot: &MatterServerSnapshot) -> Vec<u64> {
 /// Give node 5 of the golden Legacy Data Store in `storage_dir` the `NetworkInterfaces` value of
 /// section 7, with its octet strings as `"hex:<hex>"`.
 fn add_legacy_network_interfaces_to_node_5(storage_dir: &Path) {
-    let node_file = storage_dir.join("4558762474457838398.json");
-    let mut legacy_nodes: serde_json::Value =
-        serde_json::from_slice(&fs::read(&node_file).unwrap()).unwrap();
-    legacy_nodes["nodes"]["5"]["attributes"]["0/51/0"] = serde_json::json!([{
-        "0": "wlan0",
-        "1": true,
-        "2": null,
-        "3": null,
-        "4": format!("hex:{NETWORK_INTERFACE_MAC_HEX}"),
-        "5": [format!("hex:{NETWORK_INTERFACE_IPV4_HEX}")],
-        "6": [format!("hex:{NETWORK_INTERFACE_IPV6_HEX}")],
-        "7": 1
-    }]);
-    fs::write(
-        &node_file,
-        serde_json::to_vec_pretty(&legacy_nodes).unwrap(),
-    )
-    .unwrap();
+    edit_node_file(storage_dir, |legacy_nodes| {
+        legacy_nodes["nodes"]["5"]["attributes"]["0/51/0"] = serde_json::json!([{
+            "0": "wlan0",
+            "1": true,
+            "2": null,
+            "3": null,
+            "4": format!("hex:{NETWORK_INTERFACE_MAC_HEX}"),
+            "5": [format!("hex:{NETWORK_INTERFACE_IPV4_HEX}")],
+            "6": [format!("hex:{NETWORK_INTERFACE_IPV6_HEX}")],
+            "7": 1
+        }]);
+    });
 }
 
 /// The `0/51/0` report of section 7's `NetworkInterfaces` value that a real device's subscription

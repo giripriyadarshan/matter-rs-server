@@ -8,20 +8,18 @@
 //! and leave `fixtures/` byte-identical. See `fixtures/compat/README.md` for the rules.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::{BTreeMap, BTreeSet};
+mod support;
+
+use std::collections::BTreeSet;
 use std::fs;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 
+use matter_rs_server::MatterServerBuilder;
 use matter_rs_server::server::{DEFAULT_SEAL_KEY_FILE, load_or_create_default_aead_seal};
-use matter_rs_server::{CliOptions, MatterServerBuilder};
-use rs_matter_controller::domain::{Discriminator, Passcode};
-use rs_matter_controller::onboarding::OnboardingPayload;
 use rs_matter_controller::rs_matter::cert::{
     DecodedMatterCert, MAX_CERT_DER_LEN, convert_matter_tlv_to_x509_der,
     r#gen::{CertBuilder, MatterCertType},
@@ -29,148 +27,35 @@ use rs_matter_controller::rs_matter::cert::{
 use rs_matter_controller::rs_matter::crypto::{derive_compressed_fabric_id, generate_p256_keypair};
 use rs_matter_controller::rs_matter::tlv::{TlvValue, encode_tlv};
 use rs_matter_controller::seal::SCHEME_CHACHA20_POLY1305_V1;
-use rs_matter_controller::virtual_net::{VirtualCommissionableDevice, VirtualFabricNetwork};
+use rs_matter_controller::virtual_net::VirtualFabricNetwork;
 use rs_matter_ws_client::{ApiCommand, MatterWsClient};
 use rs_matter_ws_controller::config::ConfigStorage;
 
-const SERVER_ID: &str = "server-1-fff1";
-const SEAL_KEY_RAW_FILE: &str = "seal-master.key.bin";
-const SEAL_KEY_HEX_FILE: &str = "seal-master.key.hex";
+use support::{
+    SEAL_KEY_HEX_FILE, SEAL_KEY_RAW_FILE, SERVER_ID, ScopedScratchDir, SealKey, copy_dir_recursive,
+    expected_str, golden_storage_dir, local_options, read_expected, snapshot_tree, workspace_root,
+};
 
-static SCRATCH_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root")
-        .to_path_buf()
-}
-
-fn golden_storage_dir() -> PathBuf {
-    workspace_root()
-        .join("fixtures")
-        .join("compat")
-        .join("golden-storage")
-}
-
-fn read_expected(file_name: &str) -> serde_json::Value {
-    let path = golden_storage_dir().join("expected").join(file_name);
-    let bytes = fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()))
-}
-
-struct ScopedScratchDir {
-    path: PathBuf,
-}
-
-impl ScopedScratchDir {
-    fn new(prefix: &str) -> Self {
-        let id = SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let path = workspace_root()
-            .join("target")
-            .join("test-scratch")
-            .join(format!("{prefix}-{pid}-{id}"));
-        if path.exists() {
-            drop(fs::remove_dir_all(&path));
-        }
-        fs::create_dir_all(&path).expect("create scratch dir under target/");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for ScopedScratchDir {
-    fn drop(&mut self) {
-        drop(fs::remove_dir_all(&self.path));
-    }
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) {
-    fs::create_dir_all(dst).expect("create copy destination");
-    for entry in fs::read_dir(src).expect("read copy source") {
-        let entry = entry.expect("dir entry");
-        let target = dst.join(entry.file_name());
-        if entry.file_type().expect("file type").is_dir() {
-            copy_dir_recursive(&entry.path(), &target);
-        } else {
-            fs::copy(entry.path(), &target).expect("copy fixture file");
-        }
-    }
-}
-
-fn snapshot_tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
-        for entry in fs::read_dir(dir).expect("read fixture dir") {
-            let path = entry.expect("dir entry").path();
-            if path.is_dir() {
-                walk(&path, out);
-            } else {
-                let bytes = fs::read(&path).expect("read fixture file");
-                out.insert(path, bytes);
-            }
-        }
-    }
-    let mut out = BTreeMap::new();
-    walk(dir, &mut out);
-    out
-}
-
-/// Copy the committed `storage/` tree plus one encoding of the seal key into `<scratch>/storage`.
+/// Copy the committed `storage/` tree plus one encoding of the seal key, the committed file
+/// `seal_key_file`, into `<scratch>/storage`.
 fn prepare_scratch_storage(scratch: &Path, seal_key_file: &str) -> PathBuf {
-    let set_dir = golden_storage_dir();
-    let storage_dir = scratch.join("storage");
-    copy_dir_recursive(&set_dir.join("storage"), &storage_dir);
-    fs::copy(
-        set_dir.join(seal_key_file),
-        storage_dir.join(DEFAULT_SEAL_KEY_FILE),
-    )
-    .expect("copy seal key fixture to seal-master.key");
-    storage_dir
-}
-
-fn local_options(storage_dir: &Path) -> CliOptions {
-    CliOptions::parse_from([
-        "matter-server",
-        "--storage-path",
-        storage_dir.to_str().expect("UTF-8 storage path"),
-        "--port",
-        "0",
-        "--listen-address",
-        "127.0.0.1",
-    ])
-    .expect("parse CLI options")
+    let seal_key = match seal_key_file {
+        SEAL_KEY_RAW_FILE => SealKey::CommittedRaw,
+        SEAL_KEY_HEX_FILE => SealKey::CommittedHex,
+        other => panic!("`{other}` is not a committed seal key file"),
+    };
+    support::prepare_scratch_storage(scratch, seal_key)
 }
 
 /// Add one Commissionable Node to `vnet` and return its QR Onboarding Payload.
 fn add_commissionable_device(vnet: &VirtualFabricNetwork) -> String {
-    let passcode = Passcode::try_new(20_202_021).expect("passcode");
-    let mut device = VirtualCommissionableDevice::new_with_valid_attestation(
+    support::add_commissionable_device(
+        vnet,
         "GOLDEN-STORAGE-NEW-NODE",
         3840,
-        passcode,
-        0xFFF1,
         0x8009,
-    );
-    device.ip_addresses = vec!["192.168.40.10:5540".parse::<SocketAddr>().expect("addr")];
-    vnet.add_device(device);
-    OnboardingPayload::from_raw(
-        passcode,
-        Discriminator::try_long(3840).expect("discriminator"),
+        "192.168.40.10:5540",
     )
-    .with_vendor_product(0xFFF1, 0x8009)
-    .encode_qr()
-    .expect("encode QR Onboarding Payload")
-}
-
-fn expected_str<'a>(value: &'a serde_json::Value, field: &str) -> &'a str {
-    value[field]
-        .as_str()
-        .unwrap_or_else(|| panic!("expected string field `{field}` in {value}"))
 }
 
 // ============================================================================

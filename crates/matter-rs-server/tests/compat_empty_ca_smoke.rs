@@ -23,13 +23,15 @@
 //! (spec Implementation Decision 5).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod support;
+
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -39,6 +41,8 @@ use rs_matter_ws_controller::http_client::build_outbound_http_client;
 use rs_matter_ws_controller::thread_diag::{
     OtbrDiagnosticsApi, fetch_otbr_active_dataset, probe_otbr_rest,
 };
+
+use support::ScopedScratchDir;
 
 /// Bound on a child's start-up (until it announces its listen address) and on its whole run.
 const CHILD_TIMEOUT: Duration = Duration::from_secs(60);
@@ -268,42 +272,6 @@ fn helper_child_command(environment: &EmptyCaEnvironment, test_name: &str) -> Co
         "--test-threads=1",
     ]);
     command
-}
-
-static SCRATCH_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-/// Scoped scratch directory under the git-ignored workspace `target/test-scratch/`, removed on drop.
-struct ScopedScratchDir {
-    path: PathBuf,
-}
-
-impl ScopedScratchDir {
-    fn new(prefix: &str) -> Self {
-        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(Path::parent)
-            .expect("workspace root");
-        let id = SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = workspace_root
-            .join("target")
-            .join("test-scratch")
-            .join(format!("{prefix}-{}-{id}", std::process::id()));
-        if path.exists() {
-            drop(fs::remove_dir_all(&path));
-        }
-        fs::create_dir_all(&path).expect("create scratch dir under target/");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for ScopedScratchDir {
-    fn drop(&mut self) {
-        drop(fs::remove_dir_all(&self.path));
-    }
 }
 
 /// Empty CA environment in a scratch directory, as in a minimal container image without a CA

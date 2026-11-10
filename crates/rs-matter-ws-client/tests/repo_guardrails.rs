@@ -1571,3 +1571,629 @@ fn bite_markdown_discovery_keeps_markdown_at_any_depth_and_drops_target_and_git(
         .map(PathBuf::from)
     );
 }
+
+// ============================================================================
+// Shared test harness of the `matter-rs-server` suites (ticket 36)
+// ============================================================================
+
+/// The shared harness that the suites in `crates/matter-rs-server/tests/` include with
+/// `mod support;` instead of re-implementing its helpers.
+const MATTER_SERVER_TEST_SUPPORT: &str = "crates/matter-rs-server/tests/support/mod.rs";
+
+/// Each helper of [`MATTER_SERVER_TEST_SUPPORT`] that a suite must not re-implement, with the
+/// `support` items that provide it.
+const SUPPORT_HELPERS: [(&str, &str); 7] = [
+    (
+        "scratch-dir lifecycle",
+        "`support::ScopedScratchDir` (`new` or `new_in`) and `support::workspace_root`",
+    ),
+    ("recursive copy", "`support::copy_dir_recursive`"),
+    (
+        "golden storage preparation",
+        "`support::prepare_scratch_storage`, `support::edit_node_file`, and the `support` \
+         constants",
+    ),
+    (
+        "local options",
+        "`support::local_options` or `support::local_options_with`",
+    ),
+    (
+        "commissionable-device setup",
+        "`support::add_commissionable_device` or `support::CommissionableDeviceBuilder`",
+    ),
+    (
+        "log capture",
+        "`support::EventCapture` and `support::CapturedEvent`",
+    ),
+    (
+        "attribute read",
+        "`support::read_attribute_value` or `support::served_value_mismatches`",
+    ),
+];
+
+/// The suites that [`support_helper_reimplementations`] checks: the `.rs` files directly in
+/// `crates/matter-rs-server/tests/`, so neither the shared harness under `tests/support/` nor a
+/// file in any other directory, sorted.
+fn matter_rs_server_suites(relative_files: &[PathBuf]) -> Vec<PathBuf> {
+    use std::path::Component;
+
+    let mut suites: Vec<PathBuf> = relative_files
+        .iter()
+        .filter(|file| {
+            let components: Vec<Component<'_>> = file.components().collect();
+            matches!(
+                components.as_slice(),
+                [
+                    Component::Normal(crates),
+                    Component::Normal(package),
+                    Component::Normal(tests),
+                    Component::Normal(_),
+                ] if *crates == "crates" && *package == "matter-rs-server" && *tests == "tests"
+            ) && file.extension().is_some_and(|extension| extension == "rs")
+        })
+        .cloned()
+        .collect();
+    suites.sort();
+    suites
+}
+
+/// A top-level item of a suite: its first line (1-based), its label (keyword and name), its code
+/// with every `//` comment cut off, and whether it is a `#[test]` or `#[tokio::test]` function.
+struct SuiteItem {
+    line: usize,
+    label: String,
+    code: String,
+    is_test: bool,
+}
+
+/// Splits rustfmt-formatted `text` into its top-level items. An item starts at a column-0 line
+/// that declares a `fn`, `impl`, `struct`, `enum`, `trait`, `type`, `static`, `const`, or `mod`,
+/// and ends on that line when it ends with `;`, at the next line ending with `;` when the
+/// declaration ends with `=`, and otherwise at the next column-0 line that closes it (`}`, `};`,
+/// `);`, `});`, or `];`). The attributes directly above an item decide whether it is a test.
+fn suite_items(text: &str) -> Vec<SuiteItem> {
+    const ITEM_KEYWORDS: [&str; 11] = [
+        "fn ",
+        "async fn ",
+        "impl ",
+        "impl<",
+        "struct ",
+        "enum ",
+        "trait ",
+        "type ",
+        "static ",
+        "const ",
+        "mod ",
+    ];
+    let lines: Vec<&str> = text.lines().collect();
+    let mut items = Vec::new();
+    let mut is_test = false;
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        if line.starts_with("#[") || line.starts_with("#![") {
+            is_test |= line.starts_with("#[test]") || line.starts_with("#[tokio::test");
+            while !lines[index].trim_end().ends_with(']') && index + 1 < lines.len() {
+                index += 1;
+            }
+            index += 1;
+            continue;
+        }
+        if line.trim().is_empty() || line.starts_with("//") {
+            index += 1;
+            continue;
+        }
+        let declaration = line
+            .strip_prefix("pub(crate) ")
+            .or_else(|| line.strip_prefix("pub "))
+            .unwrap_or(line);
+        if !ITEM_KEYWORDS
+            .iter()
+            .any(|keyword| declaration.starts_with(keyword))
+        {
+            is_test = false;
+            index += 1;
+            continue;
+        }
+        let start = index;
+        let first = line.trim_end();
+        let end = if first.ends_with(';') {
+            start
+        } else if first.ends_with('=') {
+            (start + 1..lines.len())
+                .find(|&next| lines[next].trim_end().ends_with(';'))
+                .unwrap_or(lines.len() - 1)
+        } else {
+            (start + 1..lines.len())
+                .find(|&next| {
+                    let closing = lines[next].trim_end();
+                    closing.starts_with(['}', ')', ']'])
+                        && (closing.ends_with('}') || closing.ends_with(';'))
+                })
+                .unwrap_or(lines.len() - 1)
+        };
+        let label_end = if declaration.starts_with("impl") {
+            first.find('{')
+        } else {
+            first.find(['(', '{', ':', '=', '<', ';'])
+        };
+        let code: Vec<&str> = lines[start..=end]
+            .iter()
+            .map(|code_line| code_line.split("//").next().unwrap_or_default())
+            .collect();
+        items.push(SuiteItem {
+            line: start + 1,
+            label: first[..label_end.unwrap_or(first.len())].trim().to_string(),
+            code: code.join("\n"),
+            is_test,
+        });
+        is_test = false;
+        index = end + 1;
+    }
+    items
+}
+
+/// Whether `code` calls `name`: `name(` not preceded by an identifier character.
+fn calls(code: &str, name: &str) -> bool {
+    code.match_indices(&format!("{name}("))
+        .any(|(position, _)| {
+            !code[..position]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        })
+}
+
+/// The entries of [`SUPPORT_HELPERS`] that `item`, a top-level item that is not a test, re-implements:
+/// - scratch-dir lifecycle: a `Drop` impl that removes a directory, the `test-scratch` directory,
+///   or a workspace root derived from `CARGO_MANIFEST_DIR`;
+/// - recursive copy: a `read_dir` call and a `copy` call in one item;
+/// - golden storage preparation: the path of the golden set or the name of its seal key files or
+///   node file;
+/// - local options: `CliOptions` with the `--listen-address` `127.0.0.1` arguments;
+/// - commissionable-device setup: a `new_with_valid_attestation` call, since
+///   `support::CommissionableDeviceBuilder` takes any change to the device or its Onboarding
+///   Payload;
+/// - log capture: an `impl` of `tracing`'s `Visit`, or of a `Layer` with an `on_event` method;
+/// - attribute read: an `ApiCommand::ReadAttribute` command.
+fn reimplemented_support_helpers(item: &SuiteItem) -> Vec<(&'static str, &'static str)> {
+    let code = item.code.as_str();
+    let mut helpers = Vec::new();
+    if (item.label.starts_with("impl Drop for") && code.contains("remove_dir_all"))
+        || code.contains("\"test-scratch\"")
+        || code.contains("/test-scratch")
+        || code.contains("CARGO_MANIFEST_DIR")
+    {
+        helpers.push(SUPPORT_HELPERS[0]);
+    }
+    if calls(code, "read_dir") && calls(code, "copy") {
+        helpers.push(SUPPORT_HELPERS[1]);
+    }
+    if [
+        "\"golden-storage\"",
+        "compat/golden-storage",
+        "seal-master.key.bin",
+        "seal-master.key.hex",
+        "4558762474457838398",
+    ]
+    .iter()
+    .any(|marker| code.contains(marker))
+    {
+        helpers.push(SUPPORT_HELPERS[2]);
+    }
+    if code.contains("CliOptions")
+        && code.contains("\"--listen-address\"")
+        && code.contains("\"127.0.0.1\"")
+    {
+        helpers.push(SUPPORT_HELPERS[3]);
+    }
+    if calls(code, "new_with_valid_attestation") {
+        helpers.push(SUPPORT_HELPERS[4]);
+    }
+    if item.label.starts_with("impl")
+        && (item.label.contains("Visit for ")
+            || (item.label.contains("Layer<") && calls(code, "on_event")))
+    {
+        helpers.push(SUPPORT_HELPERS[5]);
+    }
+    if code.contains("ApiCommand::ReadAttribute") {
+        helpers.push(SUPPORT_HELPERS[6]);
+    }
+    helpers
+}
+
+/// Checks `suites`, each the repository-relative path of a suite in `crates/matter-rs-server/tests/`
+/// and its text, and returns one violation for each helper of [`MATTER_SERVER_TEST_SUPPORT`] that a
+/// top-level item re-implements, naming the file, the line, the item, the helper, and the `support`
+/// items to use instead. Test functions and comments are not checked, since a test may build inline
+/// what it tests. An item that only calls `support`, such as a thin same-named wrapper, contains
+/// none of the markers of [`reimplemented_support_helpers`] and passes.
+fn support_helper_reimplementations(suites: &[(PathBuf, String)]) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (path, text) in suites {
+        for item in suite_items(text) {
+            if item.is_test {
+                continue;
+            }
+            for (helper, use_instead) in reimplemented_support_helpers(&item) {
+                violations.push(format!(
+                    "{}:{}: `{}` re-implements the {helper} of `{MATTER_SERVER_TEST_SUPPORT}`; use \
+                     {use_instead}, directly or through a wrapper that delegates to it",
+                    path.display(),
+                    item.line,
+                    item.label
+                ));
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn matter_rs_server_suites_reuse_the_shared_test_support_helpers() {
+    let root = repo_root();
+    assert!(
+        root.join(MATTER_SERVER_TEST_SUPPORT).is_file(),
+        "`{MATTER_SERVER_TEST_SUPPORT}` must exist: it provides the helpers this check protects"
+    );
+    let mut files = Vec::new();
+    collect_files(
+        &root.join("crates").join("matter-rs-server").join("tests"),
+        &mut files,
+    );
+    let relative: Vec<PathBuf> = files
+        .iter()
+        .map(|file| {
+            file.strip_prefix(&root)
+                .expect("file under the repository root")
+                .to_path_buf()
+        })
+        .collect();
+    let suites: Vec<(PathBuf, String)> = matter_rs_server_suites(&relative)
+        .into_iter()
+        .map(|path| {
+            let text = fs::read_to_string(root.join(&path)).expect("read matter-rs-server suite");
+            (path, text)
+        })
+        .collect();
+    assert!(
+        suites
+            .iter()
+            .any(|(_, text)| suite_items(text).iter().any(|item| item.is_test)),
+        "no test function found in the suites of crates/matter-rs-server/tests/: {:?}",
+        suites.iter().map(|(path, _)| path).collect::<Vec<_>>()
+    );
+
+    let violations = support_helper_reimplementations(&suites);
+    assert!(
+        violations.is_empty(),
+        "suites re-implement helpers of `{MATTER_SERVER_TEST_SUPPORT}`:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn bite_support_helper_guardrail_names_file_line_item_helper_and_support_items() {
+    // Renamed copies of the helpers that the suites defined before ticket 36.
+    let suite = r##"#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::fs;
+
+static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn workspace_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let path = workspace_dir().join("target").join("test-scratch").join(prefix);
+        fs::create_dir_all(&path).expect("create scratch dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.path));
+    }
+}
+
+fn copy_tree(src: &Path, dst: &Path) {
+    for entry in fs::read_dir(src).expect("read copy source") {
+        let entry = entry.expect("dir entry");
+        fs::copy(entry.path(), dst.join(entry.file_name())).expect("copy file");
+    }
+}
+
+/// Copy the golden set (comments are not checked: `seal-master.key.bin`).
+fn golden_copy(scratch: &Path) -> PathBuf {
+    let set_dir = workspace_dir()
+        .join("fixtures")
+        .join("compat")
+        .join("golden-storage");
+    copy_tree(&set_dir.join("storage"), &scratch.join("storage"));
+    scratch.join("storage")
+}
+
+fn options(storage_dir: &Path) -> CliOptions {
+    CliOptions::parse_from([
+        "matter-server",
+        "--storage-path",
+        storage_dir.to_str().expect("UTF-8 storage path"),
+        "--port",
+        "0",
+        "--listen-address",
+        "127.0.0.1",
+    ])
+    .expect("parse CLI options")
+}
+
+fn add_device(vnet: &VirtualFabricNetwork) -> String {
+    let passcode = Passcode::try_new(20_202_021).expect("passcode");
+    let mut vdev =
+        VirtualCommissionableDevice::new_with_valid_attestation("NODE", 3840, passcode, 0xFFF1, 0x8000);
+    vdev.ip_addresses = vec!["192.168.40.10:5540".parse().expect("socket address")];
+    vnet.add_device(vdev);
+    OnboardingPayload::from_raw(passcode, Discriminator::try_long(3840).expect("discriminator"))
+        .encode_qr()
+        .expect("encode QR Onboarding Payload")
+}
+"##;
+    let path = "crates/matter-rs-server/tests/synthetic_e2e.rs";
+    let line_of = |declaration: &str| {
+        suite
+            .lines()
+            .position(|line| line.starts_with(declaration))
+            .map(|index| index + 1)
+            .expect("declaration in the synthetic suite")
+    };
+    let violations = support_helper_reimplementations(&[(PathBuf::from(path), suite.to_string())]);
+    let expected = [
+        ("fn workspace_dir", SUPPORT_HELPERS[0]),
+        ("impl TempDir", SUPPORT_HELPERS[0]),
+        ("impl Drop for TempDir", SUPPORT_HELPERS[0]),
+        ("fn copy_tree", SUPPORT_HELPERS[1]),
+        ("fn golden_copy", SUPPORT_HELPERS[2]),
+        ("fn options", SUPPORT_HELPERS[3]),
+        ("fn add_device", SUPPORT_HELPERS[4]),
+    ];
+    assert_eq!(violations.len(), expected.len(), "{violations:#?}");
+    for (violation, (item, (helper, use_instead))) in violations.iter().zip(expected) {
+        assert!(
+            violation.starts_with(&format!("{path}:{}: `{item}` ", line_of(item))),
+            "{violation}"
+        );
+        assert!(
+            violation.contains(&format!("re-implements the {helper} of")),
+            "{violation}"
+        );
+        assert!(
+            violation.contains(MATTER_SERVER_TEST_SUPPORT),
+            "{violation}"
+        );
+        assert!(violation.contains(use_instead), "{violation}");
+    }
+}
+
+#[test]
+fn bite_support_helper_guardrail_names_customized_devices_log_captures_and_attribute_reads() {
+    // Copies of the helpers that the suites defined before the review remediation of ticket 36.
+    let suite = r##"#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+fn add_root_endpoint_only_device(vnet: &VirtualFabricNetwork) -> String {
+    let passcode = Passcode::try_new(20_202_021).expect("passcode");
+    let mut device =
+        VirtualCommissionableDevice::new_with_valid_attestation("ROOT", 3841, passcode, 0xFFF1, 0x8009);
+    device
+        .endpoints
+        .retain(|endpoint| endpoint.endpoint_id == 0);
+    vnet.add_device(device);
+    OnboardingPayload::from_raw(passcode, Discriminator::try_long(3841).expect("discriminator"))
+        .encode_qr()
+        .expect("encode QR Onboarding Payload")
+}
+
+async fn read_value(client: &MatterWsClient, node_id: u64, path: &str) -> Option<serde_json::Value> {
+    let read = client
+        .send_command(
+            ApiCommand::ReadAttribute,
+            Some(json!({"node_id": node_id, "attribute_path": path})),
+        )
+        .await
+        .expect("read_attribute");
+    read.get(path).cloned()
+}
+
+#[derive(Clone, Default)]
+struct WarningLog {
+    warnings: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
+}
+
+impl<S: Subscriber> Layer<S> for WarningLog {
+    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
+        let mut fields = FieldText::default();
+        event.record(&mut fields);
+        self.warnings.lock().unwrap().push(fields.0);
+    }
+}
+
+#[derive(Default)]
+struct FieldText(BTreeMap<String, String>);
+
+impl Visit for FieldText {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        self.0.insert(field.name().to_string(), format!("{value:?}"));
+    }
+}
+"##;
+    let path = "crates/matter-rs-server/tests/synthetic_e2e.rs";
+    let line_of = |declaration: &str| {
+        suite
+            .lines()
+            .position(|line| line.starts_with(declaration))
+            .map(|index| index + 1)
+            .expect("declaration in the synthetic suite")
+    };
+    let violations = support_helper_reimplementations(&[(PathBuf::from(path), suite.to_string())]);
+    let expected = [
+        ("fn add_root_endpoint_only_device", SUPPORT_HELPERS[4]),
+        ("async fn read_value", SUPPORT_HELPERS[6]),
+        (
+            "impl<S: Subscriber> Layer<S> for WarningLog",
+            SUPPORT_HELPERS[5],
+        ),
+        ("impl Visit for FieldText", SUPPORT_HELPERS[5]),
+    ];
+    assert_eq!(violations.len(), expected.len(), "{violations:#?}");
+    for (violation, (item, (helper, use_instead))) in violations.iter().zip(expected) {
+        assert!(
+            violation.starts_with(&format!("{path}:{}: `{item}` ", line_of(item))),
+            "{violation}"
+        );
+        assert!(
+            violation.contains(&format!("re-implements the {helper} of")),
+            "{violation}"
+        );
+        assert!(
+            violation.contains(MATTER_SERVER_TEST_SUPPORT),
+            "{violation}"
+        );
+        assert!(violation.contains(use_instead), "{violation}");
+    }
+}
+
+#[test]
+fn bite_support_helper_guardrail_accepts_thin_wrappers_and_test_bodies() {
+    // Today's same-named wrappers, devices changed through `support::CommissionableDeviceBuilder`,
+    // a renamed import of `support::EventCapture`, a scratch prefix that names the golden set,
+    // comments, and tests that build everything inline.
+    let suite = r##"//! Copies `fixtures/compat/golden-storage/storage/` with `seal-master.key.bin`.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use support::{
+    CommissionableDeviceBuilder, EventCapture as WarningCapture, ScopedScratchDir, SealKey,
+    local_options, prepare_scratch_storage,
+};
+
+/// A scratch directory under `target/e2e/`, for short Unix domain socket paths.
+struct ScopedE2eDir(ScopedScratchDir);
+
+impl ScopedE2eDir {
+    fn new(prefix: &str) -> Self {
+        Self(ScopedScratchDir::new_in("e2e", prefix))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+/// Copy the golden storage set into `<scratch>/storage` with `seal-master.key.bin`.
+fn copy_golden_storage(scratch: &Path) -> PathBuf {
+    prepare_scratch_storage(scratch, SealKey::CommittedRaw)
+}
+
+fn add_commissionable_device(vnet: &VirtualFabricNetwork) -> String {
+    support::add_commissionable_device(vnet, "NEW-NODE", 3840, 0x8009, "192.168.40.10:5540")
+}
+
+fn matter_server_builder(storage_dir: &Path) -> MatterServerBuilder {
+    MatterServerBuilder::new(local_options(storage_dir))
+}
+
+fn credential_scratch() -> ScopedScratchDir {
+    ScopedScratchDir::new("golden-storage-credential-readiness")
+}
+
+fn add_device_off_the_network(vnet: &VirtualFabricNetwork) -> (VirtualCommissionableDevice, String) {
+    CommissionableDeviceBuilder::new("OFF", 2594, 0x800A)
+        .customize_device(|device| {
+            device.with_ble_address(BtAddr([0xAA, 0xBB, 0xCC, 0x22, 0x0A, 0x22]), Some(-50), 247)
+        })
+        .customize_payload(|payload| {
+            payload.with_discovery_capabilities(DiscoveryCapabilities::new(DiscoveryCapabilities::BLE))
+        })
+        .add_to(vnet)
+}
+
+fn add_root_endpoint_only_device(vnet: &VirtualFabricNetwork) -> String {
+    let (_, qr_code) = CommissionableDeviceBuilder::new("ROOT", 3841, 0x8009)
+        .customize_device(|mut device| {
+            device
+                .endpoints
+                .retain(|endpoint| endpoint.endpoint_id == 0);
+            device
+        })
+        .ip_address("192.168.41.10:5540")
+        .add_to(vnet);
+    qr_code
+}
+
+/// `support::read_attribute_value`, with `null` when `read_attribute` serves no value.
+async fn read_attribute_value(client: &MatterWsClient, node_id: u64, path: &str) -> serde_json::Value {
+    support::read_attribute_value(client, node_id, path)
+        .await
+        .unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_test_may_build_its_device_and_read_inline() {
+    let warnings = WarningCapture::default();
+    let passcode = Passcode::try_new(20_202_021).expect("passcode");
+    let device =
+        VirtualCommissionableDevice::new_with_valid_attestation("ICD", 3500, passcode, 0xFFF1, 0x8002)
+            .with_icd_support(true);
+    let read = client
+        .send_command(ApiCommand::ReadAttribute, Some(json!({"node_id": 5, "attribute_path": "0/40/1"})))
+        .await;
+}
+
+#[tokio::test]
+#[ignore = "fixture generator: writes target/compat-fixture-generator/golden-storage"]
+async fn generate_fixture_set_inline() {
+    let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("golden-storage");
+    for entry in fs::read_dir(&out_dir).expect("read") {
+        fs::copy(entry.expect("entry").path(), out_dir.join("seal-master.key.bin")).expect("copy");
+    }
+    let options = CliOptions::parse_from(["matter-server", "--listen-address", "127.0.0.1"]);
+    drop(fs::remove_dir_all(&out_dir));
+}
+"##;
+    let violations = support_helper_reimplementations(&[(
+        PathBuf::from("crates/matter-rs-server/tests/synthetic_e2e.rs"),
+        suite.to_string(),
+    )]);
+    assert_eq!(violations, Vec::<String>::new());
+}
+
+#[test]
+fn bite_support_helper_guardrail_checks_only_the_suites_directly_in_matter_rs_server_tests() {
+    let files = [
+        "crates/matter-rs-server/tests/e2e_matter_server.rs",
+        "crates/matter-rs-server/tests/support/mod.rs",
+        "crates/matter-rs-server/tests/support/extra.rs",
+        "crates/matter-rs-server/tests/README.md",
+        "crates/matter-rs-server/src/lib.rs",
+        "crates/rs-matter-ws-controller/tests/compat_wire_formats.rs",
+        "crates/matter-rs-server/tests/compat_wire_e2e.rs",
+    ]
+    .map(PathBuf::from);
+    assert_eq!(
+        matter_rs_server_suites(&files),
+        vec![
+            PathBuf::from("crates/matter-rs-server/tests/compat_wire_e2e.rs"),
+            PathBuf::from("crates/matter-rs-server/tests/e2e_matter_server.rs"),
+        ]
+    );
+}

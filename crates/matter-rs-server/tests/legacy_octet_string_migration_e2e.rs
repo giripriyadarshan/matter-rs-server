@@ -10,25 +10,24 @@
 //! each comment names the expression it was copied from.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+mod support;
 
-use matter_rs_server::server::DEFAULT_SEAL_KEY_FILE;
-use matter_rs_server::{CliOptions, MatterServerBuilder, MatterTracingLayer};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use matter_rs_server::{MatterServerBuilder, MatterTracingLayer};
 use rs_matter_controller::virtual_net::VirtualFabricNetwork;
 use rs_matter_ws_client::{ApiCommand, MatterWsClient};
 use serde_json::json;
-use tracing::field::{Field, Visit};
-use tracing::{Event, Level, Subscriber};
-use tracing_subscriber::Layer;
-use tracing_subscriber::layer::{Context, SubscriberExt as _};
+use tracing::Level;
+use tracing_subscriber::layer::SubscriberExt as _;
 
-/// Name of the golden set's node file: the compressed Fabric ID of its `chip.json`.
-const NODE_FILE_NAME: &str = "4558762474457838398.json";
-const SEAL_KEY_RAW_FILE: &str = "seal-master.key.bin";
+use support::{
+    CapturedEvent, EventCapture as WarningCapture, LEGACY_MIGRATION_LOG_TARGET, ScopedScratchDir,
+    SealKey, edit_node_file, golden_storage_dir, local_options, served_value_mismatches,
+    snapshot_tree,
+};
 
 /// Unmodeled vendor cluster `0xFFF1FC00`.
 const VENDOR_CLUSTER_ID: u64 = 4_294_048_768;
@@ -221,111 +220,10 @@ fn python_node_file() -> serde_json::Value {
     })
 }
 
-static SCRATCH_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root")
-        .to_path_buf()
-}
-
-fn golden_storage_dir() -> PathBuf {
-    workspace_root()
-        .join("fixtures")
-        .join("compat")
-        .join("golden-storage")
-}
-
-struct ScopedScratchDir {
-    path: PathBuf,
-}
-
-impl ScopedScratchDir {
-    fn new(prefix: &str) -> Self {
-        let id = SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let path = workspace_root()
-            .join("target")
-            .join("test-scratch")
-            .join(format!("{prefix}-{pid}-{id}"));
-        if path.exists() {
-            drop(fs::remove_dir_all(&path));
-        }
-        fs::create_dir_all(&path).expect("create scratch dir under target/");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for ScopedScratchDir {
-    fn drop(&mut self) {
-        drop(fs::remove_dir_all(&self.path));
-    }
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) {
-    fs::create_dir_all(dst).expect("create copy destination");
-    for entry in fs::read_dir(src).expect("read copy source") {
-        let entry = entry.expect("dir entry");
-        let target = dst.join(entry.file_name());
-        if entry.file_type().expect("file type").is_dir() {
-            copy_dir_recursive(&entry.path(), &target);
-        } else {
-            fs::copy(entry.path(), &target).expect("copy fixture file");
-        }
-    }
-}
-
-fn snapshot_tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
-        for entry in fs::read_dir(dir).expect("read fixture dir") {
-            let path = entry.expect("dir entry").path();
-            if path.is_dir() {
-                walk(&path, out);
-            } else {
-                let bytes = fs::read(&path).expect("read fixture file");
-                out.insert(path, bytes);
-            }
-        }
-    }
-    let mut out = BTreeMap::new();
-    walk(dir, &mut out);
-    out
-}
-
 /// Copy the committed `storage/` tree and seal key into `<scratch>/storage`, then replace the
 /// scratch copy of the node file with [`python_node_file`].
 fn prepare_scratch_storage(scratch: &Path) -> PathBuf {
-    let set_dir = golden_storage_dir();
-    let storage_dir = scratch.join("storage");
-    copy_dir_recursive(&set_dir.join("storage"), &storage_dir);
-    fs::copy(
-        set_dir.join(SEAL_KEY_RAW_FILE),
-        storage_dir.join(DEFAULT_SEAL_KEY_FILE),
-    )
-    .expect("copy seal key fixture to seal-master.key");
-    let node_file = serde_json::to_vec_pretty(&python_node_file()).expect("node file JSON");
-    fs::write(storage_dir.join(NODE_FILE_NAME), node_file)
-        .expect("write the node file into the scratch copy");
-    storage_dir
-}
-
-fn local_options(storage_dir: &Path) -> CliOptions {
-    CliOptions::parse_from([
-        "matter-server",
-        "--storage-path",
-        storage_dir.to_str().expect("UTF-8 storage path"),
-        "--port",
-        "0",
-        "--listen-address",
-        "127.0.0.1",
-    ])
-    .expect("parse CLI options")
+    prepare_scratch_storage_with_node_file(scratch, &python_node_file())
 }
 
 #[tokio::test]
@@ -473,9 +371,6 @@ const OWN_EXTENSION_DATA_B64: &str = "R29sZGVuV2lGaQ==";
 /// Python: base64.b64encode(bytes.fromhex("15300108fbfe3f4e4f4336")) == b"FTABCPv+P05PQzY="
 const SINGLE_FABRIC_NOC_B64: &str = "FTABCPv+P05PQzY=";
 
-/// `tracing` target of the warnings that first-start migration logs.
-const LEGACY_MIGRATION_LOG_TARGET: &str = "rs_matter_ws_controller::legacy";
-
 /// `0/62/0` (`OperationalCredentials.NOCs`) as an unfiltered read returns it from a node that is
 /// shared with another Fabric and runs CHIP SDK `v1.4.0.0`, which omits the certificates of other
 /// Fabrics' entries: the node's own entry, which the Cluster Codec Registry accepts, and another
@@ -571,126 +466,15 @@ fn shared_fabric_node_file() -> serde_json::Value {
     })
 }
 
-/// [`prepare_scratch_storage`] with `node_file` as the scratch copy of the node file.
+/// Copy the committed `storage/` tree and `seal-master.key.bin` into `<scratch>/storage`, with
+/// `node_file` as the scratch copy of the node file.
 fn prepare_scratch_storage_with_node_file(
     scratch: &Path,
     node_file: &serde_json::Value,
 ) -> PathBuf {
-    let storage_dir = prepare_scratch_storage(scratch);
-    let node_file = serde_json::to_vec_pretty(node_file).expect("node file JSON");
-    fs::write(storage_dir.join(NODE_FILE_NAME), node_file)
-        .expect("write the node file into the scratch copy");
+    let storage_dir = support::prepare_scratch_storage(scratch, SealKey::CommittedRaw);
+    edit_node_file(&storage_dir, |stored| *stored = node_file.clone());
     storage_dir
-}
-
-/// Compare what `start_listening` and `read_attribute` serve with each
-/// `(node_id, Attribute Path, value)` in `expected`, returning one line per difference.
-async fn served_value_mismatches(
-    ws_client: &MatterWsClient,
-    expected: &[(u64, &str, serde_json::Value)],
-) -> Vec<String> {
-    let mut mismatches = Vec::new();
-
-    let nodes = ws_client.start_listening().await.expect("start_listening");
-    let served_nodes: BTreeMap<u64, serde_json::Value> = nodes
-        .iter()
-        .map(|node| {
-            let served = serde_json::to_value(node).expect("MatterNodeData JSON");
-            (node.node_id, served)
-        })
-        .collect();
-    for (node_id, path, value) in expected {
-        let served = served_nodes
-            .get(node_id)
-            .and_then(|node| node["attributes"].get(*path));
-        if served != Some(value) {
-            mismatches.push(format!(
-                "start_listening node {node_id} `{path}`: served {served:?}, expected {value}"
-            ));
-        }
-    }
-
-    let node_ids: BTreeSet<u64> = expected.iter().map(|(node_id, _, _)| *node_id).collect();
-    for node_id in node_ids {
-        let node_expected: Vec<&(u64, &str, serde_json::Value)> = expected
-            .iter()
-            .filter(|(id, _, _)| *id == node_id)
-            .collect();
-        let paths: Vec<&str> = node_expected.iter().map(|(_, path, _)| *path).collect();
-        let read = ws_client
-            .send_command(
-                ApiCommand::ReadAttribute,
-                Some(json!({"node_id": node_id, "attribute_path": paths})),
-            )
-            .await
-            .expect("read_attribute");
-        for (_, path, value) in node_expected {
-            let served = read.get(*path);
-            if served != Some(value) {
-                mismatches.push(format!(
-                    "read_attribute node {node_id} `{path}`: served {served:?}, expected {value}"
-                ));
-            }
-        }
-    }
-    mismatches
-}
-
-/// Warning event recorded by [`WarningCapture`], with each field rendered as text.
-#[derive(Debug)]
-struct CapturedWarning {
-    target: String,
-    fields: BTreeMap<String, String>,
-}
-
-impl CapturedWarning {
-    fn field(&self, name: &str) -> &str {
-        self.fields.get(name).map_or("", String::as_str)
-    }
-}
-
-/// `tracing` layer that records every warning event. Installed as the default subscriber of the
-/// test's thread, it records only what that thread logs; `#[tokio::test]` runs the server, and so
-/// its first-start migration, on that thread.
-#[derive(Clone, Default)]
-struct WarningCapture {
-    warnings: Arc<Mutex<Vec<CapturedWarning>>>,
-}
-
-impl WarningCapture {
-    fn take(&self) -> Vec<CapturedWarning> {
-        std::mem::take(&mut *self.warnings.lock().unwrap())
-    }
-}
-
-impl<S: Subscriber> Layer<S> for WarningCapture {
-    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
-        if *event.metadata().level() != Level::WARN {
-            return;
-        }
-        let mut fields = FieldText::default();
-        event.record(&mut fields);
-        self.warnings.lock().unwrap().push(CapturedWarning {
-            target: event.metadata().target().to_string(),
-            fields: fields.0,
-        });
-    }
-}
-
-/// Event fields as text: strings as they are, other values through `Debug`, which prints a value
-/// recorded with `%` as its `Display` text.
-#[derive(Default)]
-struct FieldText(BTreeMap<String, String>);
-
-impl Visit for FieldText {
-    fn record_str(&mut self, field: &Field, value: &str) {
-        self.0.insert(field.name().to_string(), value.to_string());
-    }
-
-    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        self.0
-            .insert(field.name().to_string(), format!("{value:?}"));
-    }
 }
 
 /// Check that migration logged exactly one warning naming an Attribute Path for each
@@ -698,20 +482,21 @@ impl Visit for FieldText {
 /// the Attribute Path, the element index (`None` for a whole value, which has none), and a registry
 /// error that names the missing field.
 fn rejection_warning_mismatches(
-    warnings: &[CapturedWarning],
+    warnings: &[CapturedEvent],
     expected: &[(u64, &str, Option<usize>, &str)],
 ) -> Vec<String> {
-    let path_warnings: Vec<&CapturedWarning> = warnings
+    let path_warnings: Vec<&CapturedEvent> = warnings
         .iter()
         .filter(|warning| {
-            warning.target == LEGACY_MIGRATION_LOG_TARGET
+            warning.level == Level::WARN
+                && warning.target == LEGACY_MIGRATION_LOG_TARGET
                 && warning.fields.contains_key("attribute_path")
         })
         .collect();
     let mut mismatches = Vec::new();
     for &(node_id, path, element_index, missing_field) in expected {
         let element_index_text = element_index.map_or_else(String::new, |index| index.to_string());
-        let logged: Vec<&CapturedWarning> = path_warnings
+        let logged: Vec<&CapturedEvent> = path_warnings
             .iter()
             .copied()
             .filter(|warning| {

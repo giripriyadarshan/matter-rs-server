@@ -1,11 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod support;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::os::unix::net::UnixListener;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
 
 use matter_rs_server::cli::{
     BLE_PROXY_ADAPTER_MUTUAL_EXCLUSION_WARNING, CliError, CliOptions,
@@ -29,42 +30,7 @@ use matter_rs_server::server::{
 };
 use rs_matter_controller::seal::{SCHEME_CHACHA20_POLY1305_V1, SCHEME_PLAINTEXT_TEST_V1};
 
-static SCRATCH_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-struct ScopedScratchDir {
-    path: PathBuf,
-}
-
-impl ScopedScratchDir {
-    fn new(prefix: &str) -> Self {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let workspace_root = manifest_dir
-            .parent()
-            .and_then(Path::parent)
-            .expect("workspace root");
-        let id = SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let path = workspace_root
-            .join("target")
-            .join("test-scratch")
-            .join(format!("{prefix}-{pid}-{id}"));
-        if path.exists() {
-            drop(fs::remove_dir_all(&path));
-        }
-        fs::create_dir_all(&path).expect("create scratch dir under target/");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for ScopedScratchDir {
-    fn drop(&mut self) {
-        drop(fs::remove_dir_all(&self.path));
-    }
-}
+use support::ScopedScratchDir;
 
 // ============================================================================
 // 1. CLI Options & Environment Variable Parsing Tests

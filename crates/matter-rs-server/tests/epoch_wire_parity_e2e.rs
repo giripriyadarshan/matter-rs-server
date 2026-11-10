@@ -13,22 +13,21 @@
 //! reference servers' own output that research 05 recorded.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::fs;
-use std::path::{Path, PathBuf};
+mod support;
+
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use matter_rs_server::{CliOptions, MatterServer, MatterServerBuilder};
-use rs_matter_controller::domain::{Discriminator, Passcode};
-use rs_matter_controller::onboarding::OnboardingPayload;
+use matter_rs_server::{MatterServer, MatterServerBuilder};
 use rs_matter_controller::rs_matter::tlv::TlvValue;
 use rs_matter_controller::subscription::{DecodedAttrReport, EventRecord, OwnedTlv};
-use rs_matter_controller::virtual_net::{VirtualCommissionableDevice, VirtualFabricNetwork};
+use rs_matter_controller::virtual_net::VirtualFabricNetwork;
 use rs_matter_ws_client::{ApiCommand, EventMessage, EventName, MatterWsClient, ServerErrorCode};
 use rs_matter_ws_controller::custom_clusters::UNIT_TESTING_CLUSTER_ID;
 use serde_json::json;
 use tokio::sync::broadcast;
+
+use support::{LocalMatterServer, ScopedScratchDir, add_commissionable_device, local_options_with};
 
 /// `0/56/0` (`TimeSynchronization.UTCTime`, epoch-us): 2024-11-05T08:49:37Z. Both reference
 /// servers serve this raw value unchanged and send it unchanged in `SetUTCTime` (research 05
@@ -179,46 +178,6 @@ fn cumulative_energy_measured_data() -> serde_json::Value {
     })
 }
 
-static NEXT_SCRATCH_ID: AtomicU64 = AtomicU64::new(1);
-
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("crate must live under <repo>/crates/matter-rs-server")
-        .to_path_buf()
-}
-
-struct ScopedScratchDir {
-    path: PathBuf,
-}
-
-impl ScopedScratchDir {
-    fn new(prefix: &str) -> Self {
-        let id = NEXT_SCRATCH_ID.fetch_add(1, Ordering::SeqCst);
-        let pid = std::process::id();
-        let path = repo_root()
-            .join("target")
-            .join("test-scratch")
-            .join(format!("{prefix}-{pid}-{id}"));
-        if path.exists() {
-            fs::remove_dir_all(&path).ok();
-        }
-        fs::create_dir_all(&path).expect("create scratch dir under target/");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for ScopedScratchDir {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.path).ok();
-    }
-}
-
 /// Start a Matter Server on a scratch storage path with `extra_args`, commission one virtual node
 /// with `commission_with_code`, and return the server, a connected client, and the node ID.
 async fn start_with_commissioned_node(
@@ -226,44 +185,17 @@ async fn start_with_commissioned_node(
     extra_args: &[&str],
 ) -> (Arc<MatterServer>, MatterWsClient, u64) {
     let vnet = Arc::new(VirtualFabricNetwork::new());
-    let passcode = Passcode::try_new(20_202_021).expect("passcode");
-    let mut device = VirtualCommissionableDevice::new_with_valid_attestation(
+    let qr_code = add_commissionable_device(
+        &vnet,
         "EPOCH-WIRE-PARITY-NODE",
         3840,
-        passcode,
-        0xFFF1,
         0x8000,
+        "192.168.60.10:5540",
     );
-    device.ip_addresses = vec!["192.168.60.10:5540".parse().expect("socket addr")];
-    vnet.add_device(device);
-    let qr_code = OnboardingPayload::from_raw(
-        passcode,
-        Discriminator::try_long(3840).expect("discriminator"),
-    )
-    .with_vendor_product(0xFFF1, 0x8000)
-    .encode_qr()
-    .expect("QR code");
-
     let storage_dir = scratch.path().join("storage");
-    let mut args = vec![
-        "matter-server",
-        "--storage-path",
-        storage_dir.to_str().expect("UTF-8 scratch path"),
-        "--port",
-        "0",
-        "--listen-address",
-        "127.0.0.1",
-    ];
-    args.extend_from_slice(extra_args);
-    let options = CliOptions::parse_from(args).expect("parse CLI options");
-    let server = MatterServerBuilder::new(options)
-        .with_virtual_network(vnet)
-        .start()
-        .await
-        .expect("start MatterServer");
-    let client = MatterWsClient::connect(&server.ws_url().expect("ws_url"))
-        .await
-        .expect("connect MatterWsClient");
+    let builder = MatterServerBuilder::new(local_options_with(&storage_dir, extra_args));
+    let LocalMatterServer { server, client, .. } =
+        LocalMatterServer::start_with(builder, vnet).await;
     let commissioned = client
         .send_command(
             ApiCommand::CommissionWithCode,
@@ -322,19 +254,15 @@ async fn next_event(
     }
 }
 
+/// [`support::read_attribute_value`], with `null` when `read_attribute` serves no value for `path`.
 async fn read_attribute_value(
     client: &MatterWsClient,
     node_id: u64,
     path: &str,
 ) -> serde_json::Value {
-    let read = client
-        .send_command(
-            ApiCommand::ReadAttribute,
-            Some(json!({"node_id": node_id, "attribute_path": path})),
-        )
+    support::read_attribute_value(client, node_id, path)
         .await
-        .expect("read_attribute");
-    read[path].clone()
+        .unwrap_or_default()
 }
 
 /// Record a mismatch when `served` differs from `expected`.

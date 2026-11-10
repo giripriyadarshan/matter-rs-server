@@ -7,19 +7,17 @@
 //! Expectations come from the committed `expected/` files, and the fixture set stays byte-identical.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::BTreeMap;
+mod support;
+
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::sync::broadcast;
 
 use matter_rs_server::server::DEFAULT_SEAL_KEY_FILE;
-use matter_rs_server::{CliOptions, MatterServer, MatterServerBuilder};
-use rs_matter_controller::domain::{Discriminator, Passcode};
-use rs_matter_controller::onboarding::OnboardingPayload;
+use matter_rs_server::{MatterServer, MatterServerBuilder};
 use rs_matter_controller::rs_matter::pairing::DiscoveryCapabilities;
 use rs_matter_controller::rs_matter::transport::network::BtAddr;
 use rs_matter_controller::virtual_net::{VirtualCommissionableDevice, VirtualFabricNetwork};
@@ -28,45 +26,27 @@ use rs_matter_ws_client::{
     ServerInfoMessage, WsClientError,
 };
 
-/// The committed seal key, as 64 hex characters and a newline.
-const COMMITTED_SEAL_KEY_FILE: &str = "seal-master.key.hex";
+use support::{
+    CommissionableDeviceBuilder, LocalMatterServer, ScopedScratchDir, expected_str,
+    golden_storage_dir, local_options_with, prepare_scratch_storage, read_expected, snapshot_tree,
+};
 
-/// A well-formed seal key that did not seal the committed `config.json`.
-const WRONG_SEAL_KEY: [u8; 32] = [0x42; 32];
-
-static SCRATCH_COUNTER: AtomicU64 = AtomicU64::new(1);
-
+/// The seal key a test starts the Matter Server with: the committed one
+/// ([`support::SEAL_KEY_HEX_FILE`]), or [`support::WRONG_SEAL_KEY`], as after restoring
+/// `config.json` without the `seal-master.key` that sealed it.
 #[derive(Debug, Clone, Copy)]
 enum SealKey {
     Committed,
     Wrong,
 }
 
-fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root")
-        .to_path_buf()
-}
-
-fn golden_storage_dir() -> PathBuf {
-    workspace_root()
-        .join("fixtures")
-        .join("compat")
-        .join("golden-storage")
-}
-
-fn read_expected(file_name: &str) -> serde_json::Value {
-    let path = golden_storage_dir().join("expected").join(file_name);
-    let bytes = fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()))
-}
-
-fn expected_str<'a>(value: &'a serde_json::Value, field: &str) -> &'a str {
-    value[field]
-        .as_str()
-        .unwrap_or_else(|| panic!("expected string field `{field}` in {value}"))
+impl From<SealKey> for support::SealKey {
+    fn from(seal_key: SealKey) -> Self {
+        match seal_key {
+            SealKey::Committed => Self::CommittedHex,
+            SealKey::Wrong => Self::Wrong,
+        }
+    }
 }
 
 /// The `expected/credentials.json` entry for Wi-Fi or Thread credential profile `id`.
@@ -80,108 +60,23 @@ fn expected_credential(kind: &str, id: &str) -> serde_json::Value {
         .clone()
 }
 
-struct ScopedScratchDir {
-    path: PathBuf,
-}
-
-impl ScopedScratchDir {
-    fn new(prefix: &str) -> Self {
-        let id = SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let path = workspace_root()
-            .join("target")
-            .join("test-scratch")
-            .join(format!("{prefix}-{pid}-{id}"));
-        if path.exists() {
-            drop(fs::remove_dir_all(&path));
-        }
-        fs::create_dir_all(&path).expect("create scratch dir under target/");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for ScopedScratchDir {
-    fn drop(&mut self) {
-        drop(fs::remove_dir_all(&self.path));
-    }
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) {
-    fs::create_dir_all(dst).expect("create copy destination");
-    for entry in fs::read_dir(src).expect("read copy source") {
-        let entry = entry.expect("dir entry");
-        let target = dst.join(entry.file_name());
-        if entry.file_type().expect("file type").is_dir() {
-            copy_dir_recursive(&entry.path(), &target);
-        } else {
-            fs::copy(entry.path(), &target).expect("copy fixture file");
-        }
-    }
-}
-
-fn snapshot_tree(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
-        for entry in fs::read_dir(dir).expect("read fixture dir") {
-            let path = entry.expect("dir entry").path();
-            if path.is_dir() {
-                walk(&path, out);
-            } else {
-                out.insert(path.clone(), fs::read(&path).expect("read fixture file"));
-            }
-        }
-    }
-    let mut out = BTreeMap::new();
-    walk(dir, &mut out);
-    out
-}
-
-/// Copy the committed `storage/` tree into `<scratch>/storage` and give it `seal_key`.
-fn prepare_scratch_storage(scratch: &Path, seal_key: SealKey) -> PathBuf {
-    let set_dir = golden_storage_dir();
-    let storage_dir = scratch.join("storage");
-    copy_dir_recursive(&set_dir.join("storage"), &storage_dir);
-    let key_path = storage_dir.join(DEFAULT_SEAL_KEY_FILE);
-    match seal_key {
-        SealKey::Committed => {
-            fs::copy(set_dir.join(COMMITTED_SEAL_KEY_FILE), &key_path)
-                .expect("copy the committed seal key");
-        }
-        SealKey::Wrong => fs::write(&key_path, WRONG_SEAL_KEY).expect("write a wrong seal key"),
-    }
-    storage_dir
-}
-
 /// A Commissionable Node that still needs network credentials: it advertises over BLE only and
 /// gets its IP address once commissioning has provisioned it.
 fn add_device_off_the_network(
     vnet: &VirtualFabricNetwork,
 ) -> (VirtualCommissionableDevice, String) {
-    let passcode = Passcode::try_new(20_202_021).expect("passcode");
-    let discriminator = 0x0A22;
-    let mut device = VirtualCommissionableDevice::new_with_valid_attestation(
-        "GOLDEN-STORAGE-OFF-NETWORK",
-        discriminator,
-        passcode,
-        0xFFF1,
-        0x800A,
-    )
-    .with_ble_address(BtAddr([0xAA, 0xBB, 0xCC, 0x22, 0x0A, 0x22]), Some(-50), 247)
-    .with_post_connect_ip_address("192.168.41.10:5540".parse().expect("socket addr"));
-    device.ip_addresses = Vec::new();
-    vnet.add_device(device.clone());
-    let qr_code = OnboardingPayload::from_raw(
-        passcode,
-        Discriminator::try_long(discriminator).expect("discriminator"),
-    )
-    .with_vendor_product(0xFFF1, 0x800A)
-    .with_discovery_capabilities(DiscoveryCapabilities::new(DiscoveryCapabilities::BLE))
-    .encode_qr()
-    .expect("encode QR Onboarding Payload");
-    (device, qr_code)
+    // No `ip_address`: the device is off the network until commissioning provisions it.
+    CommissionableDeviceBuilder::new("GOLDEN-STORAGE-OFF-NETWORK", 0x0A22, 0x800A)
+        .customize_device(|device| {
+            device
+                .with_ble_address(BtAddr([0xAA, 0xBB, 0xCC, 0x22, 0x0A, 0x22]), Some(-50), 247)
+                .with_post_connect_ip_address("192.168.41.10:5540".parse().expect("socket addr"))
+        })
+        .customize_payload(|payload| {
+            payload
+                .with_discovery_capabilities(DiscoveryCapabilities::new(DiscoveryCapabilities::BLE))
+        })
+        .add_to(vnet)
 }
 
 /// A Matter Server on a scratch copy of the golden storage, with one Commissionable Node off the
@@ -202,35 +97,17 @@ impl GoldenStorageServer {
 
     async fn start_with_log_file(seal_key: SealKey, with_log_file: bool) -> Self {
         let scratch = ScopedScratchDir::new("golden-storage-credential-readiness");
-        let storage_dir = prepare_scratch_storage(scratch.path(), seal_key);
+        let storage_dir = prepare_scratch_storage(scratch.path(), seal_key.into());
         let log_path = with_log_file.then(|| scratch.path().join("matter-server.log"));
-        let mut args = vec![
-            "matter-server".to_string(),
-            "--storage-path".to_string(),
-            storage_dir
-                .to_str()
-                .expect("UTF-8 storage path")
-                .to_string(),
-            "--port".to_string(),
-            "0".to_string(),
-            "--listen-address".to_string(),
-            "127.0.0.1".to_string(),
-        ];
-        if let Some(ref path) = log_path {
-            args.push("--log-file".to_string());
-            args.push(path.to_str().expect("UTF-8 log path").to_string());
-        }
-        let options = CliOptions::parse_from(args).expect("parse CLI options");
+        let log_args = match &log_path {
+            Some(path) => vec!["--log-file", path.to_str().expect("UTF-8 log path")],
+            None => Vec::new(),
+        };
+        let options = local_options_with(&storage_dir, &log_args);
         let vnet = Arc::new(VirtualFabricNetwork::new());
         let (device, qr_code) = add_device_off_the_network(&vnet);
-        let server = MatterServerBuilder::new(options)
-            .with_virtual_network(vnet)
-            .start()
-            .await
-            .unwrap_or_else(|e| panic!("start MatterServer with the {seal_key:?} seal key: {e}"));
-        let client = MatterWsClient::connect(&server.ws_url().expect("ws url"))
-            .await
-            .expect("connect MatterWsClient");
+        let LocalMatterServer { server, client, .. } =
+            LocalMatterServer::start_with(MatterServerBuilder::new(options), vnet).await;
         Self {
             server,
             client,

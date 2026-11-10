@@ -8,19 +8,23 @@
 //! byte-identical.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod support;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use matter_rs_server::server::{ControllerStoreUnavailableReason, DEFAULT_SEAL_KEY_FILE};
-use matter_rs_server::{CliOptions, MatterServer, MatterServerBuilder, ServerError};
+use matter_rs_server::server::ControllerStoreUnavailableReason;
+use matter_rs_server::{MatterServer, MatterServerBuilder, ServerError};
 use rs_matter_controller::virtual_net::VirtualFabricNetwork;
 use rs_matter_ws_client::MatterWsClient;
 
-const SERVER_ID: &str = "server-1-fff1";
+use support::{
+    SERVER_ID, ScopedScratchDir as ScratchDir, SealKey, local_options, prepare_scratch_storage,
+};
+
 const CONTROLLER_STORE_FILE: &str = "controller.redb";
 /// Locked by the Matter Server that holds `controller.redb`, and records that server's PID.
 const CONTROLLER_STORE_LOCK_FILE: &str = "controller.redb.lock";
@@ -35,82 +39,10 @@ const FALLBACK_STORE_ENTRIES: [&str; 6] = [
     "rs_matter_kv",
 ];
 
-static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root")
-        .to_path_buf()
-}
-
-struct ScratchDir {
-    path: PathBuf,
-}
-
-impl ScratchDir {
-    fn new(prefix: &str) -> Self {
-        let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = workspace_root()
-            .join("target")
-            .join("test-scratch")
-            .join(format!("{prefix}-{}-{seq}", std::process::id()));
-        if path.exists() {
-            fs::remove_dir_all(&path).expect("clear stale scratch dir");
-        }
-        fs::create_dir_all(&path).expect("create scratch dir under target/test-scratch");
-        Self { path }
-    }
-}
-
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        drop(fs::remove_dir_all(&self.path));
-    }
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) {
-    fs::create_dir_all(dst).expect("create copy destination");
-    for entry in fs::read_dir(src).expect("read copy source") {
-        let entry = entry.expect("dir entry");
-        let target = dst.join(entry.file_name());
-        if entry.file_type().expect("file type").is_dir() {
-            copy_dir_recursive(&entry.path(), &target);
-        } else {
-            fs::copy(entry.path(), &target).expect("copy fixture file");
-        }
-    }
-}
-
 /// Copy the committed golden `storage/` tree, with `seal-master.key.bin` as `seal-master.key`,
 /// into `<scratch>/storage` and return that path.
 fn copy_golden_storage(scratch: &ScratchDir) -> PathBuf {
-    let set_dir = workspace_root()
-        .join("fixtures")
-        .join("compat")
-        .join("golden-storage");
-    let storage_dir = scratch.path.join("storage");
-    copy_dir_recursive(&set_dir.join("storage"), &storage_dir);
-    fs::copy(
-        set_dir.join("seal-master.key.bin"),
-        storage_dir.join(DEFAULT_SEAL_KEY_FILE),
-    )
-    .expect("copy seal key fixture to seal-master.key");
-    storage_dir
-}
-
-fn local_options(storage_dir: &Path) -> CliOptions {
-    CliOptions::parse_from([
-        "matter-server",
-        "--storage-path",
-        storage_dir.to_str().expect("UTF-8 storage path"),
-        "--port",
-        "0",
-        "--listen-address",
-        "127.0.0.1",
-    ])
-    .expect("parse CLI options")
+    prepare_scratch_storage(scratch.path(), SealKey::CommittedRaw)
 }
 
 fn matter_server_builder(storage_dir: &Path) -> MatterServerBuilder {
