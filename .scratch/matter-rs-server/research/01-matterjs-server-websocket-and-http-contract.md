@@ -226,6 +226,7 @@ export interface MatterNodeData {
   - **Epoch Timestamps**:
     - `epoch-s`: Matter epoch seconds (`2000-01-01T00:00:00Z`) are converted to Unix epoch seconds on the wire by adding `MATTER_EPOCH_OFFSET_S` (`10957 * 86400 = 946684800`) when going to/from internal representation (`Converters.ts:116-121, 330-336`).
     - `epoch-us`: Converted to/from Unix epoch microseconds (`BigInt`) via `MATTER_EPOCH_OFFSET_US`.
+    - **Erratum (2026-11-10):** the two bullets above are wrong. matterjs-server puts the raw Matter epoch value on the wire: matter.js `0.18.0` decodes `epoch-s` and `epoch-us` to Unix time, `convertMatterToWebSocket` subtracts the offset on output (`Converters.ts:466-472`), and the cited lines 116-121 are the inbound branch, which adds it. See [research 05](05-epoch-typed-attribute-wire-representation.md) sections 2 and 7.
   - **Bitmaps**: Packed into an unsigned 32-bit integer (`numberValue >>> 0`) on the wire (`Converters.ts:362-386`) and unpacked into boolean/bit-range flags internally (`Converters.ts:50-108`).
   - **BigInt JSON Serialization**: `toBigIntAwareJson` and `parseBigIntAwareJson` (`packages/ws-client/src/json-utils.ts:28-167`) emit and parse integers exceeding `Number.MAX_SAFE_INTEGER` (15+ digits) as raw unquoted JSON numbers.
 

@@ -1,6 +1,6 @@
 # Verify Epoch-Typed Attribute Values on `/ws` Against matterjs-server and python-matter-server
 
-Status: ready-for-agent
+Status: closed
 Type: research
 Blocked by: none
 
@@ -75,3 +75,14 @@ cargo test -p rs-matter-ws-client --test repo_guardrails
 - [Ticket 27](27-migration-codec-fallback-per-element.md) changes the migration fallback and leaves epoch handling alone; ticket 23 surveys the Legacy Data Store's other encodings.
 
 ## Comments
+
+On 2026-11-10, the research is done: [research 05](../research/05-epoch-typed-attribute-wire-representation.md). Files changed: that note (new) and these Comments, plus this ticket's status line. No source, test, fixture, manifest, ADR, spec, or research 01 change; no git command other than `git archive` (read-only) into `target/agent-26/`.
+
+- **Answer:** matterjs-server (`0bd06f2`, matter.js `0.18.0`) and python-matter-server (`4c820ed`, CHIP SDK `v1.4.2.0`) both put the raw Matter epoch value on `/ws` in every path (node data, `read_attribute`, `attribute_updated`, `subscription_report`, `node_event` data, command results) and expect raw Matter epoch in `write_attribute` and `device_command`. python-matter-server converts nothing; matter.js decodes to Unix time and matterjs-server's `Converters.ts` subtracts the offset outbound and adds it inbound. Both were reproduced with the servers' own code (note sections 2.6 and 3.5).
+- **Parity is broken** for the 13 elements the Cluster Codec Registry types `EpochS` or `EpochUs` (TimeSynchronization `UTCTime`, `LocalTime`, `TimeZone`, `DSTOffset`, and `SetUTCTime`; GroupKeyManagement `GroupKeySetStruct` start times; ElectricalEnergyMeasurement measurement and reset timestamps), live and migrated alike; the other 64 of Matter 1.6.1's 77 epoch-typed elements match only because they are unmodeled. A reference-style `SetUTCTime` gets a success result while the device receives a negative signed TLV integer. Probes: `MatterServer` + `MatterWsClient` + `VirtualFabricNetwork` and the registry, at `542e426` and again at `0cd4a54` with identical output (note section 4).
+- **Also found:** the registry models UnitTesting `epochUs`/`epochS` at `0x0030`/`0x0031`, which the SDK defines as booleans; the SDK's epoch attributes are `0x0020`/`0x0021` (note section 5.2).
+- **Research 01 is wrong:** please correct lines 226-228 of [research 01](../research/01-matterjs-server-websocket-and-http-contract.md); matterjs-server serves raw Matter epoch, and the cited `Converters.ts:116-121, 330-336` are the inbound branch and unrelated struct helpers (note section 7). ADR-0002 line 35 and spec.md lines 13, 41, 175, and 286 inherited the error.
+- **Fix proposal** (note section 8): registry passes epoch values through as raw and rejects negative or out-of-range input; UnitTesting IDs corrected; `contains_epoch_type` removed from migration; TimeSyncManager's TLV unchanged (comments only); ADR-0002 amended and ADR-0003's epoch exception dropped; the `0/56/0` pin in `legacy_octet_string_migration_e2e.rs` and `epoch_s_and_epoch_us_offset_conversions` change, plus a new end-to-end test.
+- **Deviation:** the dispatch limited my writes to the note and these Comments, so the implementing ticket is drafted in note section 8.9 instead of filed. Please file it (next free number 33 at `0cd4a54`); keep it out of the wave of [ticket 29](29-unmodeled-float-attributes-served-as-bit-patterns.md), which may touch the same functions.
+- **Not verified:** no real device ran (the device's rejection of a signed TLV is inferred from SDK `TLVReader::Get(uint64_t &)`); the specification text is quoted through matter.js's model and the SDK's XML; a few history and test-coverage claims about matterjs-server come from a delegated reading and are marked as such in the note.
+- **Verification:** `cargo test -p rs-matter-ws-client --test repo_guardrails` (with `CARGO_TARGET_DIR=target/agent-26/cargo`): 13 passed, including `zero_em_or_en_dashes_across_repository` and `schedule_1_markdown_relative_links_resolve_across_repository`. Probe runs: `epoch_probe_e2e` 4 passed and `epoch_probe_registry` 1 passed in scratch trees at `542e426` and `0cd4a54`; ticket 21's `legacy_octet_string_migration_e2e` passed at `542e426`.
