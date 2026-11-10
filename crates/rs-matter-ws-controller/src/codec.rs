@@ -10,10 +10,7 @@ use thiserror::Error;
 use rs_matter_controller::clusters::EndpointTree;
 use rs_matter_controller::rs_matter::tlv::TlvValue;
 use rs_matter_controller::subscription::OwnedTlv;
-use rs_matter_ws_client::{
-    AttributePath, AttributesData, EndpointParentsData, ServerErrorCode, json_number_from_i128,
-    json_number_from_u128,
-};
+use rs_matter_ws_client::{AttributePath, AttributesData, EndpointParentsData, ServerErrorCode};
 
 use crate::custom_clusters::{
     ClusterFieldSchema, ClusterFieldType, CustomAttributeDef, CustomClusterSchema,
@@ -23,10 +20,16 @@ use crate::custom_clusters::{
     webrtc_transport_requestor_cluster,
 };
 
-/// Difference in seconds between Unix epoch (`1970-01-01T00:00:00Z`) and Matter epoch (`2000-01-01T00:00:00Z`).
+/// Seconds between the Unix epoch (`1970-01-01T00:00:00Z`) and the Matter epoch
+/// (`2000-01-01T00:00:00Z`): add it to a served `epoch-s` value to get Unix time. The
+/// [`ClusterCodecRegistry`] serves and accepts `epoch-s` values as raw Matter epoch and never
+/// applies it.
 pub const MATTER_EPOCH_OFFSET_S: i64 = 946_684_800;
 
-/// Difference in microseconds between Unix epoch (`1970-01-01T00:00:00Z`) and Matter epoch (`2000-01-01T00:00:00Z`).
+/// Microseconds between the Unix epoch (`1970-01-01T00:00:00Z`) and the Matter epoch
+/// (`2000-01-01T00:00:00Z`): add it to a served `epoch-us` value to get Unix time. The
+/// [`ClusterCodecRegistry`] serves and accepts `epoch-us` values as raw Matter epoch and never
+/// applies it.
 pub const MATTER_EPOCH_OFFSET_US: i64 = 946_684_800_000_000;
 
 /// Global Matter attribute ID for `GeneratedCommandList` (`0xFFF8` = `65528`).
@@ -1442,26 +1445,10 @@ fn decode_tlv_with_type(
             TlvValue::Utf8(s) => serde_json::Value::String(BASE64.encode(s.as_bytes())),
             other => decode_tlv_unmodeled(other),
         },
-        ClusterFieldType::EpochS => match tlv {
-            TlvValue::Unsigned(u) => {
-                let unix_s = i128::from(*u) + i128::from(MATTER_EPOCH_OFFSET_S);
-                i128_to_json_value(unix_s)
-            }
-            TlvValue::Signed(i) => {
-                let unix_s = i128::from(*i) + i128::from(MATTER_EPOCH_OFFSET_S);
-                i128_to_json_value(unix_s)
-            }
-            other => decode_tlv_unmodeled(other),
-        },
-        ClusterFieldType::EpochUs => match tlv {
-            TlvValue::Unsigned(u) => {
-                let unix_us = i128::from(*u) + i128::from(MATTER_EPOCH_OFFSET_US);
-                i128_to_json_value(unix_us)
-            }
-            TlvValue::Signed(i) => {
-                let unix_us = i128::from(*i) + i128::from(MATTER_EPOCH_OFFSET_US);
-                i128_to_json_value(unix_us)
-            }
+        // Raw Matter epoch, as matterjs-server and python-matter-server serve it (ADR-0002).
+        ClusterFieldType::EpochS | ClusterFieldType::EpochUs => match tlv {
+            TlvValue::Unsigned(u) => serde_json::Value::Number(serde_json::Number::from(*u)),
+            TlvValue::Signed(i) => serde_json::Value::Number(serde_json::Number::from(*i)),
             other => decode_tlv_unmodeled(other),
         },
         ClusterFieldType::Bitmap32 => {
@@ -1708,39 +1695,23 @@ fn encode_json_with_type(
             let bytes = decode_wire_octet_string(value)?;
             Ok(TlvValue::Octets(bytes))
         }
+        // Raw Matter epoch, sent to the device unchanged as both reference servers send it
+        // (ADR-0002): epoch-s is unsigned 32-bit and epoch-us unsigned 64-bit.
         ClusterFieldType::EpochS => {
-            let unix_s = parse_json_i128(value, field_name)?;
-            let matter_s = unix_s - i128::from(MATTER_EPOCH_OFFSET_S);
-            if matter_s >= 0 {
-                let u = u64::try_from(matter_s).map_err(|_| CodecError::OutOfRange {
-                    field: field_name.to_string(),
-                    details: format!("epoch-s {unix_s} overflows u64"),
-                })?;
-                Ok(TlvValue::Unsigned(u))
-            } else {
-                let i = i64::try_from(matter_s).map_err(|_| CodecError::OutOfRange {
-                    field: field_name.to_string(),
-                    details: format!("epoch-s {unix_s} underflows i64"),
-                })?;
-                Ok(TlvValue::Signed(i))
-            }
+            let u = parse_json_u128(value, field_name)?;
+            let v = u32::try_from(u).map_err(|_| CodecError::OutOfRange {
+                field: field_name.to_string(),
+                details: format!("epoch-s {u} out of u32 range"),
+            })?;
+            Ok(TlvValue::Unsigned(u64::from(v)))
         }
         ClusterFieldType::EpochUs => {
-            let unix_us = parse_json_i128(value, field_name)?;
-            let matter_us = unix_us - i128::from(MATTER_EPOCH_OFFSET_US);
-            if matter_us >= 0 {
-                let u = u64::try_from(matter_us).map_err(|_| CodecError::OutOfRange {
-                    field: field_name.to_string(),
-                    details: format!("epoch-us {unix_us} overflows u64"),
-                })?;
-                Ok(TlvValue::Unsigned(u))
-            } else {
-                let i = i64::try_from(matter_us).map_err(|_| CodecError::OutOfRange {
-                    field: field_name.to_string(),
-                    details: format!("epoch-us {unix_us} underflows i64"),
-                })?;
-                Ok(TlvValue::Signed(i))
-            }
+            let u = parse_json_u128(value, field_name)?;
+            let v = u64::try_from(u).map_err(|_| CodecError::OutOfRange {
+                field: field_name.to_string(),
+                details: format!("epoch-us {u} out of u64 range"),
+            })?;
+            Ok(TlvValue::Unsigned(v))
         }
         ClusterFieldType::Bitmap32 => {
             let bits = parse_json_bitmap32(value, field_name)?;
@@ -2142,21 +2113,6 @@ fn f32_to_json_number(f: f32) -> serde_json::Value {
         .unwrap_or_else(|_| f64::from(f));
     serde_json::Number::from_f64(parsed_f64)
         .map_or(serde_json::Value::Null, serde_json::Value::Number)
-}
-
-fn i128_to_json_value(val: i128) -> serde_json::Value {
-    if let Ok(u) = u64::try_from(val) {
-        return serde_json::Value::Number(serde_json::Number::from(u));
-    }
-    if let Ok(i) = i64::try_from(val) {
-        return serde_json::Value::Number(serde_json::Number::from(i));
-    }
-    if val >= 0
-        && let Ok(v) = json_number_from_u128(val as u128)
-    {
-        return v;
-    }
-    json_number_from_i128(val).unwrap_or(serde_json::Value::Null)
 }
 
 fn json_value_as_u64(val: &serde_json::Value) -> Option<u64> {

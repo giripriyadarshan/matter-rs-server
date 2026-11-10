@@ -1800,8 +1800,9 @@ pub const fn unix_ms_to_matter_epoch_us(ms: i64) -> u64 {
     }
 }
 
-/// Convert Unix epoch milliseconds (`ms`) to Unix epoch microseconds (where `MATTER_EPOCH_OFFSET_US`
-/// represents Matter epoch `0` on the wire before `TlvEpochUs` subtraction).
+/// Convert Unix epoch milliseconds (`ms`) to Unix epoch microseconds, the form matter.js's
+/// `TlvEpochUs` takes (`MATTER_EPOCH_OFFSET_US` is Matter epoch `0`). Neither `/ws` nor a device
+/// uses this form: both use Matter epoch microseconds ([`unix_ms_to_matter_epoch_us`]).
 #[must_use]
 pub const fn unix_ms_to_wire_epoch_us(ms: i64) -> i64 {
     ms.saturating_mul(1000)
@@ -1813,7 +1814,8 @@ pub const fn unix_ms_to_wire_epoch_us(ms: i64) -> i64 {
 pub struct SetUtcTimeRequest {
     /// UTC time in Matter epoch microseconds (since `2000-01-01T00:00:00Z`).
     pub utc_time_matter_us: u64,
-    /// UTC time in Unix epoch microseconds (since `1970-01-01T00:00:00Z`).
+    /// UTC time in Unix epoch microseconds (since `1970-01-01T00:00:00Z`), the form matter.js's
+    /// `TlvEpochUs` takes. `ControllerNodeTimeInvokers` sends [`Self::utc_time_matter_us`] instead.
     pub utc_time: i64,
     /// `TimeSynchronization::GranularityEnum` (`3` = `MillisecondsGranularity`).
     pub granularity: u8,
@@ -1827,7 +1829,9 @@ pub struct SetUtcTimeRequest {
 pub struct TimeZoneEntry {
     /// Standard offset from UTC in seconds.
     pub offset: i32,
-    /// Unix epoch microseconds when this entry takes effect (`MATTER_EPOCH_OFFSET_US` for entry 0).
+    /// Unix epoch microseconds when this entry takes effect (`MATTER_EPOCH_OFFSET_US` for entry 0),
+    /// the form matter.js's `TlvEpochUs` takes. `ControllerNodeTimeInvokers` sends
+    /// [`Self::valid_at_matter_us`] instead.
     #[serde(rename = "validAt", alias = "valid_at")]
     pub valid_at: i64,
     /// Matter epoch microseconds (`0` for entry 0).
@@ -1858,12 +1862,16 @@ pub struct SetTimeZoneResponse {
 pub struct DstOffsetEntry {
     /// DST offset in seconds added on top of the active `TimeZoneEntry::offset`.
     pub offset: i32,
-    /// Unix epoch microseconds when DST starts (`MATTER_EPOCH_OFFSET_US` when already in effect).
+    /// Unix epoch microseconds when DST starts (`MATTER_EPOCH_OFFSET_US` when already in effect),
+    /// the form matter.js's `TlvEpochUs` takes. `ControllerNodeTimeInvokers` sends
+    /// [`Self::valid_starting_matter_us`] instead.
     #[serde(rename = "validStarting", alias = "valid_starting")]
     pub valid_starting: i64,
     /// Matter epoch microseconds when DST starts (`0` when already in effect).
     pub valid_starting_matter_us: u64,
-    /// Unix epoch microseconds when DST ends, or `None` when permanent.
+    /// Unix epoch microseconds when DST ends, or `None` when permanent, the form matter.js's
+    /// `TlvEpochUs` takes. `ControllerNodeTimeInvokers` sends [`Self::valid_until_matter_us`]
+    /// instead.
     #[serde(rename = "validUntil", alias = "valid_until")]
     pub valid_until: Option<i64>,
     /// Matter epoch microseconds when DST ends, or `None` when permanent.

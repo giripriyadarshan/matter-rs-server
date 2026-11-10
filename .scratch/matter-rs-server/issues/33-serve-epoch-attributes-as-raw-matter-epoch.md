@@ -1,6 +1,6 @@
 # Serve and Accept Epoch-Typed Attribute Values as Raw Matter Epoch on `/ws`
 
-Status: ready-for-agent
+Status: closed
 Type: task
 Blocked by: none
 
@@ -112,3 +112,78 @@ cargo test -p rs-matter-ws-client --test repo_guardrails
 - **Not verified by ticket 26:** a real device's rejection of the signed value is inferred from the SDK source, not observed; and the registry still registers 40 standard clusters, not all Matter 1.6 clusters as ADR-0002 says, which this ticket does not change.
 
 ## Comments
+
+On 2026-11-10, `/ws` serves and accepts epoch-s and epoch-us values as raw Matter epoch, as matterjs-server and python-matter-server do, and ADR-0002 and ADR-0003 carry the Chief of Staff's decision. Production code changed only in `rs-matter-ws-controller`. Verified on top of `f070782`, whose code equals `0cd4a54`, with upstream `matter-rs@d7d3ae3`.
+
+- **Files changed**:
+  - `crates/rs-matter-ws-controller/src/codec.rs`: one `EpochS | EpochUs` arm of `decode_tlv_with_type` serves the TLV integer as received; the `EpochS` and `EpochUs` arms of `encode_json_with_type` parse input with `parse_json_u128`, as `UInt32` and `UInt64` do (JSON integers and the BigInt marker string), encode it as `TlvValue::Unsigned`, and reject negative values, epoch-s above `4294967295`, and epoch-us above `18446744073709551615` with `CodecError::OutOfRange`. The doc comments of `MATTER_EPOCH_OFFSET_S` and `MATTER_EPOCH_OFFSET_US` say that they convert a served value to Unix time and that the codec never applies them.
+  - `crates/rs-matter-ws-controller/src/custom_clusters.rs`: `unit_testing_cluster` declares `epochUs` (`EpochUs`) at `0x0020`, `epochS` (`EpochS`) at `0x0021`, and `timedWriteBoolean` and `generalErrorBoolean` (`Bool`) at `0x0030` and `0x0031`, all read-write.
+  - `crates/rs-matter-ws-controller/src/legacy.rs`: `contains_epoch_type`, its condition and comment in `convert_tag_based_json_to_owned_tlv`, and "epoch-typed attributes" in that function's doc comment are gone, so epoch-typed attributes go through `encode_attribute_json_to_tlv` with ticket 27's per-element fallback. A run of the migration test logs no registry warning for `0/56/0`, `0/56/5`, or `0/145/1`.
+  - `crates/rs-matter-ws-controller/src/services.rs`: doc comments only. `unix_ms_to_wire_epoch_us` and the Unix-based fields `utc_time`, `valid_at`, `valid_starting`, and `valid_until` are described as the form matter.js's `TlvEpochUs` takes, which `ControllerNodeTimeInvokers` never sends.
+  - Tests: `crates/matter-rs-server/tests/epoch_wire_parity_e2e.rs` (new), `crates/rs-matter-ws-controller/tests/codec_and_custom_clusters.rs`, and `crates/matter-rs-server/tests/legacy_octet_string_migration_e2e.rs`, as below.
+  - [ADR-0002](../../../docs/adr/0002-websocket-session-multiplexing-adaptive-backpressure-and-cluster-codec-registry.md) and [ADR-0003](../../../docs/adr/0003-config-storage-legacy-python-migration-and-startup-artifact-ingestion.md), as below.
+- **Tests**: every expected epoch value is a committed literal whose comment gives its Python `datetime` expression against 2000-01-01T00:00:00Z or the reference servers' output recorded in [research 05](../research/05-epoch-typed-attribute-wire-representation.md) (`784111777000000`, TLV `0740aaee3f25c90200`, and the `CumulativeEnergyMeasured` data). No test uses `MATTER_EPOCH_OFFSET_*`, the registry, or `services.rs` to compute an expected value.
+  - `epoch_wire_parity_e2e.rs` (`MatterServer` + `MatterWsClient` + `VirtualFabricNetwork`, one commissioned virtual node per test, reports applied with `AttributeCache::apply_attribute_report` on Endpoint 0):
+    - `epoch_values_reported_by_a_commissioned_node_are_served_as_raw_matter_epoch`: `0/56/0`, `0/56/5`, `0/56/6`, `0/56/7`, `0/145/1`, and `0/145/5` with the values of "Acceptance criteria" in `attribute_updated`, `get_node`, `get_nodes`, `start_listening`, and `read_attribute`, and a recorded `CumulativeEnergyMeasured` event served as `{"energyImported": {"energy": 12345678, "startTimestamp": 784111200, "endTimestamp": 784111777}}`.
+    - `raw_subscription_primes_and_reports_epoch_values_as_raw_matter_epoch` (`--disable-auto-subscription`): `subscribe` to `0/56/0` primes `784111777000000`, and the `subscription_report` of a later report carries `784115377000000`.
+    - `raw_matter_epoch_input_reaches_the_node_unchanged_and_negative_input_is_rejected`: `device_command` `SetUTCTime` with `{"UTCTime": 784111777000000, "granularity": 3}`, then `784115377000000`, then `{"utcTime": 784111777000000, "granularity": 3}`, each read back through `read_attribute` `0/56/0`; `{"UTCTime": -1, "granularity": 3}` fails with `InvalidArguments` (`8`) and leaves `0/56/0` at `784111777000000`; `write_attribute` of UnitTesting `epochUs` (`1/4294048773/32`) reads back `784111777000000`, and `-1` fails with `InvalidArguments` and leaves it unchanged.
+  - `codec_and_custom_clusters.rs` (`ClusterCodecRegistry` alone) replaces `epoch_s_and_epoch_us_offset_conversions` with `epoch_s_and_epoch_us_decode_as_raw_matter_epoch` (the six attributes, `KeySetReadResponse` `epochStartTime0`, and the `CumulativeEnergyMeasured` event), `epoch_s_and_epoch_us_encode_raw_matter_epoch_as_unsigned_tlv` (`0/56/0` encodes to `0740aaee3f25c90200`, `setUtcTime` to `Struct([(0, Unsigned(784111777000000)), (1, Unsigned(3))])`, and `keySetWrite` field 3 to `Unsigned(784111777000000)`), `epoch_s_and_epoch_us_reject_values_outside_their_unsigned_range` (`-1` in `setUtcTime` `UTCTime` and at UnitTesting `0x0021`, `4294967296` at `0x0021`, `18446744073709551616` at `0x0020`), and `unit_testing_cluster_models_epoch_and_boolean_attributes_at_their_sdk_ids` (`0x0020` and `0x0021` round-trip `784111777000000` and `784111777` raw; `0x0030` and `0x0031` encode and decode `true`).
+  - `legacy_octet_string_migration_e2e.rs`: migrated `0/56/0` is expected as stored (`UTC_TIME_MATTER_EPOCH_US`), `UTC_TIME_UNIX_US` is gone, and node 6 gains `0/56/5` `[{"0": 3600, "1": 0, "2": "Europe/Berlin"}]` and `0/145/1` `{"0": 12345678, "1": 784111200, "2": 784111777}`, both expected as stored.
+- **Red before the fix**: all new and changed tests were written first and run against the unchanged production code (`818cf8b`, code equal to `0cd4a54`). Each failed for the offset or the UnitTesting IDs; the INFO log lines are cut:
+
+  ```text
+  codec_and_custom_clusters: test result: FAILED. 8 passed; 4 failed
+  ---- epoch_s_and_epoch_us_encode_raw_matter_epoch_as_unsigned_tlv stdout ----
+  assertion `left == right` failed
+    left: "0340cab604246cffff"
+   right: "0740aaee3f25c90200"
+  ---- epoch_s_and_epoch_us_decode_as_raw_matter_epoch stdout ----
+  assertion `left == right` failed: 0/56/0
+    left: Number(1730796577000000)
+   right: Number(784111777000000)
+  ---- unit_testing_cluster_models_epoch_and_boolean_attributes_at_their_sdk_ids stdout ----
+  UnitTesting 0x0030 = true: type mismatch: expected signed integer for `epochUs`, got bool
+  ---- epoch_s_and_epoch_us_reject_values_outside_their_unsigned_range stdout ----
+  setUtcTime UTCTime -1: Ok((0, Some(OwnedTlv([21, 35, 0, 255, 31, 200, 196, 254, 162, 252, 255, 39, 1, 3, 0, 0, 0, 0, 0, 0, 0, 24])), false))
+
+  epoch_wire_parity_e2e: test result: FAILED. 0 passed; 3 failed
+  ---- raw_subscription_primes_and_reports_epoch_values_as_raw_matter_epoch stdout ----
+  assertion `left == right` failed: subscribe priming: {"attributes":{"0/56/0":1730796577000000},"events":[],"subscription_id":1}
+    left: Number(1730796577000000)
+   right: Number(784111777000000)
+  ---- raw_matter_epoch_input_reaches_the_node_unchanged_and_negative_input_is_rejected stdout ----
+  assertion `left == right` failed: read_attribute `0/56/0` after SetUTCTime {"UTCTime":784111777000000,"granularity":3}
+    left: Number(946684800000003)
+   right: Number(784111777000000)
+  ---- epoch_values_reported_by_a_commissioned_node_are_served_as_raw_matter_epoch stdout ----
+  epoch-typed values served on /ws differ from the raw values the node reported:
+  attribute_updated `0/56/0`: served 1730796577000000, expected 784111777000000
+  attribute_updated `0/56/5`: served [{"0":3600,"1":946684800000000,"2":"Europe/Berlin"}], expected [{"0":3600,"1":0,"2":"Europe/Berlin"}]
+  attribute_updated `0/56/6`: served [{"0":3600,"1":946684800000000,"2":1729990800000000}], expected [{"0":3600,"1":0,"2":783306000000000}]
+  attribute_updated `0/56/7`: served 1730800177000000, expected 784115377000000
+  attribute_updated `0/145/1`: served {"0":12345678,"1":1730796000,"2":1730796577}, expected {"0":12345678,"1":784111200,"2":784111777}
+  attribute_updated `0/145/5`: served {"0":1730684800,"1":null}, expected {"0":784000000,"1":null}
+  (get_node, get_nodes, start_listening, and read_attribute: the same six lines each)
+  node_event `CumulativeEnergyMeasured` data: served {"energyImported":{"endTimestamp":1730796577,"energy":12345678,"startTimestamp":1730796000}}, expected {"energyImported":{"endTimestamp":784111777,"energy":12345678,"startTimestamp":784111200}}
+
+  legacy_octet_string_migration_e2e: test result: FAILED. 1 passed; 1 failed
+  migrated attributes served on /ws differ from the expected values:
+  start_listening node 6 `0/56/0`: served Some(Number(1730796577000000)), expected 784111777000000
+  start_listening node 6 `0/56/5`: served Some(Array [Object {"0": Number(3600), "1": Number(946684800000000), "2": String("Europe/Berlin")}]), expected [{"0":3600,"1":0,"2":"Europe/Berlin"}]
+  start_listening node 6 `0/145/1`: served Some(Object {"0": Number(12345678), "1": Number(1730796000), "2": Number(1730796577)}), expected {"0":12345678,"1":784111200,"2":784111777}
+  (read_attribute node 6: the same three lines)
+  ```
+
+- **Verification** (after the fix):
+  - The ticket's commands: `cargo test -p rs-matter-ws-controller` for `codec_and_custom_clusters` (12), `services_thread_testnodes_and_camera` (16, unchanged), `config_legacy_and_loaders` (7), `compat_persisted_formats` (7), and `compat_wire_formats` (9, 1 ignored); `cargo test -p matter-rs-server` for `epoch_wire_parity_e2e` (3), `legacy_octet_string_migration_e2e` (2), `compat_golden_storage_e2e` (2, 1 ignored), and `e2e_matter_server` (12); all passed. `sha256sum -c SHA256SUMS` passes in `fixtures/compat/golden-storage/` and `fixtures/compat/ota/`, and `git status` lists nothing under `fixtures/`. `rustfmt --edition 2024 --check` on the seven files: clean.
+  - The full gate: `cargo test --workspace`: 164 passed, 0 failed, 3 ignored (158 before: one test replaced by four, three new). `cargo clippy --workspace --all-targets -- -D warnings`: clean. `cargo fmt --all -- --check`: clean. `cargo +1.92 check --workspace --all-targets --locked`: clean.
+- **Deviations**:
+  - **ADR amendments written here**, at the Chief of Staff's request, although "File ownership" left them to the Chief of Staff. ADR-0002 gains `## Amendment (2026-11-10): Epoch-Typed Values Travel as Raw Matter Epoch` (Decision, Rationale, Enforcement, Consequences, with the 13 elements, the 946684800 s move, the unchanged schema version 14, and research 01's erratum); Guardrail 4's first scalar bullet states the raw rule and points to it; and Guardrail 1's pointer names "the 2026-11-10 credential readiness amendment", because the ADR now has two amendments of that date. ADR-0003's 2026-11-10 migration amendment is revised in place, as ticket 27 revised it: its title loses "Except Epoch-Typed Ones", its introduction records ticket 33 with the date, the epoch exception leaves the Decision and the Rationale, the Enforcement pins `0/56/0`, `0/56/5`, and `0/145/1` as served as stored, and the Consequences say why stores migrated before this ticket need no new migration.
+  - **Three edits outside the listed line ranges**: `codec.rs` loses the private helper `i128_to_json_value` and the imports `json_number_from_i128` and `json_number_from_u128`, which only the old epoch arms used (dead code fails `-D warnings`); `codec_and_custom_clusters.rs` drops the now unused `MATTER_EPOCH_OFFSET_S` and `MATTER_EPOCH_OFFSET_US` imports; and node 6 of the migration test lists `145` in `0/29/1`, so its ServerList names the cluster of the new `0/145/1`, as every other attribute of that node file does.
+  - **Two additions to the e2e criteria**: the `write_attribute` checks of UnitTesting `epochUs` pin the `write_attribute` half of the encode rule end to end; and a `SetUTCTime` of `784115377000000` runs before the `utcTime` request, because the virtual node keeps the last stored `UTCTime`, so a second request with the same value could not show its own effect.
+- **Not changed**: no fixture ([ticket 32](32-real-format-python-matter-server-fixture-set.md)'s set has not landed, so there is no `expected/pending.json` entry for `0/56/0`); `spec.md`, the research notes, the map, `AGENTS.md`, and the wiki.
+- **Open questions**:
+  - [spec.md](../spec.md) lines 13, 41, 175, and 286 still describe the offset conversion, and `AGENTS.md` still lists `MATTER_EPOCH_OFFSET_S` among ADR-0002's registry topics (the constant stays, but the codec no longer applies it).
+  - The release notes must say that the 13 elements move by 946684800 s (946684800000000 us) on `/ws`.
+  - ADR-0002 Guardrail 4 still says "all Matter 1.6 standard clusters" while the registry registers 40 (research 05 section 5.1); this ticket does not change that.
+  - A CHIP SDK device's rejection of the old signed TLV is still inferred from SDK source, not observed.

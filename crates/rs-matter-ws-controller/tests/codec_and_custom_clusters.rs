@@ -11,10 +11,9 @@ use rs_matter_controller::rs_matter::tlv::TlvValue;
 use rs_matter_controller::store::{DeviceTypeEntry, EndpointDescriptorRecord};
 use rs_matter_ws_controller::codec::{
     ClusterCodecRegistry, ClusterCodecRegistrySnapshot, CodecError, FIELD_NAME_OVERRIDES,
-    GLOBAL_ATTR_CLUSTER_REVISION, GLOBAL_ATTR_FEATURE_MAP, MATTER_EPOCH_OFFSET_S,
-    MATTER_EPOCH_OFFSET_US, canonical_key, compute_endpoint_parents, determine_matter_version,
-    expand_wildcard_attribute_path, expand_wildcard_attribute_paths, get_date_as_string,
-    is_bridge_node, matter_name_to_property_field, matter_name_to_wire_field,
+    GLOBAL_ATTR_CLUSTER_REVISION, GLOBAL_ATTR_FEATURE_MAP, canonical_key, compute_endpoint_parents,
+    determine_matter_version, expand_wildcard_attribute_path, expand_wildcard_attribute_paths,
+    get_date_as_string, is_bridge_node, matter_name_to_property_field, matter_name_to_wire_field,
 };
 use rs_matter_ws_controller::custom_clusters::{
     AQARA_AMBIENT_SENSING_CONFIGURATION_CLUSTER_ID, AQARA_CUSTOM_CLUSTER_ID,
@@ -369,57 +368,305 @@ fn name_based_command_and_event_conversion_with_field_name_overrides() {
     assert_eq!(target["activityState"], json!(1));
 }
 
+// Matter `epoch-us` and `epoch-s` values count microseconds and seconds since 2000-01-01T00:00:00Z
+// (Matter Core sections 7.19.2.3 and 7.19.2.4). matterjs-server and python-matter-server serve and
+// accept them on `/ws` exactly as a device reports them (research 05,
+// `.scratch/matter-rs-server/research/05-epoch-typed-attribute-wire-representation.md`). Each
+// expected value below is a literal checked with Python 3 `datetime` against the Matter epoch, or
+// the reference servers' own output that research 05 recorded.
+
+/// 2024-11-05T08:49:37Z as epoch-us, which both reference servers serve unchanged for `0/56/0` and
+/// send unchanged in `SetUTCTime` (research 05 sections 2.6 and 3.5).
+/// Python: (datetime(2024, 11, 5, 8, 49, 37, tzinfo=timezone.utc)
+///     - datetime(2000, 1, 1, tzinfo=timezone.utc)) // timedelta(microseconds=1) == 784111777000000
+const UTC_TIME_US: u64 = 784_111_777_000_000;
+
+/// TLV of [`UTC_TIME_US`] as both reference servers encode it, an anonymous 8-byte unsigned integer
+/// (research 05 sections 2.6 and 3.5).
+/// Python: (bytes([0x07]) + (784111777000000).to_bytes(8, "little")).hex() == "0740aaee3f25c90200"
+const UTC_TIME_US_TLV_HEX: &str = "0740aaee3f25c90200";
+
+/// 2024-11-05T08:49:37Z as epoch-s, the `EndTimestamp` both reference servers serve unchanged in
+/// `CumulativeEnergyMeasured` (research 05 sections 2.6 and 3.5).
+/// Python: (datetime(2024, 11, 5, 8, 49, 37, tzinfo=timezone.utc)
+///     - datetime(2000, 1, 1, tzinfo=timezone.utc)) // timedelta(seconds=1) == 784111777
+const UTC_TIME_S: u64 = 784_111_777;
+
+/// 2024-11-05T08:40:00Z as epoch-s, the `StartTimestamp` both reference servers serve unchanged in
+/// `CumulativeEnergyMeasured` (research 05 sections 2.6 and 3.5).
+/// Python: (datetime(2024, 11, 5, 8, 40, tzinfo=timezone.utc)
+///     - datetime(2000, 1, 1, tzinfo=timezone.utc)) // timedelta(seconds=1) == 784111200
+const ENERGY_START_S: u64 = 784_111_200;
+
+/// `0/56/7` (`LocalTime`, epoch-us) at [`UTC_TIME_US`] in Europe/Berlin (UTC+1): 09:49:37.
+/// Python: (datetime(2024, 11, 5, 9, 49, 37, tzinfo=timezone.utc)
+///     - datetime(2000, 1, 1, tzinfo=timezone.utc)) // timedelta(microseconds=1) == 784115377000000
+const LOCAL_TIME_US: u64 = 784_115_377_000_000;
+
+/// `DSTOffsetStruct.ValidUntil` (epoch-us): 2024-10-27T01:00:00Z, the end of Central European
+/// Summer Time in 2024.
+/// Python: (datetime(2024, 10, 27, 1, 0, tzinfo=timezone.utc)
+///     - datetime(2000, 1, 1, tzinfo=timezone.utc)) // timedelta(microseconds=1) == 783306000000000
+const DST_VALID_UNTIL_US: u64 = 783_306_000_000_000;
+
+/// `CumulativeEnergyResetStruct.ImportedResetTimestamp` (epoch-s): 2024-11-04T01:46:40Z.
+/// Python: (datetime(2024, 11, 4, 1, 46, 40, tzinfo=timezone.utc)
+///     - datetime(2000, 1, 1, tzinfo=timezone.utc)) // timedelta(seconds=1) == 784000000
+const IMPORTED_RESET_S: u64 = 784_000_000;
+
+/// `EnergyMeasurementStruct` of 12345678 mWh between [`ENERGY_START_S`] and [`UTC_TIME_S`].
+fn energy_measurement_tlv() -> TlvValue {
+    TlvValue::Struct(vec![
+        (0, TlvValue::Signed(12_345_678)),
+        (1, TlvValue::Unsigned(ENERGY_START_S)),
+        (2, TlvValue::Unsigned(UTC_TIME_S)),
+    ])
+}
+
 #[test]
-fn epoch_s_and_epoch_us_offset_conversions() {
+fn epoch_s_and_epoch_us_decode_as_raw_matter_epoch() {
     let registry = ClusterCodecRegistry::new();
-    assert_eq!(MATTER_EPOCH_OFFSET_S, 946_684_800);
-    assert_eq!(MATTER_EPOCH_OFFSET_US, 946_684_800_000_000);
 
-    // 1. EpochS on UnitTestingCluster attribute 0x0031
-    let matter_s = 100_000_000u64;
-    let unix_s = i64::try_from(matter_s).unwrap() + MATTER_EPOCH_OFFSET_S;
-    let decoded_s = registry.decode_attribute_tlv_to_json(
-        UNIT_TESTING_CLUSTER_ID,
-        0x0031,
-        &TlvValue::Unsigned(matter_s),
-    );
-    assert_eq!(decoded_s, json!(unix_s));
+    // `(cluster, attribute, TLV a device reports, tag-based JSON both reference servers serve)`.
+    let attributes = [
+        (
+            0x0038,
+            0x0000,
+            TlvValue::Unsigned(UTC_TIME_US),
+            json!(UTC_TIME_US),
+        ),
+        (
+            0x0038,
+            0x0005,
+            TlvValue::List(vec![(
+                None,
+                TlvValue::Struct(vec![
+                    (0, TlvValue::Signed(3600)),
+                    (1, TlvValue::Unsigned(0)),
+                    (2, TlvValue::Utf8("Europe/Berlin".to_string())),
+                ]),
+            )]),
+            json!([{"0": 3600, "1": 0, "2": "Europe/Berlin"}]),
+        ),
+        (
+            0x0038,
+            0x0006,
+            TlvValue::List(vec![(
+                None,
+                TlvValue::Struct(vec![
+                    (0, TlvValue::Signed(3600)),
+                    (1, TlvValue::Unsigned(0)),
+                    (2, TlvValue::Unsigned(DST_VALID_UNTIL_US)),
+                ]),
+            )]),
+            json!([{"0": 3600, "1": 0, "2": DST_VALID_UNTIL_US}]),
+        ),
+        (
+            0x0038,
+            0x0007,
+            TlvValue::Unsigned(LOCAL_TIME_US),
+            json!(LOCAL_TIME_US),
+        ),
+        (
+            0x0091,
+            0x0001,
+            energy_measurement_tlv(),
+            json!({"0": 12_345_678, "1": ENERGY_START_S, "2": UTC_TIME_S}),
+        ),
+        (
+            0x0091,
+            0x0005,
+            TlvValue::Struct(vec![
+                (0, TlvValue::Unsigned(IMPORTED_RESET_S)),
+                (1, TlvValue::Null),
+            ]),
+            json!({"0": IMPORTED_RESET_S, "1": null}),
+        ),
+    ];
+    for (cluster_id, attr_id, reported, served) in attributes {
+        assert_eq!(
+            registry.decode_attribute_tlv_to_json(cluster_id, attr_id, &reported),
+            served,
+            "0/{cluster_id}/{attr_id}"
+        );
+    }
 
-    let reencoded_s = registry
-        .encode_attribute_json_to_tlv(UNIT_TESTING_CLUSTER_ID, 0x0031, &decoded_s)
-        .unwrap();
+    // GroupKeyManagement (`0x003F`) `KeySetReadResponse` (`0x02`); a device answers the epoch keys
+    // with null.
+    let key_set_read_response = TlvValue::Struct(vec![(
+        0,
+        TlvValue::Struct(vec![
+            (0, TlvValue::Unsigned(42)),
+            (1, TlvValue::Unsigned(0)),
+            (2, TlvValue::Null),
+            (3, TlvValue::Unsigned(UTC_TIME_US)),
+            (4, TlvValue::Null),
+            (5, TlvValue::Null),
+            (6, TlvValue::Null),
+            (7, TlvValue::Null),
+        ]),
+    )]);
+    let decoded = registry.decode_command_tlv_to_json(0x003F, 0x02, &key_set_read_response);
     assert_eq!(
-        reencoded_s.decode_tlv_value().unwrap(),
-        TlvValue::Unsigned(matter_s)
+        decoded["groupKeySet"]["epochStartTime0"],
+        json!(UTC_TIME_US),
+        "{decoded}"
     );
 
-    // 2. EpochUs on TimeSynchronization UtcTime (56 / 0) and setUtcTime command
-    let matter_us = 800_000_000_000_000u64;
-    let unix_us = i64::try_from(matter_us).unwrap() + MATTER_EPOCH_OFFSET_US;
-    let decoded_us = registry.decode_attribute_tlv_to_json(56, 0, &TlvValue::Unsigned(matter_us));
-    assert_eq!(decoded_us, json!(unix_us));
+    // ElectricalEnergyMeasurement (`0x0091`) event `CumulativeEnergyMeasured` (`0x00`), as
+    // matterjs-server serves its data (research 05 section 2.6).
+    let event = registry.decode_event_tlv_to_json(
+        0x0091,
+        0x00,
+        &TlvValue::Struct(vec![(0, energy_measurement_tlv())]),
+    );
+    assert_eq!(
+        event,
+        json!({
+            "energyImported": {
+                "energy": 12_345_678,
+                "startTimestamp": ENERGY_START_S,
+                "endTimestamp": UTC_TIME_S
+            }
+        })
+    );
+}
 
-    let (cmd_id, cmd_tlv, timed) = registry
+#[test]
+fn epoch_s_and_epoch_us_encode_raw_matter_epoch_as_unsigned_tlv() {
+    let registry = ClusterCodecRegistry::new();
+
+    let utc_time = registry
+        .encode_attribute_json_to_tlv(0x0038, 0x0000, &json!(UTC_TIME_US))
+        .unwrap();
+    assert_eq!(hex::encode(utc_time.as_bytes()), UTC_TIME_US_TLV_HEX);
+
+    let (command_id, request, timed) = registry
         .encode_command_request(
-            56,
+            0x0038,
             "setUtcTime",
+            &json!({"UTCTime": UTC_TIME_US, "granularity": 3}),
+        )
+        .unwrap();
+    assert_eq!((command_id, timed), (0x00, false));
+    assert_eq!(
+        request.unwrap().decode_tlv_value().unwrap(),
+        TlvValue::Struct(vec![
+            (0, TlvValue::Unsigned(UTC_TIME_US)),
+            (1, TlvValue::Unsigned(3)),
+        ])
+    );
+
+    // Group key set 42 with a dummy 16-byte epoch key.
+    let (_, request, _) = registry
+        .encode_command_request(
+            0x003F,
+            "keySetWrite",
             &json!({
-                "UTCTime": unix_us,
-                "granularity": 3,
-                "timeSource": 1
+                "groupKeySet": {
+                    "groupKeySetID": 42,
+                    "groupKeySecurityPolicy": 0,
+                    "epochKey0": "hex:d0d1d2d3d4d5d6d7d8d9dadbdcdddedf",
+                    "epochStartTime0": UTC_TIME_US,
+                    "epochKey1": null,
+                    "epochStartTime1": null,
+                    "epochKey2": null,
+                    "epochStartTime2": null
+                }
             }),
         )
         .unwrap();
-    assert_eq!(cmd_id, 0);
-    assert!(!timed);
     assert_eq!(
-        cmd_tlv.unwrap().decode_tlv_value().unwrap(),
-        TlvValue::Struct(vec![
-            (0, TlvValue::Unsigned(matter_us)),
-            (1, TlvValue::Unsigned(3)),
-            (2, TlvValue::Unsigned(1)),
-        ])
+        request.unwrap().decode_tlv_value().unwrap(),
+        TlvValue::Struct(vec![(
+            0,
+            TlvValue::Struct(vec![
+                (0, TlvValue::Unsigned(42)),
+                (1, TlvValue::Unsigned(0)),
+                (
+                    2,
+                    TlvValue::Octets(hex::decode("d0d1d2d3d4d5d6d7d8d9dadbdcdddedf").unwrap()),
+                ),
+                (3, TlvValue::Unsigned(UTC_TIME_US)),
+                (4, TlvValue::Null),
+                (5, TlvValue::Null),
+                (6, TlvValue::Null),
+                (7, TlvValue::Null),
+            ]),
+        )])
     );
+}
+
+#[test]
+fn epoch_s_and_epoch_us_reject_values_outside_their_unsigned_range() {
+    let registry = ClusterCodecRegistry::new();
+
+    let negative_epoch_us = registry.encode_command_request(
+        0x0038,
+        "setUtcTime",
+        &json!({"UTCTime": -1, "granularity": 3}),
+    );
+    assert!(
+        matches!(negative_epoch_us, Err(CodecError::OutOfRange { .. })),
+        "setUtcTime UTCTime -1: {negative_epoch_us:?}"
+    );
+
+    // UnitTesting `epoch_s` (`0x0021`) is unsigned 32-bit and `epoch_us` (`0x0020`) unsigned
+    // 64-bit. Python: 2**32 == 4294967296 and 2**64 == 18446744073709551616.
+    for (attr_id, value) in [
+        (0x0021, json!(-1)),
+        (0x0021, json!(4_294_967_296_u64)),
+        (
+            0x0020,
+            serde_json::from_str::<serde_json::Value>("18446744073709551616").unwrap(),
+        ),
+    ] {
+        let result =
+            registry.encode_attribute_json_to_tlv(UNIT_TESTING_CLUSTER_ID, attr_id, &value);
+        assert!(
+            matches!(result, Err(CodecError::OutOfRange { .. })),
+            "UnitTesting {attr_id:#06x} = {value}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn unit_testing_cluster_models_epoch_and_boolean_attributes_at_their_sdk_ids() {
+    // CHIP SDK `src/app/zap-templates/zcl/data-model/chip/test-cluster.xml`
+    // (`project-chip/connectedhomeip@06523c2`, lines 180-181 and 194-199): `epoch_us` `0x0020`,
+    // `epoch_s` `0x0021`, `timed_write_boolean` `0x0030`, and `general_error_boolean` `0x0031`.
+    let registry = ClusterCodecRegistry::new();
+
+    for (attr_id, value) in [(0x0020, UTC_TIME_US), (0x0021, UTC_TIME_S)] {
+        let encoded = registry
+            .encode_attribute_json_to_tlv(UNIT_TESTING_CLUSTER_ID, attr_id, &json!(value))
+            .unwrap();
+        assert_eq!(
+            encoded.decode_tlv_value().unwrap(),
+            TlvValue::Unsigned(value)
+        );
+        assert_eq!(
+            registry
+                .decode_attribute_owned_tlv_to_json(UNIT_TESTING_CLUSTER_ID, attr_id, &encoded)
+                .unwrap(),
+            json!(value)
+        );
+    }
+
+    for attr_id in [0x0030, 0x0031] {
+        let encoded = registry
+            .encode_attribute_json_to_tlv(UNIT_TESTING_CLUSTER_ID, attr_id, &json!(true))
+            .unwrap_or_else(|err| panic!("UnitTesting {attr_id:#06x} = true: {err}"));
+        assert_eq!(encoded.decode_tlv_value().unwrap(), TlvValue::Bool(true));
+        assert_eq!(
+            registry.decode_attribute_tlv_to_json(
+                UNIT_TESTING_CLUSTER_ID,
+                attr_id,
+                &TlvValue::Bool(true)
+            ),
+            json!(true)
+        );
+    }
 }
 
 #[test]

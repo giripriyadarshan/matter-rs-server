@@ -81,17 +81,42 @@ const EXTENDED_PAN_ID: u64 = 16_045_481_867_444_538_110;
 /// `1/1026/1` (`TemperatureMeasurement.MinMeasuredValue`, -40.00 degrees Celsius).
 const MIN_MEASURED_VALUE: i64 = -4000;
 
-/// `0/56/0` (`TimeSynchronization.UTCTime`) as python-matter-server stores it: the raw TLV value
-/// in Matter epoch microseconds, here 2024-11-05T08:49:37Z.
+/// `0/56/0` (`TimeSynchronization.UTCTime`) as python-matter-server stores and serves it: the raw
+/// TLV value in Matter epoch microseconds, here 2024-11-05T08:49:37Z (research 04 F4, research 05
+/// section 3).
 /// Python: (datetime(2024, 11, 5, 8, 49, 37, tzinfo=timezone.utc)
 ///     - datetime(2000, 1, 1, tzinfo=timezone.utc)) // timedelta(microseconds=1) == 784111777000000
 const UTC_TIME_MATTER_EPOCH_US: u64 = 784_111_777_000_000;
 
-/// [`UTC_TIME_MATTER_EPOCH_US`] as `/ws` serves an epoch-us value: Unix epoch microseconds
-/// (ADR-0002), the same as for a live report of that raw value.
-/// Python: int(datetime(2024, 11, 5, 8, 49, 37, tzinfo=timezone.utc).timestamp()) * 10**6
-///     == 784111777000000 + 946684800000000 == 1730796577000000
-const UTC_TIME_UNIX_US: u64 = 1_730_796_577_000_000;
+/// `0/145/1` field `1` (`ElectricalEnergyMeasurement.CumulativeEnergyImported.StartTimestamp`, an
+/// epoch-s field) as python-matter-server stores it: Matter epoch seconds, here
+/// 2024-11-05T08:40:00Z.
+/// Python: (datetime(2024, 11, 5, 8, 40, tzinfo=timezone.utc)
+///     - datetime(2000, 1, 1, tzinfo=timezone.utc)) // timedelta(seconds=1) == 784111200
+const ENERGY_START_MATTER_EPOCH_S: u64 = 784_111_200;
+
+/// `0/145/1` field `2` (`EndTimestamp`, epoch-s) as python-matter-server stores it, here
+/// 2024-11-05T08:49:37Z.
+/// Python: (datetime(2024, 11, 5, 8, 49, 37, tzinfo=timezone.utc)
+///     - datetime(2000, 1, 1, tzinfo=timezone.utc)) // timedelta(seconds=1) == 784111777
+const ENERGY_END_MATTER_EPOCH_S: u64 = 784_111_777;
+
+/// `0/56/5` (`TimeSynchronization.TimeZone`) as python-matter-server stores it: Europe/Berlin at
+/// UTC+1 (`Offset` 3600 s), valid from Matter epoch `0` (`ValidAt`, an epoch-us field).
+fn time_zone_list() -> serde_json::Value {
+    json!([{"0": 3600, "1": 0, "2": "Europe/Berlin"}])
+}
+
+/// `0/145/1` (`ElectricalEnergyMeasurement.CumulativeEnergyImported`) as python-matter-server
+/// stores it: 12345678 mWh imported from [`ENERGY_START_MATTER_EPOCH_S`] to
+/// [`ENERGY_END_MATTER_EPOCH_S`].
+fn cumulative_energy_imported() -> serde_json::Value {
+    json!({
+        "0": 12_345_678,
+        "1": ENERGY_START_MATTER_EPOCH_S,
+        "2": ENERGY_END_MATTER_EPOCH_S
+    })
+}
 
 /// `0/31/0` (`AccessControl.ACL`) with another Fabric's entry that holds only its FabricIndex, as
 /// an unfiltered read returns it (python-matter-server interviews with `fabric_filtered=False`).
@@ -163,7 +188,7 @@ fn python_node_file() -> serde_json::Value {
                 "is_bridge": false,
                 "attributes": {
                     "0/29/0": [{"0": 22, "1": 1}],
-                    "0/29/1": [29, 40, 53, 56, 62],
+                    "0/29/1": [29, 40, 53, 56, 62, 145],
                     "0/29/2": [],
                     "0/29/3": [1],
                     "0/40/1": "Golden Vendor",
@@ -173,6 +198,7 @@ fn python_node_file() -> serde_json::Value {
                     "0/53/4": EXTENDED_PAN_ID,
                     "0/53/5": MESH_LOCAL_PREFIX_B64,
                     "0/56/0": UTC_TIME_MATTER_EPOCH_US,
+                    "0/56/5": time_zone_list(),
                     "0/62/1": [{
                         "1": ROOT_PUBLIC_KEY_B64,
                         "2": 65521,
@@ -182,6 +208,7 @@ fn python_node_file() -> serde_json::Value {
                         "254": 1
                     }],
                     "0/62/5": 1,
+                    "0/145/1": cumulative_energy_imported(),
                     "1/29/0": [{"0": 770, "1": 2}],
                     "1/29/1": [29, 1026],
                     "1/29/2": [],
@@ -337,8 +364,11 @@ async fn legacy_data_store_migration_serves_base64_octet_strings_without_double_
         (6, "0/53/4".into(), json!(EXTENDED_PAN_ID)),
         (6, "1/1026/1".into(), json!(MIN_MEASURED_VALUE)),
         (5, "0/49/7".into(), serde_json::Value::Null),
-        // Unchanged: a raw Matter epoch timestamp is served as Unix time, as a live report is.
-        (6, "0/56/0".into(), json!(UTC_TIME_UNIX_US)),
+        // Raw Matter epoch values (epoch-us in `0/56/0` and `0/56/5`, epoch-s in `0/145/1`) are
+        // served as stored, as python-matter-server serves them and as a live report is.
+        (6, "0/56/0".into(), json!(UTC_TIME_MATTER_EPOCH_US)),
+        (6, "0/56/5".into(), time_zone_list()),
+        (6, "0/145/1".into(), cumulative_energy_imported()),
         // A modeled value the registry rejects is still migrated and served as stored.
         (5, "0/31/0".into(), acl_with_other_fabric_entry()),
     ];

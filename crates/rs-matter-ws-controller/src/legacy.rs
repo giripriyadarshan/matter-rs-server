@@ -2378,9 +2378,9 @@ fn is_skipped_legacy_attribute_marker(val: &serde_json::Value) -> bool {
 /// Descriptor lists keep their dedicated conversion. An attribute that `registry` models is
 /// converted by [`ClusterCodecRegistry::encode_attribute_json_to_tlv`], so its base64 octet strings
 /// become bytes. If the registry rejects a list attribute, each element is converted on its own:
-/// through the registry when it accepts the element, schema-less otherwise. Unmodeled attributes,
-/// epoch-typed attributes, and other rejected values keep the schema-less conversion, which passes
-/// strings through as UTF-8. `node_id` and `endpoint_id` only name the value in rejection warnings.
+/// through the registry when it accepts the element, schema-less otherwise. Unmodeled attributes
+/// and other rejected values keep the schema-less conversion, which passes strings through as
+/// UTF-8. `node_id` and `endpoint_id` only name the value in rejection warnings.
 pub fn convert_tag_based_json_to_owned_tlv(
     registry: &ClusterCodecRegistry,
     node_id: u64,
@@ -2419,11 +2419,7 @@ pub fn convert_tag_based_json_to_owned_tlv(
         }
     }
 
-    // The registry reads epoch-s and epoch-us JSON as Unix time, but the Legacy Data Store holds
-    // the raw Matter epoch values a device reports, which the schema-less conversion keeps as is.
-    if let Some(attr_def) = registry.attribute(cluster_id, attr_id)
-        && !contains_epoch_type(&attr_def.field_type)
-    {
+    if let Some(attr_def) = registry.attribute(cluster_id, attr_id) {
         match registry.encode_attribute_json_to_tlv(cluster_id, attr_id, val) {
             Ok(tlv) => return Some(tlv),
             Err(err) => {
@@ -2509,19 +2505,6 @@ fn encode_list_element_with_registry(
     Err(CodecError::TlvDecode(
         "the registry did not encode a one-element list".to_string(),
     ))
-}
-
-fn contains_epoch_type(field_type: &ClusterFieldType) -> bool {
-    match field_type {
-        ClusterFieldType::EpochS | ClusterFieldType::EpochUs => true,
-        ClusterFieldType::Nullable(inner) | ClusterFieldType::Array(inner) => {
-            contains_epoch_type(inner)
-        }
-        ClusterFieldType::Struct(fields) => fields
-            .iter()
-            .any(|field| contains_epoch_type(&field.field_type)),
-        _ => false,
-    }
 }
 
 /// Schema-less conversion: a BigInt marker string becomes an unsigned integer, `"hex:<hex>"`

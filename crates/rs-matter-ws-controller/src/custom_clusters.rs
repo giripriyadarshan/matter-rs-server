@@ -1234,14 +1234,16 @@ pub fn unit_testing_cluster() -> CustomClusterSchema {
         CustomAttributeDef::read_write(0x0018, "floatDouble", ClusterFieldType::Float64),
         CustomAttributeDef::read_write(0x0019, "octetString", ClusterFieldType::OctetString),
         CustomAttributeDef::read_write(0x001f, "charString", ClusterFieldType::Utf8String),
+        CustomAttributeDef::read_write(0x0020, "epochUs", ClusterFieldType::EpochUs),
+        CustomAttributeDef::read_write(0x0021, "epochS", ClusterFieldType::EpochS),
         CustomAttributeDef::read_write(0x0025, "structAttr", simple_struct.clone()),
         CustomAttributeDef::read_write(
             0x002a,
             "listLongOctetString",
             ClusterFieldType::array(ClusterFieldType::OctetString),
         ),
-        CustomAttributeDef::read_write(0x0030, "epochUs", ClusterFieldType::EpochUs),
-        CustomAttributeDef::read_write(0x0031, "epochS", ClusterFieldType::EpochS),
+        CustomAttributeDef::read_write(0x0030, "timedWriteBoolean", ClusterFieldType::Bool),
+        CustomAttributeDef::read_write(0x0031, "generalErrorBoolean", ClusterFieldType::Bool),
         CustomAttributeDef::read_write(
             0x4005,
             "nullableFloatSingle",
