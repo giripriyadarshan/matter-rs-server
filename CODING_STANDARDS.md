@@ -119,7 +119,7 @@ Expose deterministic, non-mutating point-in-time diagnostic snapshots across all
 - **Known Answers from Independent Sources**:
   - Every test that asserts a persisted format, wire format, encoding, digest, or key derivation must take its expected values from committed literals or committed fixture bytes, never computing them with the code under test at test time.
   - Check every committed value that encodes a format, encoding, digest, or key derivation once against an independent source (a published specification or RFC example, or an independent tool such as Python, `sha256sum`, or `openssl`), and record the derivation in a comment next to the value or in the fixture set's `README.md`. Until then, a value the code under test produced proves only self-consistency.
-  - The rule dates from 2026-11-10, when the independent known-answer tests added in Phase 1 of the shared dependency major upgrades surfaced production defects (tracked as `matter-rs-server` tickets 18 through 23) that the 81 existing self-consistent tests had missed.
+  - The rule dates from 2026-11-10, when the independent known-answer tests added in Phase 1 of the shared dependency major upgrades surfaced production defects and a real-data validation gap (tracked as `matter-rs-server` tickets 18 through 24) that the 81 existing self-consistent tests had missed.
 
 ## 6. Toolchain, Edition 2024, and MSRV
 

@@ -1,6 +1,6 @@
 # Decide What Server Info Credential Readiness Means When Sealed Credentials Cannot Be Unsealed
 
-Status: needs-triage
+Status: ready-for-agent
 Type: task
 Blocked by: none
 
@@ -79,3 +79,5 @@ cargo test -p matter-rs-server --test compat_golden_storage_e2e
 - Commissioning that provisions credentials needs a device that is not yet on the network. The table above used a virtual device reachable over IP, so `AlreadyOnNetwork` still succeeded there.
 
 ## Comments
+
+On 2026-11-10, the Chief of Staff triaged this ticket and chose **option 2 (validate on load and on change)**, so the flags mean "usable" and the wire format is unchanged. Answers to the open questions: (1) commissioning with the default credentials distinguishes "not configured" (keep returning `NetworkCredentials::AlreadyOnNetwork`) from "configured but unreadable" (fail with a typed error that names `seal-master.key`, like the named-profile path), and never silently proceeds without provisioning; (2) the startup Thread bootstrap logs an unreadable dataset once at error level, naming `seal-master.key`, and skips the bootstrap without failing startup; (3) no key check value, because a new persisted field is a storage format change outside this ticket. Rejected: option 1 keeps the misleading flags, option 3 decrypts on a hot path, option 4 takes the whole Matter Server down over an auxiliary feature, and option 5 changes the wire contract. Ownership for option 2: `crates/rs-matter-ws-controller/src/config.rs` (load and change validation, usable flags), `crates/rs-matter-ws-controller/src/handler.rs` (only `resolve_commission_network_credentials`, the startup Thread bootstrap near line 1674, and the `server_info_updated` broadcast on a usability change), `docs/adr/0002-websocket-session-multiplexing-adaptive-backpressure-and-cluster-codec-registry.md` (flag semantics), and one new test file. Correcting the upgrade spec's Testing Decisions bullet is left to the Chief of Staff.

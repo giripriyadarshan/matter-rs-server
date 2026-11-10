@@ -25,7 +25,7 @@ Move the shared crates in lockstep with upstream per ID 7 (`base64` 0.23, `sha2`
 
 ID 8's definition of done:
 
-- [ ] `cargo update --dry-run --verbose` lists none of the 10 crates as behind latest, except entries in an exceptions table in the Schedule 5 drift log of [Toolchain, Edition, and MSRV](../../wiki/toolchain-and-edition.md), each naming the newest dependent crate whose latest release still requires the older line.
+- [ ] None of the 10 crates resolves behind its latest release anywhere in the graph, checked per crate with `cargo tree -i <crate> --depth 0` (or the `cargo metadata` resolve) against the latest release on crates.io, except entries in an exceptions table in the Schedule 5 drift log of [Toolchain, Edition, and MSRV](../../wiki/toolchain-and-edition.md), each naming the newest dependent crate whose latest release still requires the older line. On 2026-11-10 the wiki ingest found that `cargo update --dry-run --verbose` alone names only the 5 crates that are still direct dependencies after ticket 01, so it cannot see the 5 crypto crates that became transitive (Chief of Staff correction, 2026-11-10).
 - [ ] No shared crate appears in two semver-incompatible lines because of this workspace.
 - [ ] `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all -- --check`, and `cargo +1.92 check --workspace --all-targets --locked` all pass.
 - [ ] Every Phase 1 fixture passes unchanged, and no file under `fixtures/compat/` changes.

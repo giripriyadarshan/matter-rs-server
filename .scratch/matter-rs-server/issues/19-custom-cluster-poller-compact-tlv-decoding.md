@@ -1,6 +1,6 @@
 # Decode Compact Matter TLV in the Custom Cluster Poller
 
-Status: needs-triage
+Status: needs-info
 Type: task
 Blocked by: none
 
@@ -137,3 +137,5 @@ rustfmt --edition 2024 --check crates/rs-matter-ws-controller/src/services.rs cr
 - **Out of scope:** changing the upstream repository from this repository.
 
 ## Comments
+
+On 2026-11-10, the Chief of Staff set this ticket to `needs-info`: the defect is latent at `matter-rs@d7d3ae3`, because upstream does not yet pass device-encoded TLV to these paths, so no user sees it today. It is revisited under Schedule 6 (Upstream Drift and Coordination Watch) when upstream starts passing device-encoded TLV or changes `decode_tlv`, and the upstream half (candidate 3) is recorded on the wiki's Upstream Coordination page for an upstream session, since this repository never writes to the upstream tracker.
