@@ -1,0 +1,17 @@
+{
+  "image": "synthetic-fff1-8000-v2.ota",
+  "vendor_id": 65521,
+  "product_id": 32768,
+  "software_version": 2,
+  "software_version_string": "2.0.0",
+  "min_applicable_version": 1,
+  "max_applicable_version": 1,
+  "release_notes_url": "https://example.com/compat/ota/release-notes",
+  "image_digest_type": 1,
+  "file_size": 262,
+  "payload_offset": 181,
+  "payload_size": 81,
+  "full_file_sha256": "5ecf8190a8642f7d153081eb31e5989a85924fe9bf510a47de6ca18e0df3b5b5",
+  "payload_sha256": "a4a74d1579f808c034ddb6faa0cdbb5bb7a4226a6056d99ef2286a5c9a229aa5",
+  "header_sha256": "1ff2f49c404aade8adf87f0ad2e0b8ca120f12e112ecb796b3f6a7bc87ea58de"
+}
