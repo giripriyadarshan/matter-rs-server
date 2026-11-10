@@ -53,7 +53,7 @@ This document defines the enforceable coding standards for the `matter-rs-server
   todo = "deny"
   ```
 - Production library and binary code under `crates/*/src/` must never call `.unwrap()`, `.expect()`, `dbg!()`, `todo!()`, `unimplemented!()`, `panic!()`, or `unreachable!()`, must never discard `#[must_use]` values via `let _ = ...`, and must never use `unsafe` blocks.
-- Propagate recoverable failures via typed `thiserror` error enums (`WsClientError`, `CodecError`, `ServerCommandError`, `ConfigStorageError`, `LegacyMigrationError`, `BleProxyError`, `OtaUploadError`, `CameraStreamError`, `OutboundHttpClientError`, `ServerError`).
+- Propagate recoverable failures via typed `thiserror` error enums (`WsClientError`, `CodecError`, `ServerCommandError`, `ConfigStorageError`, `LegacyMigrationError`, `BleProxyError`, `OtaUploadError`, `CameraStreamError`, `OutboundHttpClientError`, `ThreadDiagError`, `ServerError`).
   - When the outbound HTTP client factory fails, log the `OutboundHttpClientError` once at error level and return it as a typed error from every call that needs HTTP, as `ThreadDiagnosticsService` does with `ThreadDiagError::HttpClientUnavailable`, instead of panicking or silently returning nothing.
 - Poisoned `std::sync::Mutex` / `RwLock` locks must be recovered explicitly via `.unwrap_or_else(PoisonError::into_inner)` or `.unwrap_or_else(|e| e.into_inner())` (or mapped to a typed error variant where appropriate) rather than `.unwrap()` or `.expect()`.
 - Integration and unit tests (`crates/*/tests/` or `#[cfg(test)]` modules) may opt out of `clippy::unwrap_used` and `clippy::expect_used` using `#[allow(clippy::unwrap_used, clippy::expect_used)]` or `#![allow(clippy::unwrap_used, clippy::expect_used)]`.

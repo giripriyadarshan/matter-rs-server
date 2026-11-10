@@ -45,10 +45,25 @@ Two realistic inputs are deliberately absent, so that no expectation pins behavi
 
 ## Consumers
 
-- `golden_storage_migration_serves_committed_server_info_nodes_and_legacy_data_store_name` in `crates/matter-rs-server/tests/compat_golden_storage_e2e.rs` (end to end through `MatterServer` + `MatterWsClient` + `VirtualFabricNetwork`: Server Info, migrated Commissioned Nodes and attributes, the Fabric a newly commissioned device receives, and the Legacy Data Store file names after write-back).
-- `golden_storage_config_storage_unseals_committed_credentials_with_raw_and_hex_seal_keys` in the same file (module level: `ConfigStorage` opens every sealed credential to its exact plaintext with each seal key encoding, loaded through `load_or_create_default_aead_seal`).
+The tests that use this set, listed on 2026-11-10 from a search of the test sources for `golden-storage`. Each one copies the files it needs into a scratch directory and works on the copy.
 
-Both read scratch copies under `target/test-scratch/` and check that this directory stays byte-identical.
+- `crates/matter-rs-server/tests/compat_golden_storage_e2e.rs`, the compatibility contract of [upgrade ticket 04](../../../.scratch/dependency-major-upgrades/issues/04-golden-storage-fixtures-and-end-to-end-compat-test.md):
+  - `golden_storage_migration_serves_committed_server_info_nodes_and_legacy_data_store_name` (end to end through `MatterServer` + `MatterWsClient` + `VirtualFabricNetwork`, with `seal-master.key.hex`: Server Info, migrated Commissioned Nodes and attributes, the Fabric a newly commissioned device receives, and the Legacy Data Store file names after write-back, against `expected/server-info.json`, `nodes.json`, `fabric-certificates.json`, and `legacy-data-store.json`).
+  - `golden_storage_config_storage_unseals_committed_credentials_with_raw_and_hex_seal_keys` (module level: `ConfigStorage` opens every sealed credential to its exact plaintext in `expected/credentials.json` with each seal key encoding, loaded through `load_or_create_default_aead_seal`).
+- `crates/matter-rs-server/tests/compat_golden_storage_credential_readiness_e2e.rs`, Server Info credential readiness ([ticket 22](../../../.scratch/matter-rs-server/issues/22-server-info-credential-readiness-flags-do-not-unseal.md)). Each test starts a Matter Server with `seal-master.key.hex` and with a wrong seal key that the test writes itself (32 bytes of `0x42`); the expectations come from `expected/server-info.json` and `expected/credentials.json`:
+  - `golden_storage_server_info_credentials_ready_only_when_seal_master_key_unseals_them`
+  - `golden_storage_commissioning_provisions_stored_wifi_or_fails_naming_seal_master_key`
+  - `golden_storage_startup_logs_unusable_credentials_naming_seal_master_key`
+  - `golden_storage_keeping_an_unreadable_wifi_password_fails_naming_seal_master_key`
+- `e2e_legacy_migration_with_network_interfaces_attribute_starts_and_restarts` in `crates/matter-rs-server/tests/e2e_matter_server.rs` ([ticket 20](../../../.scratch/matter-rs-server/issues/20-migrated-general-diagnostics-attribute-blocks-server-start.md)): copies `storage/` and `seal-master.key.bin`, adds a General Diagnostics `NetworkInterfaces` value (`0/51/0`) to node `5` of the scratch node file, and starts twice on one shared controller store.
+- `legacy_data_store_migration_serves_base64_octet_strings_without_double_encoding` in `crates/matter-rs-server/tests/legacy_octet_string_migration_e2e.rs` ([ticket 21](../../../.scratch/matter-rs-server/issues/21-legacy-migration-bypasses-cluster-codec-registry.md)): copies `storage/` and `seal-master.key.bin` and replaces the scratch node file with one written the way the Python Matter Server writes it (octet strings in base64).
+- `crates/matter-rs-server/tests/second_instance_store_lock_e2e.rs` ([ticket 24](../../../.scratch/matter-rs-server/issues/24-second-instance-silently-falls-back-to-empty-store.md)): each test copies `storage/` and `seal-master.key.bin`:
+  - `second_matter_server_on_a_running_servers_storage_path_fails_and_changes_nothing`
+  - `unreadable_controller_store_fails_startup_and_changes_nothing`
+  - `controller_store_locked_by_another_process_fails_startup_naming_its_pid`
+  - `matter_server_restarted_in_the_same_process_reopens_the_same_store`
+
+The scratch copies live under `target/test-scratch/`, except for `e2e_matter_server.rs`, which uses `target/e2e/`. The tests in `compat_golden_storage_e2e.rs`, `compat_golden_storage_credential_readiness_e2e.rs`, and `legacy_octet_string_migration_e2e.rs` also check that this directory stays byte-identical. Separately, the dependency guardrail `dependency_compat_fixtures_pinned_and_never_changed_with_lockfile` (`crates/rs-matter-ws-client/tests/dependency_guardrails.rs`) checks every file here except `SHA256SUMS` and this `README.md` against `SHA256SUMS`, as it does for every set under `fixtures/compat/`.
 
 ## Verification
 
