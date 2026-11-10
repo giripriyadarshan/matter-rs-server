@@ -3839,3 +3839,1225 @@ fn bite_compat_fixtures_accepts_pinned_sets_and_separate_commits() {
         Vec::<String>::new()
     );
 }
+
+// Guardrail 7: upstream `rs-matter-controller` is built from a clean checkout of upstream `main`.
+
+const UPSTREAM_CHECKOUT_TICKET_PATH: &str =
+    ".scratch/matter-rs-server/issues/38-upstream-checkout-clean-main-guardrail.md";
+const PARALLEL_WORK_PATH: &str = "docs/agents/parallel-work.md";
+const PINNED_UPSTREAM_SCRIPT_PATH: &str = "scripts/run-with-pinned-upstream.sh";
+/// The upstream branch that every upstream commit this workspace builds must be reachable from.
+const UPSTREAM_MAIN_REF: &str = "refs/heads/main";
+/// Optionally names the upstream commit (7 to 40 hex digits) that the checkout's HEAD must be,
+/// such as the commit a brief names. `scripts/run-with-pinned-upstream.sh` sets it to the pin.
+const EXPECTED_UPSTREAM_COMMIT_ENV: &str = "MATTER_RS_UPSTREAM_COMMIT";
+/// File names that make an upstream path a build input wherever it lies: the manifests.
+const UPSTREAM_MANIFEST_FILE_NAMES: [&str; 2] = ["Cargo.toml", "Cargo.lock"];
+/// Variables that point `git` at a repository other than the one around its working directory.
+/// A test run started from a git hook of this repository inherits them.
+const GIT_REPOSITORY_ENV: [&str; 6] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+];
+
+fn upstream_checkout_citation() -> String {
+    format!("{UPSTREAM_CHECKOUT_TICKET_PATH}; {PARALLEL_WORK_PATH} rules 7, 10, and 11")
+}
+
+/// Whether the upstream HEAD is reachable from upstream `main`
+/// (`git merge-base --is-ancestor <HEAD> <main>`).
+#[derive(Debug)]
+enum MainAncestry {
+    /// HEAD is `main`'s commit or one of its ancestors.
+    Reachable,
+    /// HEAD is not reachable from `main`; holds `main`'s commit.
+    NotReachable { main: String },
+    /// Git could not tell, for example because the checkout has no `main` branch.
+    Unknown(String),
+}
+
+/// What the guardrail learns about the upstream checkout that `cargo metadata` resolves for
+/// `rs-matter-controller`, all of it read without writing to that checkout. Paths are absolute
+/// with symlinks resolved, so they compare with `toplevel`.
+#[derive(Debug)]
+struct UpstreamCheckout {
+    /// The upstream `rs-matter-controller` package directory.
+    controller_dir: PathBuf,
+    /// `git rev-parse --show-toplevel` in `controller_dir`, or git's error when that directory is
+    /// not inside a git checkout.
+    toplevel: Result<PathBuf, String>,
+    /// Whether that checkout tracks `controller_dir/Cargo.toml` (`git ls-files --error-unmatch`),
+    /// so that a plain copy of upstream inside another repository cannot pass as a checkout.
+    controller_manifest_tracked: Result<bool, String>,
+    /// The directory of every package in `cargo metadata`.
+    package_dirs: Vec<PathBuf>,
+    /// `git status --porcelain=v2 --branch -z --untracked-files=all` in `toplevel`, or git's
+    /// error.
+    status: Result<String, String>,
+    /// Whether the HEAD that `status` reports is reachable from upstream `main`.
+    head_on_main: MainAncestry,
+    /// The value of `MATTER_RS_UPSTREAM_COMMIT`, when it is set.
+    expected_head: Option<String>,
+}
+
+/// One path that `git status --porcelain=v2` reports as changed, relative to the top level.
+#[derive(Debug, PartialEq, Eq)]
+struct GitStatusEntry {
+    path: String,
+    /// Where a rename or copy started.
+    original_path: Option<String>,
+    /// What changed, in words (`staged modified`, `unstaged deleted`, `untracked`).
+    change: String,
+}
+
+/// `git status --porcelain=v2 --branch -z` output, parsed.
+#[derive(Debug, PartialEq, Eq)]
+struct GitStatus {
+    /// HEAD's commit (`# branch.oid`), or `None` before the first commit.
+    head: Option<String>,
+    /// The checked-out branch (`# branch.head`), or `None` for a detached HEAD.
+    branch: Option<String>,
+    entries: Vec<GitStatusEntry>,
+}
+
+/// Describes the `XY` code of a porcelain v2 entry in words: `X` is the staged (index) side, `Y`
+/// the unstaged (work tree) side, and `.` means unchanged.
+fn describe_status_code(xy: &str) -> String {
+    let mut codes = xy.chars();
+    let sides = [("staged", codes.next()), ("unstaged", codes.next())];
+    let parts: Vec<String> = sides
+        .into_iter()
+        .filter_map(|(side, code)| {
+            let word = match code? {
+                '.' => return None,
+                'M' => "modified",
+                'T' => "type changed",
+                'A' => "added",
+                'D' => "deleted",
+                'R' => "renamed",
+                'C' => "copied",
+                other => return Some(format!("{side} `{other}`")),
+            };
+            Some(format!("{side} {word}"))
+        })
+        .collect();
+    if parts.is_empty() {
+        format!("changed (`{xy}`)")
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// Parses `git status --porcelain=v2 --branch -z` output. Fails on a record it does not know and
+/// on output without the `# branch.oid` and `# branch.head` headers, so output in another format
+/// can never pass as a clean tree.
+fn parse_porcelain_v2_status(output: &str) -> Result<GitStatus, String> {
+    let mut head = None;
+    let mut branch = None;
+    let mut entries = Vec::new();
+    let mut records = output.split('\0').filter(|record| !record.is_empty());
+    while let Some(record) = records.next() {
+        if let Some(header) = record.strip_prefix("# ") {
+            if let Some(oid) = header.strip_prefix("branch.oid ") {
+                head = Some((oid != "(initial)").then(|| oid.to_string()));
+            } else if let Some(name) = header.strip_prefix("branch.head ") {
+                branch = Some((name != "(detached)").then(|| name.to_string()));
+            }
+            continue;
+        }
+        let malformed = || format!("unrecognized `git status --porcelain=v2` record `{record}`");
+        let (kind, rest) = record.split_once(' ').ok_or_else(malformed)?;
+        // Changed entries hold a fixed number of space-separated fields before the path, which
+        // may itself contain spaces.
+        let field_count = match kind {
+            "1" => 8,
+            "2" => 9,
+            "u" => 10,
+            "?" if !rest.is_empty() => {
+                entries.push(GitStatusEntry {
+                    path: rest.to_string(),
+                    original_path: None,
+                    change: "untracked".to_string(),
+                });
+                continue;
+            }
+            "!" => continue,
+            _ => return Err(malformed()),
+        };
+        let fields: Vec<&str> = rest.splitn(field_count, ' ').collect();
+        let (Some(&xy), Some(&path)) = (fields.first(), fields.get(field_count - 1)) else {
+            return Err(malformed());
+        };
+        if path.is_empty() {
+            return Err(malformed());
+        }
+        let path = path.to_string();
+        let entry = match kind {
+            "2" => {
+                let original = records.next().ok_or_else(|| {
+                    format!("rename or copy record `{record}` lacks its original path")
+                })?;
+                GitStatusEntry {
+                    path,
+                    original_path: Some(original.to_string()),
+                    change: format!("{} from `{original}`", describe_status_code(xy)),
+                }
+            }
+            "u" => GitStatusEntry {
+                path,
+                original_path: None,
+                change: format!("unmerged (`{xy}`)"),
+            },
+            _ => GitStatusEntry {
+                path,
+                original_path: None,
+                change: describe_status_code(xy),
+            },
+        };
+        entries.push(entry);
+    }
+    match (head, branch) {
+        (Some(head), Some(branch)) => Ok(GitStatus {
+            head,
+            branch,
+            entries,
+        }),
+        _ => Err(
+            "the output lacks the `# branch.oid` or `# branch.head` header of `--branch`"
+                .to_string(),
+        ),
+    }
+}
+
+/// The directories of `package_dirs` inside `toplevel`, relative to it with a trailing `/`
+/// (`crates/rs-matter-controller/`), or `""` for a package at the top level. Compares whole path
+/// components, so `/p/matter-rs-server` is not inside `/p/matter-rs`.
+fn relative_package_dirs(toplevel: &Path, package_dirs: &[PathBuf]) -> Vec<String> {
+    package_dirs
+        .iter()
+        .filter_map(|dir| dir.strip_prefix(toplevel).ok())
+        .map(|relative| {
+            let relative = relative.to_string_lossy().replace('\\', "/");
+            if relative.is_empty() {
+                relative
+            } else {
+                format!("{relative}/")
+            }
+        })
+        .collect::<BTreeSet<String>>()
+        .into_iter()
+        .collect()
+}
+
+/// Whether `path`, relative to the upstream top level, is a build input of this workspace: inside
+/// one of `package_dirs`, or an upstream manifest (`Cargo.toml` or `Cargo.lock`) anywhere.
+fn is_upstream_build_input(path: &str, package_dirs: &[String]) -> bool {
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    UPSTREAM_MANIFEST_FILE_NAMES.contains(&file_name)
+        || package_dirs
+            .iter()
+            .any(|dir| path.starts_with(dir.as_str()))
+}
+
+/// The directory of the one upstream `rs-matter-controller` package that `cargo metadata` lists.
+fn upstream_controller_dir(metadata: &Value) -> Result<PathBuf, String> {
+    let citation = upstream_checkout_citation();
+    let manifests: Vec<&str> = metadata_packages(metadata)
+        .iter()
+        .filter(|package| package["name"] == UPSTREAM_PACKAGE)
+        .map(|package| package["manifest_path"].as_str().unwrap_or_default())
+        .collect();
+    match manifests.as_slice() {
+        [manifest] => Path::new(manifest)
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .ok_or_else(|| {
+                format!(
+                    "`cargo metadata` reports no package directory for the upstream \
+                     `{UPSTREAM_PACKAGE}` package (manifest path `{manifest}`), so its checkout \
+                     cannot be found ({citation})"
+                )
+            }),
+        [] => Err(format!(
+            "cannot resolve the upstream `{UPSTREAM_PACKAGE}` package: `cargo metadata` lists no \
+             package of that name, so nothing shows which upstream checkout this workspace builds \
+             ({citation})"
+        )),
+        several => Err(format!(
+            "cannot resolve the upstream `{UPSTREAM_PACKAGE}` package: `cargo metadata` lists {} \
+             packages of that name (`{}`), so the upstream checkout is ambiguous; depend on \
+             exactly one ({citation})",
+            several.len(),
+            several.join("`, `")
+        )),
+    }
+}
+
+/// Guardrail 7: the upstream checkout that `cargo metadata` resolves for `rs-matter-controller` is
+/// a git checkout that tracks the package, holds no uncommitted change (staged, unstaged, or
+/// untracked) to this workspace's build inputs, and has a HEAD that is reachable from upstream
+/// `main` (and is the commit that `MATTER_RS_UPSTREAM_COMMIT` names, when it is set). The build
+/// inputs are the directory of every package that `cargo metadata` resolves from inside the
+/// checkout and every `Cargo.toml` and `Cargo.lock` in it; changes elsewhere, such as upstream's
+/// `.scratch/` notes, pass, because no build reads them. Fails closed whenever git cannot
+/// describe the checkout.
+fn check_upstream_checkout_clean_main(checkout: &UpstreamCheckout) -> Vec<String> {
+    let citation = upstream_checkout_citation();
+    let controller_dir = checkout.controller_dir.display();
+    let unverifiable = |reason: String| {
+        vec![format!(
+            "{reason}, so nothing shows which upstream commit this workspace builds; build \
+             `{UPSTREAM_PACKAGE}` from a clean git checkout of upstream `main` (a clone, never a \
+             plain copy), or run against a pinned clone with `{PINNED_UPSTREAM_SCRIPT_PATH}` \
+             ({citation})"
+        )]
+    };
+    let toplevel = match &checkout.toplevel {
+        Ok(toplevel) => toplevel,
+        Err(error) => {
+            return unverifiable(format!(
+                "the upstream `{UPSTREAM_PACKAGE}` package directory `{controller_dir}` that \
+                 `cargo metadata` resolves is not inside a git checkout (`git rev-parse \
+                 --show-toplevel`: {error})"
+            ));
+        }
+    };
+    let top = toplevel.display();
+    if !checkout.controller_dir.starts_with(toplevel) {
+        return unverifiable(format!(
+            "`{controller_dir}` lies outside the git checkout `{top}` that git reports for it"
+        ));
+    }
+    match &checkout.controller_manifest_tracked {
+        Ok(true) => {}
+        Ok(false) => {
+            return unverifiable(format!(
+                "the git checkout `{top}` around `{controller_dir}` does not track its \
+                 `Cargo.toml`, so that directory is no upstream checkout (it may be a copy inside \
+                 another repository)"
+            ));
+        }
+        Err(error) => {
+            return unverifiable(format!(
+                "cannot tell whether the git checkout `{top}` tracks \
+                 `{controller_dir}/Cargo.toml` (`git ls-files --error-unmatch`: {error})"
+            ));
+        }
+    }
+    let status = match checkout
+        .status
+        .as_deref()
+        .map_err(String::clone)
+        .and_then(parse_porcelain_v2_status)
+    {
+        Ok(status) => status,
+        Err(error) => {
+            return unverifiable(format!(
+                "cannot read the state of the upstream checkout `{top}` (`git status \
+                 --porcelain=v2 --branch -z --untracked-files=all`: {error})"
+            ));
+        }
+    };
+    let package_dirs = relative_package_dirs(toplevel, &checkout.package_dirs);
+    let (inputs, others): (Vec<&GitStatusEntry>, Vec<&GitStatusEntry>) =
+        status.entries.iter().partition(|entry| {
+            is_upstream_build_input(&entry.path, &package_dirs)
+                || entry
+                    .original_path
+                    .as_deref()
+                    .is_some_and(|original| is_upstream_build_input(original, &package_dirs))
+        });
+    let mut reasons = Vec::new();
+    match (&status.head, &checkout.head_on_main) {
+        (None, _) => reasons.push("it has no commit".to_string()),
+        (Some(_), MainAncestry::Reachable) => {}
+        (Some(_), MainAncestry::NotReachable { main }) => {
+            reasons.push(format!(
+                "HEAD is not reachable from upstream `main` (`{main}`)"
+            ));
+        }
+        (Some(_), MainAncestry::Unknown(error)) => reasons.push(format!(
+            "cannot tell whether HEAD is reachable from upstream `main` ({error})"
+        )),
+    }
+    if let Some(expected) = &checkout.expected_head {
+        let is_commit_hash =
+            (7..=40).contains(&expected.len()) && expected.chars().all(|c| c.is_ascii_hexdigit());
+        if !is_commit_hash {
+            reasons.push(format!(
+                "`{EXPECTED_UPSTREAM_COMMIT_ENV}` is `{expected}`, not a commit hash of 7 to 40 \
+                 hex digits"
+            ));
+        } else if !status
+            .head
+            .as_deref()
+            .is_some_and(|head| head.starts_with(&expected.to_ascii_lowercase()))
+        {
+            reasons.push(format!(
+                "HEAD is not the upstream commit `{expected}` that \
+                 `{EXPECTED_UPSTREAM_COMMIT_ENV}` names"
+            ));
+        }
+    }
+    match inputs.len() {
+        0 => {}
+        1 => reasons.push("1 build input of this workspace has uncommitted changes".to_string()),
+        count => reasons.push(format!(
+            "{count} build inputs of this workspace have uncommitted changes"
+        )),
+    }
+    if reasons.is_empty() {
+        return Vec::new();
+    }
+    let branch = status.branch.as_deref().map_or_else(
+        || "none (detached HEAD)".to_string(),
+        |branch| format!("`{branch}`"),
+    );
+    let head = status
+        .head
+        .as_deref()
+        .map_or_else(|| "none".to_string(), |head| format!("`{head}`"));
+    let scope: Vec<String> = package_dirs
+        .iter()
+        .map(|dir| {
+            if dir.is_empty() {
+                "the whole checkout".to_string()
+            } else {
+                format!("`{dir}`")
+            }
+        })
+        .chain(std::iter::once(
+            "every `Cargo.toml` and `Cargo.lock`".to_string(),
+        ))
+        .collect();
+    let dirty = if inputs.is_empty() {
+        "none".to_string()
+    } else {
+        inputs
+            .iter()
+            .map(|entry| format!("`{}` ({})", entry.path, entry.change))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let elsewhere = match others.len() {
+        0 => String::new(),
+        1 => "; 1 more changed path lies outside them".to_string(),
+        count => format!("; {count} more changed paths lie outside them"),
+    };
+    vec![format!(
+        "the upstream checkout `{top}` that `cargo metadata` resolves for `{UPSTREAM_PACKAGE}` \
+         is not the clean upstream `main` commit this run must build: {}. Branch: {branch}. \
+         HEAD: {head}. Dirty build inputs ({}): {dirty}{elsewhere}. Every build and test of this \
+         workspace compiles that working tree, so their results verify no upstream commit: wait \
+         until it is clean `main` again and re-run, or run against a pinned clone with \
+         `{PINNED_UPSTREAM_SCRIPT_PATH}`, and record the upstream branch and HEAD next to each \
+         result; never change the upstream repository ({citation})",
+        reasons.join("; "),
+        scope.join(", ")
+    )]
+}
+
+/// Runs read-only `git` in `dir`. `--no-optional-locks` keeps commands such as `git status` from
+/// rewriting the upstream index (and from contending for its `index.lock` with an upstream
+/// session), and dropping `GIT_REPOSITORY_ENV` keeps a run from a git hook of this repository
+/// reading the checkout around `dir`. Returns the exit code (`None` after a signal), stdout, and
+/// stderr.
+fn run_upstream_git(dir: &Path, args: &[&str]) -> Result<(Option<i32>, String, String), String> {
+    let mut command = Command::new("git");
+    for variable in GIT_REPOSITORY_ENV {
+        command.env_remove(variable);
+    }
+    let output = command
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .map_err(|err| format!("cannot run `git`: {err}"))?;
+    Ok((
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).trim().to_string(),
+    ))
+}
+
+/// `run_upstream_git` for a command that must succeed: its stdout, or what went wrong.
+fn upstream_git_stdout(dir: &Path, args: &[&str]) -> Result<String, String> {
+    match run_upstream_git(dir, args)? {
+        (Some(0), stdout, _) => Ok(stdout),
+        (code, _, stderr) => Err(format!(
+            "`git {}` in `{}` exited with {}: {stderr}",
+            args.join(" "),
+            dir.display(),
+            code.map_or_else(|| "a signal".to_string(), |code| format!("status {code}"))
+        )),
+    }
+}
+
+/// Whether `head` is reachable from upstream `main` in the checkout at `toplevel`.
+fn main_ancestry(toplevel: &Path, head: &str) -> MainAncestry {
+    let main_commit = format!("{UPSTREAM_MAIN_REF}^{{commit}}");
+    let main = match upstream_git_stdout(
+        toplevel,
+        &["rev-parse", "--verify", "--quiet", &main_commit],
+    ) {
+        Ok(main) => main.trim().to_string(),
+        Err(error) => {
+            return MainAncestry::Unknown(format!("the checkout has no branch `main`: {error}"));
+        }
+    };
+    match run_upstream_git(toplevel, &["merge-base", "--is-ancestor", head, &main]) {
+        Ok((Some(0), ..)) => MainAncestry::Reachable,
+        Ok((Some(1), ..)) => MainAncestry::NotReachable { main },
+        Ok((code, _, stderr)) => MainAncestry::Unknown(format!(
+            "`git merge-base --is-ancestor {head} {main}` exited with {code:?}: {stderr}"
+        )),
+        Err(error) => MainAncestry::Unknown(error),
+    }
+}
+
+/// Reads the upstream checkout around `controller_dir` with read-only `git` commands.
+fn probe_upstream_checkout(metadata: &Value, controller_dir: &Path) -> UpstreamCheckout {
+    let resolve = |dir: &Path| fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let controller_dir = resolve(controller_dir);
+    let package_dirs = metadata_packages(metadata)
+        .iter()
+        .filter_map(|package| package["manifest_path"].as_str())
+        .filter_map(|manifest| Path::new(manifest).parent())
+        .map(resolve)
+        .collect();
+    let toplevel = upstream_git_stdout(&controller_dir, &["rev-parse", "--show-toplevel"])
+        .map(|stdout| resolve(Path::new(stdout.strip_suffix('\n').unwrap_or(&stdout))));
+    let controller_manifest_tracked = match run_upstream_git(
+        &controller_dir,
+        &["ls-files", "--error-unmatch", "--", "Cargo.toml"],
+    ) {
+        Ok((Some(0), ..)) => Ok(true),
+        Ok((Some(1), ..)) => Ok(false),
+        Ok((code, _, stderr)) => Err(format!("exited with {code:?}: {stderr}")),
+        Err(error) => Err(error),
+    };
+    let status = match &toplevel {
+        Ok(toplevel) => upstream_git_stdout(
+            toplevel,
+            &[
+                "status",
+                "--porcelain=v2",
+                "--branch",
+                "-z",
+                "--untracked-files=all",
+            ],
+        ),
+        Err(error) => Err(error.clone()),
+    };
+    let head = status
+        .as_deref()
+        .ok()
+        .and_then(|output| parse_porcelain_v2_status(output).ok())
+        .and_then(|status| status.head);
+    let head_on_main = match (&toplevel, head) {
+        (Ok(toplevel), Some(head)) => main_ancestry(toplevel, &head),
+        _ => MainAncestry::Unknown("the checkout reports no HEAD commit".to_string()),
+    };
+    UpstreamCheckout {
+        controller_dir,
+        toplevel,
+        controller_manifest_tracked,
+        package_dirs,
+        status,
+        head_on_main,
+        expected_head: std::env::var_os(EXPECTED_UPSTREAM_COMMIT_ENV)
+            .map(|value| value.to_string_lossy().into_owned())
+            .filter(|value| !value.is_empty()),
+    }
+}
+
+#[test]
+fn dependency_rs_matter_controller_built_from_clean_upstream_main() {
+    let metadata = workspace_metadata();
+    let violations = match upstream_controller_dir(metadata) {
+        Ok(controller_dir) => {
+            check_upstream_checkout_clean_main(&probe_upstream_checkout(metadata, &controller_dir))
+        }
+        Err(violation) => vec![violation],
+    };
+    assert!(
+        violations.is_empty(),
+        "Dependency guardrail `dependency_rs_matter_controller_built_from_clean_upstream_main` \
+         failed ({}):\n{}",
+        upstream_checkout_citation(),
+        violations.join("\n")
+    );
+}
+
+// Upstream commits that `git -C /home/gp/Projects/matter-rs reflog` names on 2026-11-10.
+const UPSTREAM_MAIN_D7D3AE3: &str = "d7d3ae303dba889a0a9ab6aba93170f3f9fb2ff1";
+const UPSTREAM_MAIN_1D2B70D: &str = "1d2b70df26e746bf07daf3c460e16917f8fd5566";
+const UPSTREAM_MAIN_DA137B7: &str = "da137b7b0f3c862a40c821e631857c658a2290a1";
+const UPSTREAM_WAVE2_WIP_CEA22F2: &str = "cea22f22cc5656bcc343af1a8eb6a6414b3cfd1d";
+const UPSTREAM_WAVE2_INTEGRATION_04793CC: &str = "04793cc9c62e09881e50a50e9ccacc9881fa4b54";
+const SYNTHETIC_BLOB: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+
+/// A porcelain v2 record of an ordinary change (`1 <XY> N... <modes> <blobs> <path>`).
+fn ordinary_record(xy: &str, head_blob: &str, index_blob: &str, path: &str) -> String {
+    format!("1 {xy} N... 100644 100644 100644 {head_blob} {index_blob} {path}")
+}
+
+fn changed_record(xy: &str, path: &str) -> String {
+    ordinary_record(xy, SYNTHETIC_BLOB, SYNTHETIC_BLOB, path)
+}
+
+/// `git status --porcelain=v2 --branch -z` output: the two `--branch` headers, then `records`.
+fn synthetic_porcelain_status(head: &str, branch: &str, records: &[String]) -> String {
+    [
+        format!("# branch.oid {head}"),
+        format!("# branch.head {branch}"),
+    ]
+    .iter()
+    .chain(records)
+    .map(|record| format!("{record}\0"))
+    .collect()
+}
+
+/// The upstream checkout `/home/gp/Projects/matter-rs` with `rs-matter-controller` in
+/// `crates/rs-matter-controller/`, beside this workspace at `/home/gp/Projects/matter-rs-server`.
+fn synthetic_upstream_checkout(status: String, head_on_main: MainAncestry) -> UpstreamCheckout {
+    UpstreamCheckout {
+        controller_dir: PathBuf::from("/home/gp/Projects/matter-rs/crates/rs-matter-controller"),
+        toplevel: Ok(PathBuf::from("/home/gp/Projects/matter-rs")),
+        controller_manifest_tracked: Ok(true),
+        package_dirs: [
+            "/home/gp/Projects/matter-rs/crates/rs-matter-controller",
+            "/home/gp/Projects/matter-rs-server/crates/matter-rs-server",
+            "/home/gp/Projects/matter-rs-server/crates/rs-matter-ws-client",
+            "/home/gp/Projects/matter-rs-server/crates/rs-matter-ws-controller",
+            "/home/gp/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect(),
+        status: Ok(status),
+        head_on_main,
+        expected_head: None,
+    }
+}
+
+fn not_reachable_from(main: &str) -> MainAncestry {
+    MainAncestry::NotReachable {
+        main: main.to_string(),
+    }
+}
+
+/// Asserts that every violation carries the guardrail's citation, which names this ticket and the
+/// parallel-work rules.
+fn assert_every_violation_cites_upstream_rules(violations: &[String]) {
+    let citation = upstream_checkout_citation();
+    assert!(
+        citation.contains(UPSTREAM_CHECKOUT_TICKET_PATH) && citation.contains(PARALLEL_WORK_PATH),
+        "the citation must name the ticket and the parallel-work rules: {citation}"
+    );
+    assert!(!violations.is_empty(), "no violations to check");
+    for violation in violations {
+        assert!(
+            violation.contains(&citation),
+            "missing the shared citation `{citation}` in: {violation}"
+        );
+    }
+}
+
+/// The advice that ends every violation about a checkout that git can describe.
+const UPSTREAM_CHECKOUT_ADVICE: &str = "Every build and test of this workspace compiles that \
+     working tree, so their results verify no upstream commit: wait until it is clean `main` \
+     again and re-run, or run against a pinned clone with `scripts/run-with-pinned-upstream.sh`, \
+     and record the upstream branch and HEAD next to each result; never change the upstream \
+     repository";
+
+#[test]
+fn bite_upstream_checkout_rejects_recorded_mid_wave_upstream_state() {
+    // Upstream at 18:24 +0100 on 2026-11-10, recorded with `git status --porcelain=v2 --branch
+    // -z --untracked-files=all`: `main` at 1d2b70d with 11 changed paths, 9 of them build inputs.
+    let records = [
+        (
+            ".M",
+            "2542e06f3a81e03cb083cc2205ad25b82d8a8e28",
+            "CODING_STANDARDS.md",
+        ),
+        (
+            "M.",
+            "af12ac5b215580af5e3de8647b81c81af0b206e4",
+            "crates/rs-matter-controller/src/btp.rs",
+        ),
+        (
+            "M.",
+            "d68c866831310128f155a19722b8468adba81172",
+            "crates/rs-matter-controller/src/discovery.rs",
+        ),
+        (
+            "M.",
+            "43a0991bde4a3abd663820ce4341a8a7b01370e3",
+            "crates/rs-matter-controller/src/ota.rs",
+        ),
+        (
+            "M.",
+            "a17b7792f6ad688473439951a003f716fe8e8cff",
+            "crates/rs-matter-controller/src/subscription.rs",
+        ),
+        (
+            "M.",
+            "1dd4233c801ec08040a32d0aab39da08169e4383",
+            "crates/rs-matter-controller/src/virtual_net.rs",
+        ),
+        (
+            "M.",
+            "3b05a665aee33b7d3cb5432c66bc30ca1e4306ab",
+            "crates/rs-matter-controller/tests/actor_discovery_and_btp.rs",
+        ),
+        (
+            "M.",
+            "29a2215fd7dff990fcc503f26296229348dc8fcb",
+            "crates/rs-matter-controller/tests/ota_and_admin.rs",
+        ),
+        (
+            ".M",
+            "24cb380e7cd121ba9f2de2f622c02ef22e4f5b84",
+            "crates/rs-matter-controller/tests/repo_guardrails.rs",
+        ),
+        (
+            "M.",
+            "7d48442566c9f3542a550f5552a36d0b3dd0df45",
+            "crates/rs-matter-controller/tests/subscription_and_clusters.rs",
+        ),
+        (
+            ".M",
+            "3890476435d8b0a38469e1c28895f3aff2b05685",
+            "docs/adr/0004-dual-cluster-client-ota-bdx-and-fabric-topology.md",
+        ),
+    ]
+    .map(|(xy, head_blob, path)| ordinary_record(xy, head_blob, SYNTHETIC_BLOB, path));
+    let checkout = synthetic_upstream_checkout(
+        synthetic_porcelain_status(UPSTREAM_MAIN_1D2B70D, "main", &records),
+        MainAncestry::Reachable,
+    );
+
+    let violations = check_upstream_checkout_clean_main(&checkout);
+
+    assert_eq!(
+        violations,
+        vec![format!(
+            "the upstream checkout `/home/gp/Projects/matter-rs` that `cargo metadata` resolves \
+             for `rs-matter-controller` is not the clean upstream `main` commit this run must \
+             build: 9 build inputs of this workspace have uncommitted changes. Branch: `main`. \
+             HEAD: `1d2b70df26e746bf07daf3c460e16917f8fd5566`. Dirty build inputs \
+             (`crates/rs-matter-controller/`, every `Cargo.toml` and `Cargo.lock`): \
+             `crates/rs-matter-controller/src/btp.rs` (staged modified), \
+             `crates/rs-matter-controller/src/discovery.rs` (staged modified), \
+             `crates/rs-matter-controller/src/ota.rs` (staged modified), \
+             `crates/rs-matter-controller/src/subscription.rs` (staged modified), \
+             `crates/rs-matter-controller/src/virtual_net.rs` (staged modified), \
+             `crates/rs-matter-controller/tests/actor_discovery_and_btp.rs` (staged modified), \
+             `crates/rs-matter-controller/tests/ota_and_admin.rs` (staged modified), \
+             `crates/rs-matter-controller/tests/repo_guardrails.rs` (unstaged modified), \
+             `crates/rs-matter-controller/tests/subscription_and_clusters.rs` (staged \
+             modified); 2 more changed paths lie outside them. {UPSTREAM_CHECKOUT_ADVICE} ({})",
+            upstream_checkout_citation()
+        )]
+    );
+    assert_every_violation_cites_upstream_rules(&violations);
+}
+
+#[test]
+fn bite_upstream_checkout_rejects_every_kind_of_change_to_build_inputs() {
+    let records = [
+        changed_record("M.", "crates/rs-matter-controller/src/lib.rs"),
+        changed_record(".D", "crates/rs-matter-controller/src/btp.rs"),
+        changed_record("AM", "crates/rs-matter-controller/src/new module.rs"),
+        changed_record(".T", "crates/rs-matter-controller/src/ota.rs"),
+        format!(
+            "2 R. N... 100644 100644 100644 {SYNTHETIC_BLOB} {SYNTHETIC_BLOB} R100 \
+             crates/rs-matter-legacy/src/lib.rs\0crates/rs-matter-controller/src/legacy.rs"
+        ),
+        format!(
+            "u UU N... 100644 100644 100644 100644 {SYNTHETIC_BLOB} {SYNTHETIC_BLOB} \
+             {SYNTHETIC_BLOB} crates/rs-matter-controller/src/discovery.rs"
+        ),
+        "? crates/rs-matter-controller/build.rs".to_string(),
+        changed_record(".M", "Cargo.toml"),
+        changed_record("M.", "Cargo.lock"),
+        "? tools/codegen/Cargo.toml".to_string(),
+        // Outside the build inputs: no build of this workspace reads them.
+        changed_record(".M", "CODING_STANDARDS.md"),
+        "? .scratch/wiki/new-page.md".to_string(),
+        changed_record(".M", "crates/rs-matter-controller-extra/src/lib.rs"),
+        format!(
+            "2 R. N... 100644 100644 100644 {SYNTHETIC_BLOB} {SYNTHETIC_BLOB} R100 \
+             docs/new.md\0docs/old.md"
+        ),
+        "! crates/rs-matter-controller/target/".to_string(),
+    ];
+    let checkout = synthetic_upstream_checkout(
+        synthetic_porcelain_status(UPSTREAM_MAIN_D7D3AE3, "main", &records),
+        MainAncestry::Reachable,
+    );
+
+    let violations = check_upstream_checkout_clean_main(&checkout);
+
+    assert_eq!(violations.len(), 1, "{violations:#?}");
+    assert_every_violation_cites_upstream_rules(&violations);
+    assert_violation(
+        &violations,
+        "is not the clean upstream `main` commit this run must build: 10 build inputs of this \
+         workspace have uncommitted changes. Branch: `main`. HEAD: \
+         `d7d3ae303dba889a0a9ab6aba93170f3f9fb2ff1`. Dirty build inputs \
+         (`crates/rs-matter-controller/`, every `Cargo.toml` and `Cargo.lock`): ",
+        &[
+            "`crates/rs-matter-controller/src/lib.rs` (staged modified), ",
+            "`crates/rs-matter-controller/src/btp.rs` (unstaged deleted), ",
+            "`crates/rs-matter-controller/src/new module.rs` (staged added, unstaged modified), ",
+            "`crates/rs-matter-controller/src/ota.rs` (unstaged type changed), ",
+            "`crates/rs-matter-legacy/src/lib.rs` (staged renamed from \
+             `crates/rs-matter-controller/src/legacy.rs`), ",
+            "`crates/rs-matter-controller/src/discovery.rs` (unmerged (`UU`)), ",
+            "`crates/rs-matter-controller/build.rs` (untracked), ",
+            "`Cargo.toml` (unstaged modified), ",
+            "`Cargo.lock` (staged modified), ",
+            "`tools/codegen/Cargo.toml` (untracked); 4 more changed paths lie outside them. ",
+            UPSTREAM_CHECKOUT_ADVICE,
+        ],
+    );
+    for outside in [
+        "CODING_STANDARDS.md",
+        ".scratch/wiki/new-page.md",
+        "rs-matter-controller-extra",
+        "docs/new.md",
+        "target/",
+        "matter-rs-server/crates",
+        "tokio",
+    ] {
+        assert!(
+            !violations[0].contains(outside),
+            "`{outside}` is no build input: {}",
+            violations[0]
+        );
+    }
+}
+
+#[test]
+fn bite_upstream_checkout_rejects_head_off_main_or_not_the_expected_commit() {
+    // 18:11 +0100 on 2026-11-10: upstream on its octopus merge of three fix branches.
+    let integration = synthetic_upstream_checkout(
+        synthetic_porcelain_status(
+            UPSTREAM_WAVE2_INTEGRATION_04793CC,
+            "cos/2026-11-10-wave2-integration",
+            &[],
+        ),
+        not_reachable_from(UPSTREAM_MAIN_D7D3AE3),
+    );
+    let violations = check_upstream_checkout_clean_main(&integration);
+    assert_eq!(
+        violations,
+        vec![format!(
+            "the upstream checkout `/home/gp/Projects/matter-rs` that `cargo metadata` resolves \
+             for `rs-matter-controller` is not the clean upstream `main` commit this run must \
+             build: HEAD is not reachable from upstream `main` \
+             (`d7d3ae303dba889a0a9ab6aba93170f3f9fb2ff1`). Branch: \
+             `cos/2026-11-10-wave2-integration`. HEAD: \
+             `04793cc9c62e09881e50a50e9ccacc9881fa4b54`. Dirty build inputs \
+             (`crates/rs-matter-controller/`, every `Cargo.toml` and `Cargo.lock`): none. \
+             {UPSTREAM_CHECKOUT_ADVICE} ({})",
+            upstream_checkout_citation()
+        )]
+    );
+
+    // A detached work-in-progress commit with an uncommitted edit on top.
+    let detached = synthetic_upstream_checkout(
+        synthetic_porcelain_status(
+            UPSTREAM_WAVE2_WIP_CEA22F2,
+            "(detached)",
+            &[
+                changed_record(".M", "crates/rs-matter-controller/src/ota.rs"),
+                changed_record(".M", ".scratch/notes.md"),
+            ],
+        ),
+        not_reachable_from(UPSTREAM_MAIN_D7D3AE3),
+    );
+    let violations = check_upstream_checkout_clean_main(&detached);
+    assert_eq!(violations.len(), 1, "{violations:#?}");
+    assert_every_violation_cites_upstream_rules(&violations);
+    assert_violation(
+        &violations,
+        "is not the clean upstream `main` commit this run must build: HEAD is not reachable \
+         from upstream `main` (`d7d3ae303dba889a0a9ab6aba93170f3f9fb2ff1`); 1 build input of \
+         this workspace has \
+         uncommitted changes. Branch: none (detached HEAD). HEAD: \
+         `cea22f22cc5656bcc343af1a8eb6a6414b3cfd1d`. Dirty build inputs \
+         (`crates/rs-matter-controller/`, every `Cargo.toml` and `Cargo.lock`): \
+         `crates/rs-matter-controller/src/ota.rs` (unstaged modified); 1 more changed path lies \
+         outside them. ",
+        &[UPSTREAM_CHECKOUT_ADVICE],
+    );
+
+    // Git cannot tell, and a checkout without any commit: both fail closed.
+    let no_main = synthetic_upstream_checkout(
+        synthetic_porcelain_status(UPSTREAM_MAIN_D7D3AE3, "trunk", &[]),
+        MainAncestry::Unknown(
+            "the checkout has no branch `main`: `git rev-parse --verify --quiet \
+             refs/heads/main^{commit}` exited with status 1: "
+                .to_string(),
+        ),
+    );
+    let violations = check_upstream_checkout_clean_main(&no_main);
+    assert_eq!(violations.len(), 1, "{violations:#?}");
+    assert_every_violation_cites_upstream_rules(&violations);
+    assert_violation(
+        &violations,
+        "is not the clean upstream `main` commit this run must build: cannot tell whether HEAD \
+         is reachable from upstream `main` (the checkout has no branch `main`: ",
+        &["Branch: `trunk`. HEAD: `d7d3ae303dba889a0a9ab6aba93170f3f9fb2ff1`."],
+    );
+    let initial = synthetic_upstream_checkout(
+        synthetic_porcelain_status("(initial)", "main", &[]),
+        MainAncestry::Unknown("the checkout reports no HEAD commit".to_string()),
+    );
+    let violations = check_upstream_checkout_clean_main(&initial);
+    assert_eq!(violations.len(), 1, "{violations:#?}");
+    assert_violation(
+        &violations,
+        "is not the clean upstream `main` commit this run must build: it has no commit. Branch: \
+         `main`. HEAD: none.",
+        &[],
+    );
+
+    // 18:47 +0100: clean `main` again, but at da137b7, not at the d7d3ae3 that a brief names.
+    let mut moved_on = synthetic_upstream_checkout(
+        synthetic_porcelain_status(UPSTREAM_MAIN_DA137B7, "main", &[]),
+        MainAncestry::Reachable,
+    );
+    moved_on.expected_head = Some("d7d3ae3".to_string());
+    let violations = check_upstream_checkout_clean_main(&moved_on);
+    assert_eq!(violations.len(), 1, "{violations:#?}");
+    assert_every_violation_cites_upstream_rules(&violations);
+    assert_violation(
+        &violations,
+        "is not the clean upstream `main` commit this run must build: HEAD is not the upstream \
+         commit `d7d3ae3` that `MATTER_RS_UPSTREAM_COMMIT` names. Branch: `main`. HEAD: \
+         `da137b7b0f3c862a40c821e631857c658a2290a1`. Dirty build inputs \
+         (`crates/rs-matter-controller/`, every `Cargo.toml` and `Cargo.lock`): none. ",
+        &[],
+    );
+    for not_a_hash in ["main", "d7d3ae", "d7d3ae3-dirty", "g7d3ae3"] {
+        moved_on.expected_head = Some(not_a_hash.to_string());
+        let violations = check_upstream_checkout_clean_main(&moved_on);
+        assert_eq!(violations.len(), 1, "{not_a_hash}: {violations:#?}");
+        assert_violation(
+            &violations,
+            &format!(
+                "is not the clean upstream `main` commit this run must build: \
+                 `MATTER_RS_UPSTREAM_COMMIT` is `{not_a_hash}`, not a commit hash of 7 to 40 \
+                 hex digits. "
+            ),
+            &[],
+        );
+    }
+}
+
+#[test]
+fn bite_upstream_checkout_fails_closed_without_a_readable_git_checkout_of_upstream() {
+    let clean_main = || {
+        synthetic_upstream_checkout(
+            synthetic_porcelain_status(UPSTREAM_MAIN_D7D3AE3, "main", &[]),
+            MainAncestry::Reachable,
+        )
+    };
+    let fail_closed = "so nothing shows which upstream commit this workspace builds; build \
+                       `rs-matter-controller` from a clean git checkout of upstream `main` (a \
+                       clone, never a plain copy), or run against a pinned clone with \
+                       `scripts/run-with-pinned-upstream.sh`";
+
+    let mut not_a_checkout = clean_main();
+    not_a_checkout.toplevel = Err("`git rev-parse --show-toplevel` in \
+                                   `/home/gp/Projects/matter-rs/crates/rs-matter-controller` \
+                                   exited with status 128: fatal: not a git repository (or any \
+                                   of the parent directories): .git"
+        .to_string());
+    let violations = check_upstream_checkout_clean_main(&not_a_checkout);
+    assert_eq!(
+        violations,
+        vec![format!(
+            "the upstream `rs-matter-controller` package directory \
+             `/home/gp/Projects/matter-rs/crates/rs-matter-controller` that `cargo metadata` \
+             resolves is not inside a git checkout (`git rev-parse --show-toplevel`: `git \
+             rev-parse --show-toplevel` in \
+             `/home/gp/Projects/matter-rs/crates/rs-matter-controller` exited with status 128: \
+             fatal: not a git repository (or any of the parent directories): .git), {fail_closed} \
+             ({})",
+            upstream_checkout_citation()
+        )]
+    );
+
+    // A plain copy of upstream in this repository's ignored `target/`: git finds this
+    // repository, which is clean `main`, but does not track the copy.
+    let mut plain_copy = clean_main();
+    plain_copy.controller_dir = PathBuf::from(
+        "/home/gp/Projects/matter-rs-server/target/pin/matter-rs/crates/rs-matter-controller",
+    );
+    plain_copy.toplevel = Ok(PathBuf::from("/home/gp/Projects/matter-rs-server"));
+    plain_copy.controller_manifest_tracked = Ok(false);
+    let mut untold = clean_main();
+    untold.controller_manifest_tracked = Err("exited with Some(129): usage".to_string());
+    let mut outside = clean_main();
+    outside.toplevel = Ok(PathBuf::from("/srv/matter-rs"));
+    let mut status_failed = clean_main();
+    status_failed.status = Err("`git status` exited with status 128: fatal: bad object".into());
+    for (checkout, selector) in [
+        (
+            plain_copy,
+            "the git checkout `/home/gp/Projects/matter-rs-server` around \
+             `/home/gp/Projects/matter-rs-server/target/pin/matter-rs/crates/rs-matter-controller` \
+             does not track its `Cargo.toml`, so that directory is no upstream checkout",
+        ),
+        (
+            untold,
+            "cannot tell whether the git checkout `/home/gp/Projects/matter-rs` tracks \
+             `/home/gp/Projects/matter-rs/crates/rs-matter-controller/Cargo.toml` (`git ls-files \
+             --error-unmatch`: exited with Some(129): usage)",
+        ),
+        (
+            outside,
+            "`/home/gp/Projects/matter-rs/crates/rs-matter-controller` lies outside the git \
+             checkout `/srv/matter-rs` that git reports for it",
+        ),
+        (
+            status_failed,
+            "cannot read the state of the upstream checkout `/home/gp/Projects/matter-rs` (`git \
+             status --porcelain=v2 --branch -z --untracked-files=all`: `git status` exited with \
+             status 128: fatal: bad object)",
+        ),
+    ] {
+        let violations = check_upstream_checkout_clean_main(&checkout);
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_every_violation_cites_upstream_rules(&violations);
+        assert_violation(&violations, selector, &[fail_closed]);
+    }
+
+    // Output that is not porcelain v2 with `--branch` never passes as a clean tree.
+    let headers = format!("# branch.oid {UPSTREAM_MAIN_D7D3AE3}\0# branch.head main\0");
+    for (output, error) in [
+        (
+            String::new(),
+            "the output lacks the `# branch.oid` or `# branch.head` header of `--branch`"
+                .to_string(),
+        ),
+        (
+            " M crates/rs-matter-controller/src/ota.rs\0".to_string(),
+            "unrecognized `git status --porcelain=v2` record ` M \
+             crates/rs-matter-controller/src/ota.rs`"
+                .to_string(),
+        ),
+        (
+            format!("{headers}1 M. N... 100644\0"),
+            "unrecognized `git status --porcelain=v2` record `1 M. N... 100644`".to_string(),
+        ),
+        (
+            format!("{headers}{} \0", changed_record(".M", "").trim_end()),
+            format!(
+                "unrecognized `git status --porcelain=v2` record `{} `",
+                changed_record(".M", "").trim_end()
+            ),
+        ),
+        (
+            format!("{headers}? \0"),
+            "unrecognized `git status --porcelain=v2` record `? `".to_string(),
+        ),
+        (
+            format!(
+                "{headers}2 R. N... 100644 100644 100644 {SYNTHETIC_BLOB} {SYNTHETIC_BLOB} R100 \
+                 crates/rs-matter-controller/src/new.rs\0"
+            ),
+            "lacks its original path".to_string(),
+        ),
+    ] {
+        let mut checkout = clean_main();
+        checkout.status = Ok(output.clone());
+        let violations = check_upstream_checkout_clean_main(&checkout);
+        assert_eq!(violations.len(), 1, "{output:?}: {violations:#?}");
+        assert_every_violation_cites_upstream_rules(&violations);
+        assert_violation(
+            &violations,
+            "cannot read the state of the upstream checkout `/home/gp/Projects/matter-rs`",
+            &[&error, fail_closed],
+        );
+    }
+
+    // `cargo metadata` must resolve exactly one upstream package.
+    let server = synthetic_package(
+        "matter-rs-server",
+        "0.1.0",
+        "/work/crates/matter-rs-server",
+        json!([]),
+    );
+    let upstream = |dir: &str| synthetic_package(UPSTREAM_PACKAGE, "0.1.0", dir, json!([]));
+    let without_upstream =
+        synthetic_metadata(std::slice::from_ref(&server), &["matter-rs-server"], &[]);
+    let missing = upstream_controller_dir(&without_upstream).expect_err("no upstream package");
+    assert!(
+        missing.contains("`cargo metadata` lists no package of that name")
+            && missing.contains(&upstream_checkout_citation()),
+        "{missing}"
+    );
+    let mut ambiguous = synthetic_metadata(
+        &[
+            server.clone(),
+            upstream("/upstream-a/crates/rs-matter-controller"),
+        ],
+        &["matter-rs-server"],
+        &[],
+    );
+    ambiguous["packages"]
+        .as_array_mut()
+        .expect("packages")
+        .push(upstream("/upstream-b/crates/rs-matter-controller"));
+    let several = upstream_controller_dir(&ambiguous).expect_err("two upstream packages");
+    assert!(
+        several.contains(
+            "lists 2 packages of that name (`/upstream-a/crates/rs-matter-controller/Cargo.toml`, \
+             `/upstream-b/crates/rs-matter-controller/Cargo.toml`), so the upstream checkout is \
+             ambiguous"
+        ) && several.contains(&upstream_checkout_citation()),
+        "{several}"
+    );
+    let resolved = synthetic_metadata(
+        &[
+            server,
+            upstream("/projects/matter-rs/crates/rs-matter-controller"),
+        ],
+        &["matter-rs-server"],
+        &[],
+    );
+    assert_eq!(
+        upstream_controller_dir(&resolved),
+        Ok(PathBuf::from(
+            "/projects/matter-rs/crates/rs-matter-controller"
+        ))
+    );
+}
+
+#[test]
+fn bite_upstream_checkout_accepts_clean_main_and_changes_outside_build_inputs() {
+    let output = synthetic_porcelain_status(
+        UPSTREAM_MAIN_D7D3AE3,
+        "main",
+        &[
+            changed_record("MM", "crates/rs-matter-controller/src/a b.rs"),
+            format!(
+                "2 R. N... 100644 100644 100644 {SYNTHETIC_BLOB} {SYNTHETIC_BLOB} R100 \
+                 docs/new name.md\0docs/old name.md"
+            ),
+            format!(
+                "u AA N... 000000 100644 100644 100644 {SYNTHETIC_BLOB} {SYNTHETIC_BLOB} \
+                 {SYNTHETIC_BLOB} Cargo.lock"
+            ),
+            "? .scratch/a b.md".to_string(),
+            "! target/".to_string(),
+        ],
+    );
+    assert_eq!(
+        parse_porcelain_v2_status(&output),
+        Ok(GitStatus {
+            head: Some(UPSTREAM_MAIN_D7D3AE3.to_string()),
+            branch: Some("main".to_string()),
+            entries: vec![
+                GitStatusEntry {
+                    path: "crates/rs-matter-controller/src/a b.rs".to_string(),
+                    original_path: None,
+                    change: "staged modified, unstaged modified".to_string(),
+                },
+                GitStatusEntry {
+                    path: "docs/new name.md".to_string(),
+                    original_path: Some("docs/old name.md".to_string()),
+                    change: "staged renamed from `docs/old name.md`".to_string(),
+                },
+                GitStatusEntry {
+                    path: "Cargo.lock".to_string(),
+                    original_path: None,
+                    change: "unmerged (`AA`)".to_string(),
+                },
+                GitStatusEntry {
+                    path: ".scratch/a b.md".to_string(),
+                    original_path: None,
+                    change: "untracked".to_string(),
+                },
+            ],
+        })
+    );
+    assert_eq!(
+        parse_porcelain_v2_status("# branch.oid (initial)\0# branch.head (detached)\0"),
+        Ok(GitStatus {
+            head: None,
+            branch: None,
+            entries: Vec::new(),
+        })
+    );
+
+    // Whole path components: the sibling `matter-rs-server` is not inside `matter-rs`.
+    let checkout = synthetic_upstream_checkout(String::new(), MainAncestry::Reachable);
+    assert_eq!(
+        relative_package_dirs(
+            Path::new("/home/gp/Projects/matter-rs"),
+            &checkout.package_dirs
+        ),
+        vec!["crates/rs-matter-controller/".to_string()]
+    );
+    assert_eq!(
+        relative_package_dirs(Path::new("/r"), &[PathBuf::from("/r")]),
+        vec![String::new()]
+    );
+    assert!(is_upstream_build_input("README.md", &[String::new()]));
+
+    // Clean `main` with changes outside the build inputs, as upstream was at 18:24 apart from
+    // its staged sources; the pinned clone, detached at d7d3ae3 with its own `main` at
+    // 1d2b70d; and a fast-forwarded feature branch.
+    let mut accepted = vec![
+        synthetic_upstream_checkout(
+            synthetic_porcelain_status(
+                UPSTREAM_MAIN_1D2B70D,
+                "main",
+                &[
+                    changed_record(".M", "CODING_STANDARDS.md"),
+                    changed_record(
+                        ".M",
+                        "docs/adr/0004-dual-cluster-client-ota-bdx-and-fabric-topology.md",
+                    ),
+                    "? .scratch/wiki/new-page.md".to_string(),
+                    "! crates/rs-matter-controller/target/".to_string(),
+                ],
+            ),
+            MainAncestry::Reachable,
+        ),
+        synthetic_upstream_checkout(
+            synthetic_porcelain_status(UPSTREAM_MAIN_D7D3AE3, "(detached)", &[]),
+            MainAncestry::Reachable,
+        ),
+        synthetic_upstream_checkout(
+            synthetic_porcelain_status(UPSTREAM_MAIN_D7D3AE3, "(detached)", &[]),
+            MainAncestry::Reachable,
+        ),
+        synthetic_upstream_checkout(
+            synthetic_porcelain_status(UPSTREAM_MAIN_1D2B70D, "cos/2026-11-10-cluster-spec", &[]),
+            MainAncestry::Reachable,
+        ),
+    ];
+    accepted[1].expected_head = Some("d7d3ae3".to_string());
+    accepted[2].expected_head = Some(UPSTREAM_MAIN_D7D3AE3.to_ascii_uppercase());
+    for checkout in &accepted {
+        assert_eq!(
+            check_upstream_checkout_clean_main(checkout),
+            Vec::<String>::new(),
+            "{checkout:#?}"
+        );
+    }
+}
