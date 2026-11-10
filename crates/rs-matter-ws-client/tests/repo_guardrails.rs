@@ -1354,60 +1354,220 @@ fn schedule_1_wiki_lint_and_link_check() {
             );
         }
     }
-
-    verify_repo_markdown_relative_links(&root);
 }
 
-fn verify_markdown_file_relative_links(md_file: &Path, root: &Path) {
-    let rel = md_file.strip_prefix(root).unwrap_or(md_file);
-    let parent_dir = md_file.parent().expect("markdown parent directory");
-    let content = fs::read_to_string(md_file).expect("read markdown file");
+/// The Markdown files that the repository-wide link check reads, picked from `relative_files`
+/// (repository-relative paths): every `.md` file at any depth except those under a `target/` or
+/// `.git/` directory, the directories `collect_files` skips. Sorted, so reports are stable.
+fn markdown_files_to_link_check(relative_files: &[PathBuf]) -> Vec<PathBuf> {
+    use std::path::Component;
+
+    let mut markdown_files: Vec<PathBuf> = relative_files
+        .iter()
+        .filter(|file| file.extension().is_some_and(|extension| extension == "md"))
+        .filter(|file| {
+            !file.components().any(|component| {
+                matches!(component, Component::Normal(name) if name == "target" || name == ".git")
+            })
+        })
+        .cloned()
+        .collect();
+    markdown_files.sort();
+    markdown_files
+}
+
+/// `path` with `.` segments dropped and each `..` segment cancelling the segment before it,
+/// resolved without the file system, the way a Markdown renderer resolves a relative link. A `..`
+/// that climbs above the start of `path` is kept.
+fn normalize_lexically(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                ) =>
+            {
+                normalized.pop();
+            }
+            other => normalized.push(other),
+        }
+    }
+    normalized
+}
+
+/// Checks every Markdown link target in `content`, the text of the repository-relative Markdown
+/// file `md_file`, and returns one violation naming the file and line for each empty target and
+/// each relative target whose path part `target_exists` rejects. A relative target resolves
+/// against the directory of `md_file`, and `target_exists` receives it lexically normalized and
+/// repository-relative. Targets containing `://`, `mailto:` targets, and `#anchor`-only targets
+/// are not checked.
+fn markdown_link_violations(
+    md_file: &Path,
+    content: &str,
+    target_exists: impl Fn(&Path) -> bool,
+) -> Vec<String> {
+    let md_dir = md_file.parent().unwrap_or(Path::new(""));
+    let mut violations = Vec::new();
     for (line_idx, line) in content.lines().enumerate() {
+        let location = format!("{}:{}", md_file.display(), line_idx + 1);
         for target in extract_markdown_link_targets(line) {
-            assert!(
-                !target.trim().is_empty(),
-                "{}:{}: empty markdown link target",
-                rel.display(),
-                line_idx + 1
-            );
+            if target.trim().is_empty() {
+                violations.push(format!("{location}: empty markdown link target"));
+                continue;
+            }
             if target.contains("://") || target.starts_with("mailto:") {
                 continue;
             }
             let path_part = target.split('#').next().unwrap_or("");
-            if !path_part.is_empty() {
-                let resolved = parent_dir.join(path_part);
-                assert!(
-                    resolved.is_file() || resolved.is_dir(),
-                    "{}:{}: broken relative markdown link target `{target}`",
-                    rel.display(),
-                    line_idx + 1
-                );
+            if path_part.is_empty() {
+                continue;
+            }
+            let resolved = normalize_lexically(&md_dir.join(path_part));
+            if !target_exists(&resolved) {
+                violations.push(format!(
+                    "{location}: broken relative markdown link target `{target}`: no file or \
+                     directory at `{}`",
+                    resolved.display()
+                ));
             }
         }
     }
+    violations
 }
 
-fn verify_repo_markdown_relative_links(root: &Path) {
-    for top_md in ["AGENTS.md", "CODING_STANDARDS.md", "GLOSSARY.md"] {
-        let md_path = root.join(top_md);
+#[test]
+fn schedule_1_markdown_relative_links_resolve_across_repository() {
+    let root = repo_root();
+    let mut files = Vec::new();
+    collect_files(&root, &mut files);
+    let relative_files: Vec<PathBuf> = files
+        .iter()
+        .map(|file| {
+            file.strip_prefix(&root)
+                .expect("collect_files returns paths under the repository root")
+                .to_path_buf()
+        })
+        .collect();
+    let markdown_files = markdown_files_to_link_check(&relative_files);
+
+    // Not a scan list: the discovered files must include these, so a broken walk cannot pass.
+    for required_document in ["AGENTS.md", "CODING_STANDARDS.md", "GLOSSARY.md"] {
         assert!(
-            md_path.is_file(),
-            "required root document `{top_md}` must exist"
+            markdown_files.contains(&PathBuf::from(required_document)),
+            "required root document `{required_document}` must exist"
         );
-        verify_markdown_file_relative_links(&md_path, root);
     }
 
-    for dir in [
-        root.join("docs"),
-        root.join(".scratch").join("matter-rs-server"),
-    ] {
-        let mut files = Vec::new();
-        collect_files(&dir, &mut files);
-        files.sort();
-        for file in files {
-            if file.extension().and_then(|e| e.to_str()) == Some("md") {
-                verify_markdown_file_relative_links(&file, root);
-            }
-        }
+    let mut violations = Vec::new();
+    for md_file in &markdown_files {
+        let content = fs::read_to_string(root.join(md_file))
+            .unwrap_or_else(|err| panic!("read `{}`: {err}", md_file.display()));
+        violations.extend(markdown_link_violations(md_file, &content, |target| {
+            let resolved = root.join(target);
+            resolved.is_file() || resolved.is_dir()
+        }));
     }
+    assert!(
+        violations.is_empty(),
+        "Schedule 1 link check failed: every relative Markdown link in the {} `*.md` files \
+         outside `target/` and `.git/` must resolve, against its file's directory, to an existing \
+         file or directory. Fix or remove each target:\n{}",
+        markdown_files.len(),
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn bite_markdown_link_check_rejects_empty_and_broken_relative_targets() {
+    let md_file = Path::new(".scratch/demo/issues/01-demo.md");
+    let content = [
+        "# Demo",
+        "",
+        "Read [the spec](../spec.md), then [nothing]().",
+        "A [blank]( ) target.",
+        "See [a page](missing.md#usage) and [a directory](../../absent/).",
+    ]
+    .join("\n");
+    let existing = BTreeSet::from([PathBuf::from(".scratch/demo/spec.md")]);
+
+    let violations =
+        markdown_link_violations(md_file, &content, |target| existing.contains(target));
+
+    assert_eq!(
+        violations,
+        [
+            ".scratch/demo/issues/01-demo.md:3: empty markdown link target",
+            ".scratch/demo/issues/01-demo.md:4: empty markdown link target",
+            ".scratch/demo/issues/01-demo.md:5: broken relative markdown link target \
+             `missing.md#usage`: no file or directory at `.scratch/demo/issues/missing.md`",
+            ".scratch/demo/issues/01-demo.md:5: broken relative markdown link target \
+             `../../absent/`: no file or directory at `.scratch/absent`",
+        ]
+    );
+}
+
+#[test]
+fn bite_markdown_link_check_accepts_existing_targets_urls_mailto_and_anchor_only_links() {
+    let md_file = Path::new(".scratch/demo/issues/02-demo.md");
+    let content = [
+        "Follow [Parallel Work](../../../docs/agents/parallel-work.md#rules) and [the spec](../spec.md).",
+        "Notes sit in [research](../research/) beside [CLAUDE.md](./../../../CLAUDE.md).",
+        "See [rs-matter](https://github.com/project-chip/rs-matter) or [mail](mailto:dev@example.com),",
+        "then jump to [Comments](#comments).",
+    ]
+    .join("\n");
+    let existing = BTreeSet::from([
+        PathBuf::from("docs/agents/parallel-work.md"),
+        PathBuf::from(".scratch/demo/spec.md"),
+        PathBuf::from(".scratch/demo/research"),
+        PathBuf::from("CLAUDE.md"),
+    ]);
+    let checked = std::cell::RefCell::new(BTreeSet::new());
+
+    let violations = markdown_link_violations(md_file, &content, |target| {
+        checked.borrow_mut().insert(target.to_path_buf());
+        existing.contains(target)
+    });
+
+    assert!(violations.is_empty(), "{violations:#?}");
+    // Only the relative targets reach the existence check, each normalized repository-relative.
+    assert_eq!(checked.into_inner(), existing);
+}
+
+#[test]
+fn bite_markdown_discovery_keeps_markdown_at_any_depth_and_drops_target_and_git() {
+    let files = [
+        "CLAUDE.md",
+        "Cargo.toml",
+        "docs/targets.md",
+        "docs/adr/0001-demo.md",
+        ".scratch/demo/research/deep/notes.md",
+        "fixtures/compat/ota/README.md",
+        "fixtures/compat/ota/SHA256SUMS",
+        "crates/demo/src/lib.rs",
+        "crates/demo/README.md.orig",
+        "target/doc/README.md",
+        "target/agent-17/debug/build/demo/out/notes.md",
+        "crates/demo/target/notes.md",
+        ".git/description.md",
+        ".git/modules/upstream/README.md",
+    ]
+    .map(PathBuf::from);
+
+    assert_eq!(
+        markdown_files_to_link_check(&files),
+        [
+            ".scratch/demo/research/deep/notes.md",
+            "CLAUDE.md",
+            "docs/adr/0001-demo.md",
+            "docs/targets.md",
+            "fixtures/compat/ota/README.md",
+        ]
+        .map(PathBuf::from)
+    );
 }
