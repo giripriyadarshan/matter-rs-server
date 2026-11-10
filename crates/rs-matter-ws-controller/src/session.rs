@@ -19,6 +19,7 @@ use rs_matter_ws_client::{
 
 use crate::codec::canonical_key;
 use crate::ota_upload::normalize_peer_ip;
+use crate::test_nodes::is_test_node_id;
 
 /// Per-node debounce window (`2000` ms = 2 seconds) for coalescing rapid `node_updated` events.
 pub const NODE_UPDATED_DEBOUNCE_MS: u64 = 2_000;
@@ -359,6 +360,11 @@ pub enum SessionError {
     /// Invalid [`WebSocketSessionSnapshot`] invariant.
     #[error("invalid WebSocketSessionSnapshot: {0}")]
     InvalidSnapshot(String),
+
+    /// An availability announcement that is not a `node_updated` carrying a Commissioned Node's
+    /// `MatterNodeData` (ticket 30).
+    #[error("invalid availability announcement: {0}")]
+    InvalidAvailabilityAnnouncement(String),
 }
 
 impl SessionError {
@@ -366,9 +372,9 @@ impl SessionError {
     #[must_use]
     pub const fn server_error_code(&self) -> ServerErrorCode {
         match self {
-            Self::SubscriptionNotFound { .. } | Self::InvalidSnapshot(_) => {
-                ServerErrorCode::InvalidArguments
-            }
+            Self::SubscriptionNotFound { .. }
+            | Self::InvalidSnapshot(_)
+            | Self::InvalidAvailabilityAnnouncement(_) => ServerErrorCode::InvalidArguments,
             Self::Closed { .. }
             | Self::PinnedOutboxOverflow { .. }
             | Self::FlushTimeout { .. }
@@ -498,6 +504,145 @@ pub fn classify_event(event: &EventMessage) -> DeliveryClass {
     }
 }
 
+/// Node ID and `available` of `value` when it is the `MatterNodeData` JSON of a Commissioned Node.
+/// Test Nodes keep the `available` of their imported dump, so they are left out (ticket 30).
+fn commissioned_node_availability(value: &serde_json::Value) -> Option<(u64, bool)> {
+    let node_id = value.get("node_id")?.as_u64()?;
+    let available = value.get("available")?.as_bool()?;
+    let node_data = value
+        .get("attributes")
+        .is_some_and(serde_json::Value::is_object)
+        && value.get("interview_version").is_some();
+    (node_data && !is_test_node_id(node_id)).then_some((node_id, available))
+}
+
+/// `available` of each Commissioned Node as a WebSocket Session last sent, queued, or held it
+/// (ticket 30). The first frame that carries a node's `available` records it; from then on only an
+/// availability announcement changes it, and every later frame that carries the node's
+/// `available` takes the recorded value when it reaches the wire buffer.
+#[derive(Debug, Default)]
+struct NodeAvailabilityRecord(BTreeMap<u64, bool>);
+
+impl NodeAvailabilityRecord {
+    /// Record the announced `available` of `node_id`.
+    fn announce(&mut self, node_id: u64, available: bool) {
+        self.0.insert(node_id, available);
+    }
+
+    /// The `available` that a frame carrying `available` for `node_id` must carry: the recorded
+    /// value, or `available` itself, recorded now, when the node has none yet.
+    fn align(&mut self, node_id: u64, available: bool) -> bool {
+        *self.0.entry(node_id).or_insert(available)
+    }
+}
+
+/// A place where an outgoing payload carries a Commissioned Node's `available`.
+struct AvailabilitySite {
+    node_id: u64,
+    available: bool,
+    /// JSON pointer to the `available` value in the payload.
+    pointer: String,
+}
+
+/// Every place where `value`, an outgoing payload, carries a Commissioned Node's `available`
+/// (ticket 30): `value` itself when it is the node's `MatterNodeData` (`node_added`,
+/// `node_updated`, `get_node`), each item of an array (`start_listening`, `get_nodes`), or each
+/// array item of an object's fields (`diagnostics`). A reply that describes one node without
+/// naming it (`IcdStateData`) comes stamped with the node's ID as `stamp`, and its own `available`
+/// is the place.
+fn availability_sites(value: &serde_json::Value, stamp: Option<u64>) -> Vec<AvailabilitySite> {
+    let mut sites = Vec::new();
+    let mut add = |node_id: u64, available: bool, at: String| {
+        sites.push(AvailabilitySite {
+            node_id,
+            available,
+            pointer: at + "/available",
+        });
+    };
+    if let Some(node_id) = stamp {
+        if let Some(available) = value.get("available").and_then(serde_json::Value::as_bool)
+            && !is_test_node_id(node_id)
+        {
+            add(node_id, available, String::new());
+        }
+    } else if let Some((node_id, available)) = commissioned_node_availability(value) {
+        add(node_id, available, String::new());
+    } else if let serde_json::Value::Array(items) = value {
+        for (index, item) in items.iter().enumerate() {
+            if let Some((node_id, available)) = commissioned_node_availability(item) {
+                add(node_id, available, format!("/{index}"));
+            }
+        }
+    } else if let serde_json::Value::Object(fields) = value {
+        for (name, field) in fields {
+            let Some(items) = field.as_array() else {
+                continue;
+            };
+            let name = name.replace('~', "~0").replace('/', "~1");
+            for (index, item) in items.iter().enumerate() {
+                if let Some((node_id, available)) = commissioned_node_availability(item) {
+                    add(node_id, available, format!("/{name}/{index}"));
+                }
+            }
+        }
+    }
+    sites
+}
+
+/// Align every Commissioned Node `available` in an outgoing payload (found by
+/// [`availability_sites`]) with `record`, the session's availability record (ticket 30). Returns
+/// the aligned copy of `value` when a value had to change, and `None` when `value` already agrees.
+fn align_node_availability(
+    value: &serde_json::Value,
+    stamp: Option<u64>,
+    record: &mut NodeAvailabilityRecord,
+) -> Option<serde_json::Value> {
+    let mut aligned: Option<serde_json::Value> = None;
+    for site in availability_sites(value, stamp) {
+        let served = record.align(site.node_id, site.available);
+        if served != site.available
+            && let Some(available) = aligned
+                .get_or_insert_with(|| value.clone())
+                .pointer_mut(&site.pointer)
+        {
+            *available = serde_json::Value::Bool(served);
+        }
+    }
+    aligned
+}
+
+/// Serialize a `node_added` or `node_updated` event as it reaches the wire buffer, with the
+/// `available` that `record` holds then (ticket 30).
+fn node_data_frame(event: &EventMessage, record: &mut NodeAvailabilityRecord) -> Option<String> {
+    let aligned = align_node_availability(&event.data, None, record).map(|data| EventMessage {
+        event: event.event,
+        data,
+    });
+    format_json_unquoted_bigint(aligned.as_ref().unwrap_or(event)).ok()
+}
+
+/// How a `node_added` or `node_updated` behaves in the outbox (ticket 30).
+enum NodeDataDelivery {
+    /// Never dropped: `node_added`, and a `node_updated` flushed ahead of `endpoint_added`.
+    Pinned,
+    /// Replaced in place by a later entry under the same normalized `key` (latest-wins).
+    Coalescable { key: String },
+}
+
+impl NodeDataDelivery {
+    /// Coalescable latest-wins under `raw_key`, normalized.
+    fn coalescable(raw_key: &str) -> Self {
+        Self::Coalescable {
+            key: normalize_coalesce_key(raw_key),
+        }
+    }
+
+    /// Coalescable latest-wins with the other `node_updated` of `node_id`.
+    fn node_updated(node_id: u64) -> Self {
+        Self::coalescable(&format!("node_updated:{node_id}"))
+    }
+}
+
 enum OutboxEntry {
     Ordered {
         frame: String,
@@ -507,11 +652,24 @@ enum OutboxEntry {
         key: String,
         build_fn: Box<dyn FnOnce() -> String + Send>,
     },
+    /// A `node_added` or `node_updated`, serialized only when it reaches the wire buffer, so that
+    /// it carries the `available` that the session records at that moment (ticket 30).
+    NodeData {
+        event: EventMessage,
+        delivery: NodeDataDelivery,
+    },
 }
 
 impl OutboxEntry {
     const fn is_pinned(&self) -> bool {
-        matches!(self, Self::Ordered { pinned: true, .. })
+        matches!(
+            self,
+            Self::Ordered { pinned: true, .. }
+                | Self::NodeData {
+                    delivery: NodeDataDelivery::Pinned,
+                    ..
+                }
+        )
     }
 
     const fn is_droppable(&self) -> bool {
@@ -519,13 +677,37 @@ impl OutboxEntry {
     }
 
     const fn is_coalescable(&self) -> bool {
-        matches!(self, Self::Coalescable { .. })
+        matches!(
+            self,
+            Self::Coalescable { .. }
+                | Self::NodeData {
+                    delivery: NodeDataDelivery::Coalescable { .. },
+                    ..
+                }
+        )
     }
 
-    fn into_frame_string(self) -> String {
+    fn coalesce_key(&self) -> Option<&str> {
         match self {
-            Self::Ordered { frame, .. } => frame,
-            Self::Coalescable { build_fn, .. } => build_fn(),
+            Self::Coalescable { key, .. }
+            | Self::NodeData {
+                delivery: NodeDataDelivery::Coalescable { key },
+                ..
+            } => Some(key.as_str()),
+            Self::Ordered { .. }
+            | Self::NodeData {
+                delivery: NodeDataDelivery::Pinned,
+                ..
+            } => None,
+        }
+    }
+
+    /// The frame text, with `record` supplying the `available` of a [`Self::NodeData`] entry.
+    fn into_frame_string(self, record: &mut NodeAvailabilityRecord) -> Option<String> {
+        match self {
+            Self::Ordered { frame, .. } => Some(frame),
+            Self::Coalescable { build_fn, .. } => Some(build_fn()),
+            Self::NodeData { event, .. } => node_data_frame(&event, record),
         }
     }
 }
@@ -824,6 +1006,12 @@ struct SessionState {
     coalesced_event_count: u64,
     deduplicated_invoke_count: u64,
     pending_node_updates: BTreeMap<u64, PendingNodeUpdated>,
+    /// `available` of each Commissioned Node as this session last sent, queued, or held it
+    /// (ticket 30).
+    node_availability: NodeAvailabilityRecord,
+    /// The latest availability announcement per node, held while the `start_listening` gate is
+    /// closed and sent as soon as it opens (ticket 30).
+    held_availability_announcements: BTreeMap<u64, EventMessage>,
     in_flight_invokes: HashMap<InvokeDedupKey, InFlightInvokeRx>,
     raw_subscriptions: BTreeMap<(u64, u32), RawSubscriptionEntry>,
     unanswered_pings: u32,
@@ -886,6 +1074,7 @@ impl SessionState {
         self.close_reason = Some(reason_str.clone());
         self.outbox.clear();
         self.pending_node_updates.clear();
+        self.held_availability_announcements.clear();
         self.push_wire_frame(
             WsOutboundFrame::Close {
                 code,
@@ -987,6 +1176,8 @@ impl WebSocketSession {
                 coalesced_event_count: 0,
                 deduplicated_invoke_count: 0,
                 pending_node_updates: BTreeMap::new(),
+                node_availability: NodeAvailabilityRecord::default(),
+                held_availability_announcements: BTreeMap::new(),
                 in_flight_invokes: HashMap::new(),
                 raw_subscriptions: BTreeMap::new(),
                 unanswered_pings: 0,
@@ -1035,12 +1226,26 @@ impl WebSocketSession {
         self.listening_started()
     }
 
-    /// Enable or disable the `start_listening` event gate for this session.
+    /// Enable or disable the `start_listening` event gate for this session. Opening it sends the
+    /// availability announcements held while it was closed (ticket 30).
     pub fn set_listening_started(&self, started: bool) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .listening_started = started;
+        let held = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.listening_started = started;
+            if started {
+                std::mem::take(&mut st.held_availability_announcements)
+            } else {
+                BTreeMap::new()
+            }
+        };
+        for (node_id, announcement) in held {
+            if self
+                .send_node_data_event(announcement, NodeDataDelivery::node_updated(node_id))
+                .is_err()
+            {
+                break;
+            }
+        }
     }
 
     /// Return `true` if this session opted into `thread_diagnostics_updated` notifications.
@@ -1185,8 +1390,16 @@ impl WebSocketSession {
 
     fn drain_outbox_to_wire_locked(st: &mut SessionState, now_ms: u64) {
         while let Some(entry) = st.outbox.pop_front() {
-            let text = entry.into_frame_string();
-            st.push_wire_frame(WsOutboundFrame::Text(text), now_ms);
+            Self::push_outbox_entry_locked(st, entry, now_ms);
+        }
+    }
+
+    /// Move `entry` into the wire buffer. A `node_added` or `node_updated` is serialized here, so it
+    /// carries the `available` that the session records now (ticket 30).
+    fn push_outbox_entry_locked(st: &mut SessionState, entry: OutboxEntry, now_ms: u64) {
+        match entry.into_frame_string(&mut st.node_availability) {
+            Some(text) => st.push_wire_frame(WsOutboundFrame::Text(text), now_ms),
+            None => st.dropped_event_count = st.dropped_event_count.saturating_add(1),
         }
     }
 
@@ -1221,24 +1434,71 @@ impl WebSocketSession {
         let now_ms = (self.clock_ms)();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Self::ensure_open_locked(&st, &self.session_id)?;
-        Self::ratchet_high_water_locked(&mut st, text.len());
-        st.push_wire_frame(WsOutboundFrame::Text(text), now_ms);
-        if st.total_buffered_bytes() > st.high_water_bytes {
-            st.backpressure_mode = BackpressureMode::Queued;
-        }
+        Self::push_text_locked(&mut st, text, now_ms);
         drop(st);
         self.outbound_notify.notify_waiters();
         Ok(())
     }
 
-    /// Send a [`WsResultMessage`] (`SuccessResultMessage` or `ErrorResultMessage`) via [`Self::send_reliable`].
-    pub fn send_result_message(&self, result: &WsResultMessage) -> Result<(), SessionError> {
-        let json =
-            format_json_unquoted_bigint(result).map_err(|e| SessionError::Codec(e.to_string()))?;
-        self.send_reliable(json)
+    fn push_text_locked(st: &mut SessionState, text: String, now_ms: u64) {
+        Self::ratchet_high_water_locked(st, text.len());
+        st.push_wire_frame(WsOutboundFrame::Text(text), now_ms);
+        if st.total_buffered_bytes() > st.high_water_bytes {
+            st.backpressure_mode = BackpressureMode::Queued;
+        }
     }
 
-    /// Send a [`SuccessResultMessage`] via [`Self::send_reliable`].
+    /// Send a [`WsResultMessage`] (`SuccessResultMessage` or `ErrorResultMessage`) via the reliable
+    /// tier. A result that carries Commissioned Node `MatterNodeData` (`start_listening`,
+    /// `get_nodes`, `get_node`, `diagnostics`, and the commissioning commands) takes each node's
+    /// `available` from the session's availability record as it reaches the wire buffer, so it never
+    /// carries an older value than a frame sent before it (ticket 30).
+    pub fn send_result_message(&self, result: &WsResultMessage) -> Result<(), SessionError> {
+        self.send_aligned_result_message(result, None)
+    }
+
+    /// Send a result that carries Commissioned Node `node_id`'s `available` at its top level
+    /// without naming the node (the `IcdStateData` of `get_icd_state`, `register_icd`, and
+    /// `unregister_icd`), stamped with `node_id`, so that it takes the recorded `available` like
+    /// every other frame (see [`Self::send_result_message`]; ticket 30).
+    pub fn send_result_message_for_node(
+        &self,
+        result: &WsResultMessage,
+        node_id: u64,
+    ) -> Result<(), SessionError> {
+        self.send_aligned_result_message(result, Some(node_id))
+    }
+
+    fn send_aligned_result_message(
+        &self,
+        result: &WsResultMessage,
+        stamp: Option<u64>,
+    ) -> Result<(), SessionError> {
+        let now_ms = (self.clock_ms)();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::ensure_open_locked(&st, &self.session_id)?;
+        let aligned = match result {
+            WsResultMessage::Success(success) => {
+                align_node_availability(&success.result, stamp, &mut st.node_availability).map(
+                    |aligned_result| {
+                        WsResultMessage::Success(SuccessResultMessage {
+                            message_id: success.message_id.clone(),
+                            result: aligned_result,
+                        })
+                    },
+                )
+            }
+            WsResultMessage::Error(_) => None,
+        };
+        let json = format_json_unquoted_bigint(aligned.as_ref().unwrap_or(result))
+            .map_err(|e| SessionError::Codec(e.to_string()))?;
+        Self::push_text_locked(&mut st, json, now_ms);
+        drop(st);
+        self.outbound_notify.notify_waiters();
+        Ok(())
+    }
+
+    /// Send a [`SuccessResultMessage`] via [`Self::send_result_message`].
     pub fn send_success(
         &self,
         message_id: impl Into<String>,
@@ -1246,9 +1506,7 @@ impl WebSocketSession {
     ) -> Result<(), SessionError> {
         let msg = SuccessResultMessage::try_new(message_id, result)
             .map_err(|e| SessionError::Codec(e.to_string()))?;
-        let json =
-            format_json_unquoted_bigint(&msg).map_err(|e| SessionError::Codec(e.to_string()))?;
-        self.send_reliable(json)
+        self.send_result_message(&WsResultMessage::Success(msg))
     }
 
     /// Send an [`ErrorResultMessage`] via [`Self::send_reliable`].
@@ -1286,51 +1544,68 @@ impl WebSocketSession {
 
         let cap = st.outbox_capacity;
         if pinned {
-            if st.outbox.len() >= cap && !st.evict_for_pinned() {
-                // All entries in outbox are pinned and capacity is exhausted: close with 1011
-                let cleanups = st.close_internal(
-                    CLOSE_CODE_STALL_OR_OVERFLOW,
-                    "Pinned outbox capacity exceeded",
-                    now_ms,
-                );
-                self.closed_flag.store(true, Ordering::Relaxed);
-                drop(st);
-                for (nid, sid, cb) in cleanups {
-                    if let Some(f) = cb {
-                        f(nid, sid);
-                    }
-                }
-                self.outbound_notify.notify_waiters();
-                return Err(SessionError::PinnedOutboxOverflow {
-                    session_id: self.session_id.clone(),
-                    capacity: cap,
-                });
-            }
-            st.outbox.push_back(OutboxEntry::Ordered {
-                frame: text,
-                pinned: true,
-            });
-        } else {
-            if st.outbox.len() >= cap {
-                if let Some(drop_idx) = st.outbox.iter().position(OutboxEntry::is_droppable) {
-                    st.outbox.remove(drop_idx);
-                    st.dropped_event_count = st.dropped_event_count.saturating_add(1);
-                    st.outbox.push_back(OutboxEntry::Ordered {
-                        frame: text,
-                        pinned: false,
-                    });
-                } else {
-                    // Outbox is full of pinned/coalescable entries; drop the incoming droppable frame
-                    st.dropped_event_count = st.dropped_event_count.saturating_add(1);
-                }
-            } else {
+            return self.queue_pinned_locked(
+                st,
+                OutboxEntry::Ordered {
+                    frame: text,
+                    pinned: true,
+                },
+                now_ms,
+            );
+        }
+        if st.outbox.len() >= cap {
+            if let Some(drop_idx) = st.outbox.iter().position(OutboxEntry::is_droppable) {
+                st.outbox.remove(drop_idx);
+                st.dropped_event_count = st.dropped_event_count.saturating_add(1);
                 st.outbox.push_back(OutboxEntry::Ordered {
                     frame: text,
                     pinned: false,
                 });
+            } else {
+                // Outbox is full of pinned/coalescable entries; drop the incoming droppable frame
+                st.dropped_event_count = st.dropped_event_count.saturating_add(1);
             }
+        } else {
+            st.outbox.push_back(OutboxEntry::Ordered {
+                frame: text,
+                pinned: false,
+            });
         }
 
+        st.update_flush_watchdog_clock(now_ms);
+        Ok(())
+    }
+
+    /// Queue `entry` as a pinned entry: evict a droppable or else a coalescable entry when the
+    /// outbox is full, and close the session with `1011` when pinned entries alone fill it.
+    fn queue_pinned_locked(
+        &self,
+        mut st: std::sync::MutexGuard<'_, SessionState>,
+        entry: OutboxEntry,
+        now_ms: u64,
+    ) -> Result<(), SessionError> {
+        let cap = st.outbox_capacity;
+        if st.outbox.len() >= cap && !st.evict_for_pinned() {
+            // All entries in outbox are pinned and capacity is exhausted: close with 1011
+            let cleanups = st.close_internal(
+                CLOSE_CODE_STALL_OR_OVERFLOW,
+                "Pinned outbox capacity exceeded",
+                now_ms,
+            );
+            self.closed_flag.store(true, Ordering::Relaxed);
+            drop(st);
+            for (nid, sid, cb) in cleanups {
+                if let Some(f) = cb {
+                    f(nid, sid);
+                }
+            }
+            self.outbound_notify.notify_waiters();
+            return Err(SessionError::PinnedOutboxOverflow {
+                session_id: self.session_id.clone(),
+                capacity: cap,
+            });
+        }
+        st.outbox.push_back(entry);
         st.update_flush_watchdog_clock(now_ms);
         Ok(())
     }
@@ -1388,18 +1663,31 @@ impl WebSocketSession {
             return Ok(());
         }
 
-        // Check if an entry with `norm_key` already exists in the outbox
-        for entry in &mut st.outbox {
-            if let OutboxEntry::Coalescable {
-                key: existing_key,
-                build_fn: existing_fn,
-            } = entry
-                && *existing_key == norm_key
-            {
-                *existing_fn = Box::new(build_fn);
-                st.coalesced_event_count = st.coalesced_event_count.saturating_add(1);
-                return Ok(());
-            }
+        Self::queue_coalescable_locked(
+            &mut st,
+            OutboxEntry::Coalescable {
+                key: norm_key,
+                build_fn: Box::new(build_fn),
+            },
+            now_ms,
+        );
+        Ok(())
+    }
+
+    /// Queue coalescable `entry` latest-wins under its key: an entry with the same key is replaced
+    /// in place (preserving first-seen ordering); otherwise the entry is appended after evicting a
+    /// droppable or else a coalescable entry when the outbox is full, or dropped when pinned entries
+    /// fill it.
+    fn queue_coalescable_locked(st: &mut SessionState, entry: OutboxEntry, now_ms: u64) {
+        let existing = entry.coalesce_key().and_then(|key| {
+            st.outbox
+                .iter()
+                .position(|queued| queued.coalesce_key() == Some(key))
+        });
+        if let Some(idx) = existing {
+            st.outbox[idx] = entry;
+            st.coalesced_event_count = st.coalesced_event_count.saturating_add(1);
+            return;
         }
 
         let cap = st.outbox_capacity;
@@ -1413,15 +1701,42 @@ impl WebSocketSession {
             } else {
                 // Outbox is full of pinned entries
                 st.dropped_event_count = st.dropped_event_count.saturating_add(1);
-                return Ok(());
+                return;
             }
         }
 
-        st.outbox.push_back(OutboxEntry::Coalescable {
-            key: norm_key,
-            build_fn: Box::new(build_fn),
-        });
+        st.outbox.push_back(entry);
         st.update_flush_watchdog_clock(now_ms);
+    }
+
+    /// Send a `node_added` or `node_updated` as `delivery` says. The frame is serialized only when
+    /// it reaches the wire buffer and then carries the `available` that the session's availability
+    /// record holds (ticket 30).
+    fn send_node_data_event(
+        &self,
+        event: EventMessage,
+        delivery: NodeDataDelivery,
+    ) -> Result<(), SessionError> {
+        let now_ms = (self.clock_ms)();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::ensure_open_locked(&st, &self.session_id)?;
+
+        if st.backpressure_mode == BackpressureMode::Direct && st.outbox.is_empty() {
+            let text = node_data_frame(&event, &mut st.node_availability).ok_or_else(|| {
+                SessionError::Codec(format!("cannot serialize {:?}", event.event))
+            })?;
+            Self::push_text_locked(&mut st, text, now_ms);
+            drop(st);
+            self.outbound_notify.notify_waiters();
+            return Ok(());
+        }
+
+        let pinned = matches!(delivery, NodeDataDelivery::Pinned);
+        let entry = OutboxEntry::NodeData { event, delivery };
+        if pinned {
+            return self.queue_pinned_locked(st, entry, now_ms);
+        }
+        Self::queue_coalescable_locked(&mut st, entry, now_ms);
         Ok(())
     }
 
@@ -1479,19 +1794,19 @@ impl WebSocketSession {
         if let Some(entry) = pending {
             let event = EventMessage::node_updated(&entry.latest_node)
                 .map_err(|e| SessionError::Codec(e.to_string()))?;
-            let json = format_json_unquoted_bigint(&event)
-                .map_err(|e| SessionError::Codec(e.to_string()))?;
 
             let now_ms = (self.clock_ms)();
             {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 Self::ensure_open_locked(&st, &self.session_id)?;
-                if let Some(idx) = st.outbox.iter().position(
-                    |e| matches!(e, OutboxEntry::Coalescable { key, .. } if *key == norm_key),
-                ) {
-                    st.outbox[idx] = OutboxEntry::Ordered {
-                        frame: json,
-                        pinned: true,
+                if let Some(idx) = st
+                    .outbox
+                    .iter()
+                    .position(|queued| queued.coalesce_key() == Some(norm_key.as_str()))
+                {
+                    st.outbox[idx] = OutboxEntry::NodeData {
+                        event,
+                        delivery: NodeDataDelivery::Pinned,
                     };
                     st.coalesced_event_count = st.coalesced_event_count.saturating_add(1);
                     st.update_flush_watchdog_clock(now_ms);
@@ -1499,7 +1814,7 @@ impl WebSocketSession {
                 }
             }
 
-            self.send_ordered(json, true)?;
+            self.send_node_data_event(event, NodeDataDelivery::Pinned)?;
             return Ok(true);
         }
 
@@ -1509,7 +1824,7 @@ impl WebSocketSession {
         if let Some(idx) = st
             .outbox
             .iter()
-            .position(|e| matches!(e, OutboxEntry::Coalescable { key, .. } if *key == norm_key))
+            .position(|queued| queued.coalesce_key() == Some(norm_key.as_str()))
         {
             let old = std::mem::replace(
                 &mut st.outbox[idx],
@@ -1518,11 +1833,19 @@ impl WebSocketSession {
                     pinned: true,
                 },
             );
-            let frame = old.into_frame_string();
-            st.outbox[idx] = OutboxEntry::Ordered {
-                frame,
-                pinned: true,
+            let promoted = match old {
+                OutboxEntry::NodeData { event, .. } => OutboxEntry::NodeData {
+                    event,
+                    delivery: NodeDataDelivery::Pinned,
+                },
+                other => OutboxEntry::Ordered {
+                    frame: other
+                        .into_frame_string(&mut st.node_availability)
+                        .unwrap_or_default(),
+                    pinned: true,
+                },
             };
+            st.outbox[idx] = promoted;
             st.update_flush_watchdog_clock(now_ms);
             return Ok(true);
         }
@@ -1552,9 +1875,7 @@ impl WebSocketSession {
         for entry in due_entries {
             let event = EventMessage::node_updated(&entry.latest_node)
                 .map_err(|e| SessionError::Codec(e.to_string()))?;
-            let json = format_json_unquoted_bigint(&event)
-                .map_err(|e| SessionError::Codec(e.to_string()))?;
-            self.send_coalescable(format!("node_updated:{}", entry.node_id), json)?;
+            self.send_node_data_event(event, NodeDataDelivery::node_updated(entry.node_id))?;
         }
         Ok(count)
     }
@@ -1564,12 +1885,84 @@ impl WebSocketSession {
         self.flush_due_node_updates_at((self.clock_ms)())
     }
 
+    /// Deliver an availability announcement from the connectivity watcher: a `node_updated` whose
+    /// `available` is the Commissioned Node's new value (ticket 30).
+    ///
+    /// The session records the value before anything else, so every later frame that carries the
+    /// node's `MatterNodeData` (`node_added`, `node_updated` from any producer, including the
+    /// debounce and outbox coalescing, and command results) carries it as well, and no client
+    /// receives an older `available` after a newer one. While the `start_listening` gate is closed,
+    /// the latest announcement per node is held and sent as soon as the gate opens.
+    pub fn deliver_availability_announcement(
+        &self,
+        event: &EventMessage,
+    ) -> Result<bool, SessionError> {
+        let announced = (event.event == EventName::NodeUpdated)
+            .then(|| commissioned_node_availability(&event.data))
+            .flatten();
+        let Some((node_id, available)) = announced else {
+            return Err(SessionError::InvalidAvailabilityAnnouncement(format!(
+                "expected a Commissioned Node `node_updated`, got {:?}",
+                event.event
+            )));
+        };
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closed {
+                return Ok(false);
+            }
+            st.node_availability.announce(node_id, available);
+            if !st.listening_started {
+                st.held_availability_announcements
+                    .insert(node_id, event.clone());
+                return Ok(false);
+            }
+        }
+        self.send_node_data_event(event.clone(), NodeDataDelivery::node_updated(node_id))?;
+        Ok(true)
+    }
+
+    /// Record `available` for Commissioned Node `node_id` without sending a frame: the connectivity
+    /// watcher's fallback when it cannot build the node's `node_updated` (ticket 30). Every later
+    /// frame that carries the node's `available` takes the recorded value, as after
+    /// [`Self::deliver_availability_announcement`], so no frame carries the older one.
+    pub fn record_node_availability(
+        &self,
+        node_id: u64,
+        available: bool,
+    ) -> Result<(), SessionError> {
+        if is_test_node_id(node_id) {
+            return Err(SessionError::InvalidAvailabilityAnnouncement(format!(
+                "Test Node {node_id} keeps the `available` of its dump"
+            )));
+        }
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .node_availability
+            .announce(node_id, available);
+        Ok(())
+    }
+
     /// Deliver an [`EventMessage`] to this session, enforcing the `start_listening` gate,
     /// per-feature opt-in flags, pre-`endpoint_added` `node_updated` flush ordering, and the
     /// appropriate backpressure delivery tier (`send_reliable`, `send_ordered`, or `send_coalescable`).
+    ///
+    /// `node_added` and `node_updated` take the `available` of the session's availability record
+    /// when they reach the wire buffer (see [`Self::deliver_availability_announcement`]).
     pub fn deliver_event(&self, event: &EventMessage) -> Result<bool, SessionError> {
         if self.is_closed() {
             return Ok(false);
+        }
+
+        if event.event == EventName::NodeRemoved
+            && let Some(node_id) = event.data.as_u64()
+        {
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .held_availability_announcements
+                .remove(&node_id);
         }
 
         match event.event {
@@ -1618,6 +2011,20 @@ impl WebSocketSession {
                 .and_then(serde_json::Value::as_u64)
         {
             self.flush_node_updated_for(node_id)?;
+        }
+
+        match event.event {
+            EventName::NodeAdded => {
+                self.send_node_data_event(event.clone(), NodeDataDelivery::Pinned)?;
+                return Ok(true);
+            }
+            EventName::NodeUpdated => {
+                if let DeliveryClass::Coalescable { key } = classify_event(event) {
+                    self.send_node_data_event(event.clone(), NodeDataDelivery::coalescable(&key))?;
+                    return Ok(true);
+                }
+            }
+            _ => {}
         }
 
         let json =
@@ -2018,8 +2425,7 @@ impl WebSocketSession {
             && st.simulated_buffered_bytes == 0
             && let Some(entry) = st.outbox.pop_front()
         {
-            let text = entry.into_frame_string();
-            st.push_wire_frame(WsOutboundFrame::Text(text), now_ms);
+            Self::push_outbox_entry_locked(&mut st, entry, now_ms);
         }
         let frame = st.wire_frames.pop_front()?;
         let len = frame.byte_len();
@@ -2030,8 +2436,7 @@ impl WebSocketSession {
                 let Some(entry) = st.outbox.pop_front() else {
                     break;
                 };
-                let text = entry.into_frame_string();
-                st.push_wire_frame(WsOutboundFrame::Text(text), now_ms);
+                Self::push_outbox_entry_locked(&mut st, entry, now_ms);
             }
             if st.outbox.is_empty() && st.total_buffered_bytes() <= st.high_water_bytes {
                 st.backpressure_mode = BackpressureMode::Direct;

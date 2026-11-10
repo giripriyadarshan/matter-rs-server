@@ -1665,6 +1665,8 @@ pub struct WebSocketControllerHandler {
     shutting_down: Arc<AtomicBool>,
     next_session_seq: Arc<AtomicU64>,
     state: Arc<Mutex<HandlerMutableState>>,
+    /// The connectivity watcher that keeps every Commissioned Node's `available` (ticket 30).
+    availability_watcher: crate::node_availability::NodeAvailabilityWatcher,
 }
 
 impl fmt::Debug for WebSocketControllerHandler {
@@ -1675,6 +1677,33 @@ impl fmt::Debug for WebSocketControllerHandler {
             .field("auto_subscription_enabled", &snap.auto_subscription_enabled)
             .field("test_node_count", &snap.test_node_count)
             .finish()
+    }
+}
+
+pub use crate::node_availability::{
+    RECONNECT_ATTEMPTS_KEEPING_AVAILABILITY, next_node_availability,
+};
+
+/// The handler's side of the connectivity watcher (ticket 30).
+impl crate::node_availability::NodeAvailabilityHost for WebSocketControllerHandler {
+    fn controller(&self) -> &MatterController {
+        &self.controller
+    }
+
+    async fn node_updated(&self, node_id: u64, available: bool) -> Result<EventMessage, String> {
+        let mut node_data = self
+            .build_commissioned_node_data(node_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        node_data.available = available;
+        EventMessage::node_updated(&node_data).map_err(|e| e.to_string())
+    }
+
+    fn for_each_session(&self, deliver: &mut dyn FnMut(&WebSocketSession)) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for session in st.sessions.values() {
+            deliver(session);
+        }
     }
 }
 
@@ -1799,6 +1828,7 @@ impl WebSocketControllerHandler {
             shutting_down: Arc::new(AtomicBool::new(false)),
             next_session_seq: Arc::new(AtomicU64::new(1)),
             state,
+            availability_watcher: crate::node_availability::NodeAvailabilityWatcher::new(),
         });
 
         *reinterview_task
@@ -2326,6 +2356,9 @@ impl WebSocketControllerHandler {
                     .await;
             }
         });
+
+        // 6. Bridge Node Subscription connectivity to `available` and `node_updated` (ticket 30)
+        self.availability_watcher.start(&rt, self);
     }
 
     fn forward_to_raw_subscriptions(
@@ -2567,6 +2600,7 @@ impl WebSocketControllerHandler {
     /// Broadcast `server_shutdown` and close all active [`WebSocketSession`]s.
     pub fn shutdown_all_sessions(&self) {
         self.shutting_down.store(true, Ordering::Relaxed);
+        self.availability_watcher.stop();
         let shutdown_ev = EventMessage::server_shutdown();
         let sessions = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2773,7 +2807,18 @@ impl WebSocketControllerHandler {
             Err(err) => WsResultMessage::Error(err.to_error_result(message_id)),
         };
 
-        session.send_result_message(&result_msg)?;
+        // `IcdStateData` carries the node's `available` but not its node ID, so the reply is
+        // stamped with the request's to take the session's recorded value (ticket 30).
+        let icd_state_node_id = matches!(
+            cmd.command,
+            ApiCommand::GetIcdState | ApiCommand::RegisterIcd | ApiCommand::UnregisterIcd
+        )
+        .then(|| Self::require_node_id(&cmd.args).ok())
+        .flatten();
+        match icd_state_node_id {
+            Some(node_id) => session.send_result_message_for_node(&result_msg, node_id)?,
+            None => session.send_result_message(&result_msg)?,
+        }
         if is_start_listening && matches!(result_msg, WsResultMessage::Success(_)) {
             session.set_listening_started(true);
         }
@@ -3223,11 +3268,12 @@ impl WebSocketControllerHandler {
             .cloned()
             .unwrap_or_else(|| get_date_as_string(rec.last_seen_at.unwrap_or(rec.commissioned_at)));
 
-        let available = if let Ok(node) = self.controller.node(node_id).await {
-            !matches!(node.connectivity(), NodeConnectivity::Disconnected)
-                || rec.lifecycle_state == NodeLifecycleState::Operational
-        } else {
-            rec.lifecycle_state == NodeLifecycleState::Operational
+        // Watch the node here as well (ticket 30): the connectivity watcher reaches every node only
+        // after its first listing or `NodeEvent::Commissioned`, so a node commissioned a moment ago
+        // can be built first, and its `available` must not be served without a watch behind it.
+        let available = match self.controller.node(node_id).await {
+            Ok(node) => self.availability_watcher.watch_and_read(&node),
+            Err(_) => false,
         };
 
         let is_bridge = is_bridge_node(&attributes);
@@ -5965,12 +6011,17 @@ impl WebSocketControllerHandler {
             Some("SIT".to_string())
         };
 
+        // Awake only while the Node Subscription reports, not while a LIT ICD sleeps (ticket 30).
+        let awake =
+            self.controller.node(node_id).await.is_ok_and(|node| {
+                matches!(node.connectivity(), NodeConnectivity::Connected { .. })
+            });
         Ok(IcdStateData {
             supported,
             lit_supported,
             registered,
             operating_mode,
-            awake: supported.then_some(nd.available),
+            awake: supported.then_some(awake),
             available: Some(nd.available),
             next_expected_checkin: None,
         })

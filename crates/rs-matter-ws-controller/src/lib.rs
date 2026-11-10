@@ -9,6 +9,7 @@ pub mod handler;
 pub mod http_client;
 pub mod legacy;
 pub mod loaders;
+mod node_availability;
 pub mod ota_upload;
 pub mod services;
 pub mod session;
