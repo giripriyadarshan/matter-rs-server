@@ -37,7 +37,9 @@ pub const DEFAULT_WINDOW_MS: u64 = 20_000;
 pub const DEFAULT_FIRST_BATCH_MS: u64 = 5_000;
 /// Default trailing debounce for streaming diagnostic updates (`5 seconds` = `5_000` ms).
 pub const DEFAULT_DEBOUNCE_MS: u64 = 5_000;
-/// Default OTBR REST probe TCP port (`8081`).
+/// Default OTBR REST probe TCP port (`8081`). This is the only definition: the Matter Server's
+/// `--thread-rest-probe-port` / `THREAD_REST_PROBE_PORT` default and the default of
+/// [`WebSocketControllerConfig`](crate::handler::WebSocketControllerConfig) name this constant.
 pub const DEFAULT_REST_PROBE_PORT: u16 = 8081;
 /// Default OTBR REST probe timeout (`3 seconds` = `3_000` ms).
 pub const DEFAULT_REST_PROBE_TIMEOUT_MS: u64 = 3_000;

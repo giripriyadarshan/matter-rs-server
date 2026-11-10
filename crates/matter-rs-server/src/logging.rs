@@ -60,9 +60,7 @@ pub struct RawLogLevelValue(pub String);
 ///
 /// Accepts `"fatal"` (normalized to `"critical"`), `"warn"` (normalized to `"warning"`),
 /// and `"verbose"` (normalized to `"debug"`), case-insensitively.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "RawLogLevelValue", into = "String")]
 pub enum LogLevelValue {
     /// Critical / fatal conditions (`"critical"`).
@@ -74,7 +72,6 @@ pub enum LogLevelValue {
     /// Normal but significant conditions (`"notice"`).
     Notice,
     /// Informational messages (`"info"`).
-    #[default]
     Info,
     /// Debug / verbose messages (`"debug"`).
     Debug,
@@ -154,6 +151,13 @@ impl LogLevelValue {
     #[must_use]
     pub const fn allows(self, event_level: Self) -> bool {
         (event_level as u8) <= (self as u8)
+    }
+}
+
+impl Default for LogLevelValue {
+    /// Returns [`DEFAULT_LOG_LEVEL`], the only definition of the default log level.
+    fn default() -> Self {
+        DEFAULT_LOG_LEVEL
     }
 }
 
@@ -285,7 +289,7 @@ impl fmt::Debug for DynamicLogController {
 
 impl Default for DynamicLogController {
     fn default() -> Self {
-        Self::new(LogLevelValue::Info, None)
+        Self::new(DEFAULT_LOG_LEVEL, None)
     }
 }
 

@@ -9,13 +9,17 @@ use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
-use crate::logging::{LogLevelValue, validate_log_file_path};
+use crate::logging::{DEFAULT_LOG_LEVEL, LogLevelValue, validate_log_file_path};
 
 /// Canonical binary name displayed in `--help` output.
 pub const BINARY_NAME: &str = "matter-server";
 
 /// Canonical binary description displayed in `--help` output.
 pub const BINARY_DESCRIPTION: &str = "Matter Controller Server using WebSockets.";
+
+/// Default `--storage-path` directory name (`.matter_server`), joined to `HOME` or `USERPROFILE`
+/// (`~/.matter_server` in `--help`), or used alone when neither is set.
+pub const DEFAULT_STORAGE_DIR_NAME: &str = ".matter_server";
 
 /// Default Matter Vendor ID (`0xFFF1` / `65521`).
 pub const DEFAULT_VENDOR_ID: u16 = 0xFFF1;
@@ -32,8 +36,10 @@ pub const DEFAULT_OTA_UPLOAD_MAX_IN_FLIGHT: usize = 5;
 /// Default maximum OTA upload payload size in MiB (`64`).
 pub const DEFAULT_OTA_UPLOAD_MAX_SIZE_MB: u64 = 64;
 
-/// Default OpenThread Border Router REST probe port (`8081`).
-pub const DEFAULT_THREAD_REST_PROBE_PORT: u16 = 8081;
+/// Default OpenThread Border Router REST probe port (`8081`), defined once as the Thread
+/// diagnostics default [`rs_matter_ws_controller::thread_diag::DEFAULT_REST_PROBE_PORT`].
+pub const DEFAULT_THREAD_REST_PROBE_PORT: u16 =
+    rs_matter_ws_controller::thread_diag::DEFAULT_REST_PROBE_PORT;
 
 /// Default Custom Cluster Poller interval in seconds (`60`).
 pub const DEFAULT_CUSTOM_CLUSTER_POLL_INTERVAL: u64 = 60;
@@ -182,10 +188,10 @@ fn default_storage_path() -> PathBuf {
     if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
         let trimmed = home.trim();
         if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join(".matter_server");
+            return PathBuf::from(trimmed).join(DEFAULT_STORAGE_DIR_NAME);
         }
     }
-    PathBuf::from(".matter_server")
+    PathBuf::from(DEFAULT_STORAGE_DIR_NAME)
 }
 
 const fn default_vendor_id() -> u16 {
@@ -201,7 +207,7 @@ const fn default_port() -> u16 {
 }
 
 fn default_log_level() -> LogLevelValue {
-    LogLevelValue::Info
+    DEFAULT_LOG_LEVEL
 }
 
 const fn default_ota_upload_max_in_flight() -> usize {
@@ -370,7 +376,7 @@ impl Default for CliOptions {
             listen_address: Vec::new(),
             primary_interface: None,
             default_fabric_label: None,
-            log_level: LogLevelValue::Info,
+            log_level: DEFAULT_LOG_LEVEL,
             log_file: None,
             bluetooth_adapter: None,
             ble_proxy: false,
@@ -545,7 +551,7 @@ impl CliOptions {
         if let Some(home) = env_map.get("HOME").or_else(|| env_map.get("USERPROFILE")) {
             let trimmed = home.trim();
             if !trimmed.is_empty() {
-                options.storage_path = PathBuf::from(trimmed).join(".matter_server");
+                options.storage_path = PathBuf::from(trimmed).join(DEFAULT_STORAGE_DIR_NAME);
             }
         }
 
@@ -1041,22 +1047,22 @@ impl CliOptions {
         format!(
             "{BINARY_NAME} - {BINARY_DESCRIPTION}\n\n\
              Options:\n  \
-               --storage-path <path>                  Storage path (env: STORAGE_PATH, default: ~/.matter_server)\n  \
-               --vendorid <id>                        Vendor ID (env: VENDOR_ID, default: 0xfff1)\n  \
-               --fabricid <id>                        Fabric ID (env: FABRIC_ID, default: 1)\n  \
-               --port <port>                          Listen port (env: PORT, default: 5580)\n  \
+               --storage-path <path>                  Storage path (env: STORAGE_PATH, default: ~/{DEFAULT_STORAGE_DIR_NAME})\n  \
+               --vendorid <id>                        Vendor ID (env: VENDOR_ID, default: {DEFAULT_VENDOR_ID:#x})\n  \
+               --fabricid <id>                        Fabric ID (env: FABRIC_ID, default: {DEFAULT_FABRIC_ID})\n  \
+               --port <port>                          Listen port (env: PORT, default: {DEFAULT_PORT})\n  \
                --listen-address <address>             Listen address, interface, or Unix socket (env: LISTEN_ADDRESS)\n  \
                --primary-interface <interface>        Primary mDNS network interface (env: PRIMARY_INTERFACE)\n  \
                --default-fabric-label <label>         Locked default fabric label (env: DEFAULT_FABRIC_LABEL)\n  \
-               --log-level <level>                    Log level (env: LOG_LEVEL, default: info)\n  \
+               --log-level <level>                    Log level (env: LOG_LEVEL, default: {DEFAULT_LOG_LEVEL})\n  \
                --log-file <path>                      Rotating log file path (env: LOG_FILE)\n  \
                --bluetooth-adapter [id]               Bluetooth HCI adapter ID (env: BLUETOOTH_ADAPTER)\n  \
                --ble-proxy [value]                    Enable WebSocket BLE Proxy (env: BLE_PROXY)\n  \
                --enable-test-net-dcl [value]          Enable TestNet DCL (env: ENABLE_TEST_NET_DCL)\n  \
                --disable-ota [value]                  Disable OTA updates (env: DISABLE_OTA)\n  \
                --ota-provider-dir <path>              Local OTA provider directory (env: OTA_PROVIDER_DIR)\n  \
-               --ota-upload-max-in-flight <count>     Max concurrent OTA uploads (env: OTA_UPLOAD_MAX_IN_FLIGHT, default: 5)\n  \
-               --ota-upload-max-size-mb <size>        Max OTA upload size in MiB (env: OTA_UPLOAD_MAX_SIZE_MB, default: 64)\n  \
+               --ota-upload-max-in-flight <count>     Max concurrent OTA uploads (env: OTA_UPLOAD_MAX_IN_FLIGHT, default: {DEFAULT_OTA_UPLOAD_MAX_IN_FLIGHT})\n  \
+               --ota-upload-max-size-mb <size>        Max OTA upload size in MiB (env: OTA_UPLOAD_MAX_SIZE_MB, default: {DEFAULT_OTA_UPLOAD_MAX_SIZE_MB})\n  \
                --enable-time-sync [value]             Enable automatic TimeSynchronization (env: ENABLE_TIME_SYNC)\n  \
                --disable-dashboard [value]            Disable web dashboard (env: DISABLE_DASHBOARD)\n  \
                --production-mode [value]              Enable dashboard production mode (env: PRODUCTION_MODE)\n  \
@@ -1067,8 +1073,8 @@ impl CliOptions {
                --dcl-offline [value]                  Never contact network DCL (env: DCL_OFFLINE)\n  \
                --disable-dcl-seed [value]             Disable bundled DCL seed (env: DISABLE_DCL_SEED)\n  \
                --disable-thread-diagnostics [value]   Disable Thread diagnostics (env: DISABLE_THREAD_DIAGNOSTICS)\n  \
-               --thread-rest-probe-port <port>        OTBR REST probe port (env: THREAD_REST_PROBE_PORT, default: 8081)\n  \
-               --custom-cluster-poll-interval <secs>  Custom cluster poll interval (env: CUSTOM_CLUSTER_POLL_INTERVAL, default: 60)\n  \
+               --thread-rest-probe-port <port>        OTBR REST probe port (env: THREAD_REST_PROBE_PORT, default: {DEFAULT_THREAD_REST_PROBE_PORT})\n  \
+               --custom-cluster-poll-interval <secs>  Custom cluster poll interval (env: CUSTOM_CLUSTER_POLL_INTERVAL, default: {DEFAULT_CUSTOM_CLUSTER_POLL_INTERVAL})\n  \
                --disable-auto-subscription [value]    Disable automatic node subscriptions (env: DISABLE_AUTO_SUBSCRIPTION)\n"
         )
     }
