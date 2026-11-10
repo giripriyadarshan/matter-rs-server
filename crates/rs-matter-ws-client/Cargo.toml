@@ -10,12 +10,9 @@ description = "Wire-protocol models and async WebSocket client for Matter Contro
 workspace = true
 
 [dependencies]
-base64 = "0.22"
-bytes = "1.11"
-hex = "0.4"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0", features = ["arbitrary_precision", "raw_value"] }
-sha2 = "0.10"
-thiserror = "2.0"
-tokio = { version = "1.50", features = ["full"] }
-tracing = "0.1"
+base64 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }

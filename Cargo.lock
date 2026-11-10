@@ -716,18 +716,14 @@ name = "matter-rs-server"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "bytes",
  "hex",
  "rs-matter-controller",
  "rs-matter-ws-client",
  "rs-matter-ws-controller",
  "serde",
  "serde_json",
- "sha2",
  "thiserror",
  "tokio",
- "tokio-stream",
- "tokio-util",
  "tracing",
  "tracing-subscriber",
 ]
@@ -1110,14 +1106,11 @@ name = "rs-matter-ws-client"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "bytes",
- "hex",
  "serde",
  "serde_json",
  "sha2",
  "thiserror",
  "tokio",
- "tracing",
 ]
 
 [[package]]
@@ -1125,14 +1118,8 @@ name = "rs-matter-ws-controller"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "bytes",
- "chacha20poly1305",
  "getrandom 0.2.17",
  "hex",
- "hkdf",
- "hmac",
- "p256",
- "rand_core 0.6.4",
  "reqwest",
  "rs-matter-controller",
  "rs-matter-ws-client",
@@ -1141,8 +1128,6 @@ dependencies = [
  "sha2",
  "thiserror",
  "tokio",
- "tokio-stream",
- "tokio-util",
  "tracing",
 ]
 

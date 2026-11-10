@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -233,15 +233,95 @@ fn toml_value<'a>(
         .map(|(_, _, v)| v.as_str())
 }
 
-fn toml_inline_table_value<'a>(inline_table: &'a str, key: &str) -> Option<&'a str> {
-    inline_table
-        .trim()
-        .strip_prefix('{')?
-        .strip_suffix('}')?
-        .split(',')
-        .filter_map(|pair| pair.split_once('='))
-        .find(|(k, _)| k.trim() == key)
-        .map(|(_, v)| v.trim().trim_matches('"'))
+/// The host target triple from `rustc -vV` (the `RUSTC` override first, as Cargo does), for
+/// `cargo metadata --filter-platform`.
+fn host_target_triple() -> String {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let output = Command::new(&rustc)
+        .arg("-vV")
+        .output()
+        .unwrap_or_else(|err| panic!("run `{} -vV`: {err}", rustc.to_string_lossy()));
+    assert!(
+        output.status.success(),
+        "`{} -vV` failed:\n{}",
+        rustc.to_string_lossy(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix("host:"))
+        .map(|host| host.trim().to_string())
+        .filter(|host| !host.is_empty())
+        .unwrap_or_else(|| panic!("`{} -vV` reports no `host:` line", rustc.to_string_lossy()))
+}
+
+const UPSTREAM_CONTROLLER_PACKAGE: &str = "rs-matter-controller";
+
+/// Maps the `manifest_path` of every `rs-matter-controller` package that a workspace member
+/// depends on directly, according to the `resolve` graph of `cargo metadata --format-version 1`
+/// JSON, to the names of those members. Wherever the dependency is declared (once in the root
+/// `[workspace.dependencies]` or in a member manifest), Cargo has already resolved it, so this never
+/// parses `path` entries. Returns an error naming what is missing instead of an empty map, so the
+/// upstream lockstep check cannot pass vacuously.
+fn upstream_controller_manifests(
+    metadata: &serde_json::Value,
+) -> Result<BTreeMap<PathBuf, BTreeSet<String>>, String> {
+    let packages = metadata["packages"]
+        .as_array()
+        .ok_or("cargo metadata JSON has no `packages` array")?;
+    let package = |id: &serde_json::Value| packages.iter().find(|package| package["id"] == *id);
+    let members = metadata["workspace_members"]
+        .as_array()
+        .ok_or("cargo metadata JSON has no `workspace_members` array")?;
+    let nodes = metadata["resolve"]["nodes"].as_array().ok_or(
+        "cargo metadata JSON has no `resolve.nodes` dependency graph (it must not run with \
+         `--no-deps`), so the upstream `rs-matter-controller` manifest cannot be resolved",
+    )?;
+    let mut manifests: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
+    for member_id in members {
+        let member = package(member_id)
+            .and_then(|member| member["name"].as_str())
+            .ok_or_else(|| {
+                format!("workspace member {member_id} is not in cargo metadata `packages`")
+            })?;
+        let node = nodes
+            .iter()
+            .find(|node| node["id"] == *member_id)
+            .ok_or_else(|| {
+                format!("workspace member `{member}` is not in cargo metadata `resolve.nodes`")
+            })?;
+        for dependency in node["deps"].as_array().into_iter().flatten() {
+            let dependency_package = package(&dependency["pkg"]).ok_or_else(|| {
+                format!(
+                    "dependency {} of `{member}` is not in cargo metadata `packages`",
+                    dependency["pkg"]
+                )
+            })?;
+            if dependency_package["name"] != UPSTREAM_CONTROLLER_PACKAGE {
+                continue;
+            }
+            let manifest_path = dependency_package["manifest_path"].as_str().ok_or_else(|| {
+                format!(
+                    "cargo metadata reports no `manifest_path` for `{UPSTREAM_CONTROLLER_PACKAGE}` \
+                     ({}), the dependency of `{member}`",
+                    dependency["pkg"]
+                )
+            })?;
+            manifests
+                .entry(PathBuf::from(manifest_path))
+                .or_default()
+                .insert(member.to_string());
+        }
+    }
+    if manifests.is_empty() {
+        return Err(format!(
+            "no workspace member depends on `{UPSTREAM_CONTROLLER_PACKAGE}` according to cargo \
+             metadata, so the upstream edition and rust-version lockstep cannot be verified; \
+             declare the upstream path dependency once in the root `[workspace.dependencies]` and \
+             inherit it with `{UPSTREAM_CONTROLLER_PACKAGE} = {{ workspace = true }}`"
+        ));
+    }
+    Ok(manifests)
 }
 
 /// Resolves a package's effective `[package]` `key` the way Cargo does: the package's own value,
@@ -363,20 +443,27 @@ fn workspace_toolchain_edition_and_msrv_invariants() {
         );
     }
 
+    // Full metadata (not `--no-deps`): its resolve graph locates upstream wherever the dependency is
+    // declared. `--filter-platform` spares an `--offline` run the packages of other targets (such as
+    // the wasm-only `js-sys`), and `--locked` keeps this test from ever rewriting `Cargo.lock`.
+    let host_triple = host_target_triple();
     let metadata_output = Command::new(env!("CARGO"))
         .current_dir(&root)
         .args([
             "metadata",
-            "--no-deps",
             "--offline",
+            "--locked",
             "--format-version",
             "1",
+            "--filter-platform",
+            &host_triple,
         ])
         .output()
         .expect("run cargo metadata");
     assert!(
         metadata_output.status.success(),
-        "cargo metadata failed:\n{}",
+        "cargo metadata failed, so neither the workspace members nor the upstream \
+         `{UPSTREAM_CONTROLLER_PACKAGE}` manifest can be resolved:\n{}",
         String::from_utf8_lossy(&metadata_output.stderr)
     );
     let metadata: serde_json::Value =
@@ -406,7 +493,6 @@ fn workspace_toolchain_edition_and_msrv_invariants() {
         "cargo metadata reported no workspace member manifests"
     );
 
-    let mut upstream_dependencies = Vec::new();
     for manifest in &member_manifests {
         let rel = manifest.strip_prefix(&root).unwrap_or(manifest).display();
         let entries = toml_entries(&fs::read_to_string(manifest).expect("read member Cargo.toml"));
@@ -429,19 +515,6 @@ fn workspace_toolchain_edition_and_msrv_invariants() {
                 "{rel} `[{table}]` declares its own `{key} = {value}`; inherit it from \
                  `[workspace.package]` instead"
             );
-            if key == "rs-matter-controller" && table.ends_with("dependencies") {
-                let dependency_path = toml_inline_table_value(value, "path").unwrap_or_else(|| {
-                    panic!(
-                        "{rel} `[{table}]` declares `rs-matter-controller = {value}`; the upstream \
-                         lockstep check needs a `{{ path = \"...\" }}` dependency"
-                    )
-                });
-                let package_dir = manifest
-                    .parent()
-                    .expect("member manifest directory")
-                    .join(dependency_path);
-                upstream_dependencies.push((rel.to_string(), package_dir));
-            }
         }
     }
 
@@ -455,29 +528,30 @@ fn workspace_toolchain_edition_and_msrv_invariants() {
         );
     }
 
-    assert!(
-        !upstream_dependencies.is_empty(),
-        "no workspace member manifest declares `rs-matter-controller = {{ path = \"...\" }}`, so \
-         the upstream edition and rust-version lockstep cannot be verified"
-    );
-    for (rel, package_dir) in &upstream_dependencies {
-        let package_dir = fs::canonicalize(package_dir).unwrap_or_else(|err| {
-            panic!(
-                "{rel}: cannot resolve the `rs-matter-controller` path dependency `{}`: {err}",
-                package_dir.display()
-            )
-        });
+    let upstream_manifests = upstream_controller_manifests(&metadata).unwrap_or_else(|err| {
+        panic!("cannot resolve the upstream `{UPSTREAM_CONTROLLER_PACKAGE}` manifest: {err}")
+    });
+    for (upstream_manifest, dependents) in &upstream_manifests {
+        let package_dir = upstream_manifest
+            .parent()
+            .expect("upstream manifest directory");
+        let dependents = dependents
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
         for (key, ours) in [
             ("edition", workspace_edition),
             ("rust-version", workspace_rust_version),
         ] {
-            let upstream = resolve_package_field(&package_dir, key);
+            let upstream = resolve_package_field(package_dir, key);
             assert!(
                 upstream == ours,
-                "workspace `{key}` is `{ours}` but upstream `rs-matter-controller` ({}, the path \
-                 dependency of {rel}) resolves `{key}` to `{upstream}`; ADR-0001's 2026-11-09 \
-                 amendment requires changing `edition` and `rust-version` in lockstep with upstream",
-                package_dir.display()
+                "workspace `{key}` is `{ours}` but upstream `{UPSTREAM_CONTROLLER_PACKAGE}` ({}, a \
+                 dependency of {dependents}) resolves `{key}` to `{upstream}`; ADR-0001's \
+                 2026-11-09 amendment requires changing `edition` and `rust-version` in lockstep \
+                 with upstream",
+                upstream_manifest.display()
             );
         }
     }
@@ -584,6 +658,114 @@ fn workspace_toolchain_edition_and_msrv_invariants() {
         "Edition 2024 hygiene violated (CODING_STANDARDS.md Section 6):\n{}",
         violations.join("\n")
     );
+}
+
+/// Synthetic `cargo metadata --format-version 1` JSON with a `resolve` graph: every name in
+/// `members` or `edges` is a package at `/synthetic/<name>/Cargo.toml`, and each `(from, to)` edge
+/// is a direct dependency.
+fn synthetic_cargo_metadata(members: &[&str], edges: &[(&str, &str)]) -> serde_json::Value {
+    let id = |name: &str| format!("path+file:///synthetic/{name}#0.1.0");
+    let names: BTreeSet<&str> = members
+        .iter()
+        .copied()
+        .chain(edges.iter().flat_map(|&(from, to)| [from, to]))
+        .collect();
+    let packages: Vec<serde_json::Value> = names
+        .iter()
+        .map(|name| {
+            serde_json::json!({
+                "id": id(name),
+                "name": name,
+                "manifest_path": format!("/synthetic/{name}/Cargo.toml"),
+            })
+        })
+        .collect();
+    let nodes: Vec<serde_json::Value> = names
+        .iter()
+        .map(|name| {
+            let deps: Vec<serde_json::Value> = edges
+                .iter()
+                .filter(|(from, _)| from == name)
+                .map(|(_, to)| serde_json::json!({ "name": to.replace('-', "_"), "pkg": id(to) }))
+                .collect();
+            serde_json::json!({ "id": id(name), "deps": deps })
+        })
+        .collect();
+    serde_json::json!({
+        "packages": packages,
+        "workspace_members": members.iter().map(|member| id(member)).collect::<Vec<_>>(),
+        "resolve": { "nodes": nodes },
+    })
+}
+
+#[test]
+fn toolchain_guardrail_resolves_upstream_manifest_from_cargo_metadata_resolve_graph() {
+    // Two members inheriting the single `[workspace.dependencies]` entry share one upstream package.
+    let metadata = synthetic_cargo_metadata(
+        &[
+            "rs-matter-ws-client",
+            "rs-matter-ws-controller",
+            "matter-rs-server",
+        ],
+        &[
+            ("rs-matter-ws-client", "serde_json"),
+            ("rs-matter-ws-controller", "rs-matter-ws-client"),
+            ("rs-matter-ws-controller", "rs-matter-controller"),
+            ("matter-rs-server", "rs-matter-controller"),
+            ("matter-rs-server", "rs-matter-ws-controller"),
+        ],
+    );
+    assert_eq!(
+        upstream_controller_manifests(&metadata),
+        Ok(BTreeMap::from([(
+            PathBuf::from("/synthetic/rs-matter-controller/Cargo.toml"),
+            BTreeSet::from([
+                "matter-rs-server".to_string(),
+                "rs-matter-ws-controller".to_string(),
+            ]),
+        )]))
+    );
+}
+
+#[test]
+fn bite_toolchain_guardrail_fails_loudly_when_no_member_depends_on_upstream() {
+    // Upstream reached only transitively is not the path dependency the lockstep pins.
+    let metadata = synthetic_cargo_metadata(
+        &["rs-matter-ws-client", "matter-rs-server"],
+        &[
+            ("matter-rs-server", "rs-matter-ws-client"),
+            ("matter-rs-server", "other-crate"),
+            ("other-crate", "rs-matter-controller"),
+        ],
+    );
+    let err = upstream_controller_manifests(&metadata)
+        .expect_err("a workspace without a direct upstream dependency must not pass");
+    for part in [
+        "no workspace member depends on `rs-matter-controller`",
+        "lockstep cannot be verified",
+        "`[workspace.dependencies]`",
+    ] {
+        assert!(err.contains(part), "missing `{part}` in: {err}");
+    }
+}
+
+#[test]
+fn bite_toolchain_guardrail_fails_loudly_without_resolve_graph() {
+    let mut metadata = synthetic_cargo_metadata(
+        &["matter-rs-server"],
+        &[("matter-rs-server", "rs-matter-controller")],
+    );
+    // `cargo metadata --no-deps` reports `"resolve": null`.
+    metadata["resolve"] = serde_json::Value::Null;
+    let err = upstream_controller_manifests(&metadata)
+        .expect_err("metadata without a resolve graph must not pass");
+    for part in [
+        "`resolve.nodes`",
+        "`--no-deps`",
+        "`rs-matter-controller` manifest",
+    ] {
+        assert!(err.contains(part), "missing `{part}` in: {err}");
+    }
 }
 
 #[test]
