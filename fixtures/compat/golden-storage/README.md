@@ -45,7 +45,7 @@ Two realistic inputs are deliberately absent, so that no expectation pins behavi
 
 ## Consumers
 
-The tests that use this set, listed on 2026-11-10 from a search of the test sources for `golden-storage`. Each one copies the files it needs into a scratch directory and works on the copy.
+The tests that use this set, listed on 2026-11-10 from a search of the test sources for `golden-storage`. Each one copies the files it needs into a scratch directory and works on the copy. They make that copy with the shared harness `crates/matter-rs-server/tests/support/mod.rs` (`prepare_scratch_storage`, `edit_node_file`).
 
 - `crates/matter-rs-server/tests/compat_golden_storage_e2e.rs`, the compatibility contract of [upgrade ticket 04](../../../.scratch/dependency-major-upgrades/issues/04-golden-storage-fixtures-and-end-to-end-compat-test.md):
   - `golden_storage_migration_serves_committed_server_info_nodes_and_legacy_data_store_name` (end to end through `MatterServer` + `MatterWsClient` + `VirtualFabricNetwork`, with `seal-master.key.hex`: Server Info, migrated Commissioned Nodes and attributes, the Fabric a newly commissioned device receives, and the Legacy Data Store file names after write-back, against `expected/server-info.json`, `nodes.json`, `fabric-certificates.json`, and `legacy-data-store.json`).
@@ -58,9 +58,30 @@ The tests that use this set, listed on 2026-11-10 from a search of the test sour
 - `crates/matter-rs-server/tests/e2e_matter_server.rs`: each test copies `storage/` and `seal-master.key.bin` and adds a General Diagnostics `NetworkInterfaces` value (`0/51/0`) to node `5` of the scratch node file:
   - `e2e_legacy_migration_with_network_interfaces_attribute_starts_and_restarts` ([ticket 20](../../../.scratch/matter-rs-server/issues/20-migrated-general-diagnostics-attribute-blocks-server-start.md)): starts twice on one shared controller store.
   - `e2e_diagnostic_snapshot_and_stop_stay_current_with_migrated_network_interfaces` ([ticket 25](../../../.scratch/matter-rs-server/issues/25-runtime-snapshot-and-stop-with-cached-network-interfaces.md)): commissions two virtual devices and checks that the diagnostic snapshots (`MatterServer::diagnostic_snapshot()`, `log_diagnostic_dump()`, and the snapshot after `stop()`) stay current and that `stop()` flushes both new nodes to the scratch node file.
+- `crates/matter-rs-server/tests/legacy_float_migration_e2e.rs` ([ticket 29](../../../.scratch/matter-rs-server/issues/29-unmodeled-float-attributes-served-as-bit-patterns.md)): each test copies `storage/` and `seal-master.key.bin` and migrates the copy:
+  - `legacy_data_store_migration_serves_float_attributes_as_stored`: adds float values, among others, to nodes `5` and `6` of the scratch node file.
+  - `modeled_float32_values_are_served_with_python_matter_server_digits_when_migrated_and_live`: adds Eve `wattAccumulated` (a `single`) to node `5` of the scratch node file.
+  - `fractional_number_written_to_an_unmodeled_attribute_reads_back_as_written`: writes `0.1` to an unmodeled vendor attribute of node `5` after migrating the unedited copy.
+- `crates/matter-rs-server/tests/legacy_migration_fidelity_e2e.rs` ([ticket 31](../../../.scratch/matter-rs-server/issues/31-legacy-migration-fidelity-gaps.md)): each test copies `storage/` and `seal-master.key.bin` and migrates the copy; all but the last first edit the scratch node file:
+  - `legacy_data_store_migration_serves_attribute_error_markers_as_null`
+  - `legacy_data_store_migration_keeps_timestamp_milliseconds`
+  - `legacy_data_store_migration_logs_dropped_attribute_subscriptions`
+  - `legacy_data_store_migration_skips_orphan_null_nodes`
+  - `legacy_data_store_migration_reinterviews_like_python_matter_server`: starts twice, emptying node `5`'s entry in between.
+  - `legacy_data_store_restart_does_not_reinterview_locally_commissioned_nodes`: commissions a virtual device and starts again.
 - `crates/matter-rs-server/tests/legacy_octet_string_migration_e2e.rs`: each test copies `storage/` and `seal-master.key.bin` and replaces the scratch node file with one written the way the Python Matter Server writes it (octet strings in base64):
   - `legacy_data_store_migration_serves_base64_octet_strings_without_double_encoding` ([ticket 21](../../../.scratch/matter-rs-server/issues/21-legacy-migration-bypasses-cluster-codec-registry.md))
   - `legacy_data_store_migration_falls_back_per_list_element_for_other_fabrics_entries` ([ticket 27](../../../.scratch/matter-rs-server/issues/27-migration-codec-fallback-per-element.md)): its node file's `0/62/0` and `0/31/1` lists also hold other Fabrics' entries with only their FabricIndex.
+- `crates/matter-rs-server/tests/migrated_node_attributes_e2e.rs` ([ticket 34](../../../.scratch/matter-rs-server/issues/34-migrated-nodes-served-synthesized-attributes.md)): each test copies `storage/` and `seal-master.key.bin` and migrates the copy:
+  - `migrated_nodes_are_served_exactly_the_attributes_their_node_file_held`: adds a node `7` without attributes to the scratch node file.
+  - `node_commissioned_by_this_controller_keeps_attributes_rebuilt_from_its_records`: commissions a virtual device after the migration.
+- `crates/matter-rs-server/tests/node_availability_e2e.rs` ([ticket 30](../../../.scratch/matter-rs-server/issues/30-migrated-nodes-reported-available-at-startup.md)): each of these tests starts on an unedited copy of `storage/` and `seal-master.key.bin`, so the migrated nodes `5` and `6` exist; the suite's other tests do not use this set:
+  - `migrated_node_turns_unavailable_from_the_third_failed_reconnect_and_ota_refuses_it`
+  - `migrated_node_is_available_again_only_once_resubscribed_also_after_a_partition`
+  - `sleeping_lit_icd_stays_available_and_is_reported_not_awake`
+  - `resync_icd_on_an_available_node_sends_no_node_updated`
+  - `a_debounced_node_updated_never_delivers_an_older_available_after_a_newer_one`
+  - `removing_a_watched_node_announces_nothing_more_for_it`
 - `crates/matter-rs-server/tests/second_instance_store_lock_e2e.rs` ([ticket 24](../../../.scratch/matter-rs-server/issues/24-second-instance-silently-falls-back-to-empty-store.md)): each test copies `storage/` and `seal-master.key.bin`:
   - `second_matter_server_on_a_running_servers_storage_path_fails_and_changes_nothing`
   - `unreadable_controller_store_fails_startup_and_changes_nothing`
