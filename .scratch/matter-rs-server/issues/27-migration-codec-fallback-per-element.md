@@ -1,6 +1,6 @@
 # Fall Back per List Element When the Cluster Codec Registry Rejects One Element of a Migrated Attribute
 
-Status: ready-for-agent
+Status: closed
 Type: task
 Blocked by: none
 
@@ -88,3 +88,52 @@ rustfmt --edition 2024 --check crates/rs-matter-ws-controller/src/legacy.rs crat
 - **Related:** [ticket 26](26-verify-epoch-attribute-representation-parity-on-ws.md) may change how epoch-typed attributes are migrated; [ticket 23](23-validate-legacy-migration-against-real-python-matter-server-data.md) may find more rejected shapes in real node files.
 
 ## Comments
+
+On 2026-11-10, first-start migration now falls back per list element when the Cluster Codec Registry rejects part of a migrated list attribute, and one end-to-end test was added. Files changed: `crates/rs-matter-ws-controller/src/legacy.rs` (`convert_tag_based_json_to_owned_tlv`, its call in `LegacyDataInjector::inject_node_data`, the new private helpers `convert_list_per_element` and `encode_list_element_with_registry` next to it, and `CodecError` added to the `use crate::codec` line) and `crates/matter-rs-server/tests/legacy_octet_string_migration_e2e.rs` (new constants, helpers, and test, plus `use` lines; ticket 21's test and helpers are unchanged). No other file changed. Verified on top of `2dd2e92`.
+
+- **Root cause**: as described above. The registry encodes a list element by element and fails the whole list on the first rejected element, and `convert_tag_based_json_to_owned_tlv` then converted the whole attribute without a schema, so the octet strings of every accepted element stayed UTF-8 and `/ws` base64-encoded them again.
+- **Fix**: `convert_tag_based_json_to_owned_tlv` takes two more parameters, `node_id` and `endpoint_id`, used only in warnings (the public function still has no caller outside `legacy.rs`). When the registry rejects a modeled attribute whose type is a list (`ClusterFieldType::Array`, also behind `Nullable`) and whose value is a JSON array, `convert_list_per_element` converts each element in order. `encode_list_element_with_registry` encodes a one-element list with `encode_attribute_json_to_tlv` and takes its single item back from `OwnedTlv::decode_tlv_value`, so `codec.rs` is unchanged. An element the registry rejects is converted with the unchanged `json_value_to_tlv_value` and logged once at warning level with `node_id`, `attribute_path`, `element_index` (zero-based), and `error`. The items form one TLV list. Descriptor lists, skipped error markers, unmodeled and epoch-typed attributes, BigInt markers, and the registry model are unchanged, and no element, attribute, or node is dropped.
+- **Deviation: the whole-value warning names the node too.** A rejected value that is not a list still falls back as a whole with one warning, but that warning now carries `node_id` and `attribute_path` instead of `cluster_id` and `attribute_id`, so every rejection warning tells an operator which node and Endpoint hold the value (the second user-visible impact above). The Attribute Path still holds the cluster and attribute IDs.
+- **Decision: a JSON array in an attribute that the registry does not model as a list falls back as a whole.** Encoding its elements one by one would fail each with the same "got array" type mismatch and log one misleading warning per element for the same TLV.
+- **Test**: `legacy_data_store_migration_falls_back_per_list_element_for_other_fabrics_entries` copies the golden `storage/` set and seal key into `target/test-scratch/` (through ticket 21's `prepare_scratch_storage`, then overwriting the scratch node file), migrates three python-matter-server style nodes through `MatterServer` + `MatterWsClient` + `VirtualFabricNetwork`, compares `start_listening` and `read_attribute` with the stored values, and finally checks that the fixture tree is byte-identical. Each base64 literal's comment gives the Python `base64` expression it was checked with.
+  - Node 5 (shared with FabricIndex 2): `0/62/0` `[{"1": "FTABCCD7/79+PxjA", "2": "FTAB+/4/SUNBQxg=", "254": 1}, {"254": 2}]` and `0/31/1` `[{"1": "R29sZGVuV2lGaQ==", "254": 1}, {"254": 2}]`, served as stored; ticket 21's two-entry `0/31/0` is pinned as stored.
+  - Node 6 (this Fabric only): `0/62/0` `[{"1": "FTABCPv+P05PQzY=", "2": null, "254": 1}]` and a nonconformant `0/40/19` `{"0": 3}` (a struct the registry rejects whole), both served as stored.
+  - Node 7: `0/31/1` `[{"254": 2}, {"254": 3}]`, whose every element the registry rejects, served as stored.
+  - Warnings: a `tracing` layer installed as the test thread's default subscriber, next to the server's own `MatterTracingLayer`, records them. The test requires exactly one warning per rejected element (node 5 `0/31/0`, `0/31/1`, and `0/62/0` element 1; node 7 `0/31/1` elements 0 and 1) and one without an element index for node 6 `0/40/19`, each with the node ID, the Attribute Path, and an error naming the missing field. The test quotes this line from a run:
+
+    ```text
+    WARNING rs_matter_ws_controller::legacy: Cluster Codec Registry rejected an element of a migrated list attribute; keeping the schema-less conversion for that element node_id=5 attribute_path=0/62/0 element_index=1 error=missing required field `noc` (tag 1)
+    ```
+
+- **Red before the fix**: written first and run against the unchanged `legacy.rs`, the test failed with the doubled strings from the table above (`RlRBQkNDRDcvNzkrUHhqQQ==` and `UjI5c1pHVnVWMmxHYVE9PQ==`, plus `RlRBQisvNC9TVU5CUXhnPQ==`, which is Python `base64.b64encode(b"FTAB+/4/SUNBQxg=")`) while every pin passed. The old warnings named only the cluster and attribute IDs (for example ``cluster_id=62 attribute_id=0 error=missing required field `noc` (tag 1)``), one per attribute:
+
+  ```text
+  test legacy_data_store_migration_falls_back_per_list_element_for_other_fabrics_entries ... FAILED
+  thread 'legacy_data_store_migration_falls_back_per_list_element_for_other_fabrics_entries' (1199597) panicked at crates/matter-rs-server/tests/legacy_octet_string_migration_e2e.rs:780:5:
+  migrated list attributes differ from the expected values or warnings:
+  start_listening node 5 `0/62/0`: served Some(Array [Object {"1": String("RlRBQkNDRDcvNzkrUHhqQQ=="), "2": String("RlRBQisvNC9TVU5CUXhnPQ=="), "254": Number(1)}, Object {"254": Number(2)}]), expected [{"1":"FTABCCD7/79+PxjA","2":"FTAB+/4/SUNBQxg=","254":1},{"254":2}]
+  start_listening node 5 `0/31/1`: served Some(Array [Object {"1": String("UjI5c1pHVnVWMmxHYVE9PQ=="), "254": Number(1)}, Object {"254": Number(2)}]), expected [{"1":"R29sZGVuV2lGaQ==","254":1},{"254":2}]
+  read_attribute node 5 `0/62/0`: (same as start_listening)
+  read_attribute node 5 `0/31/1`: (same as start_listening)
+  warning for node 5 `0/31/0` element Some(1): logged [], expected one whose error names `privilege`
+  warning for node 5 `0/31/1` element Some(1): logged [], expected one whose error names `data`
+  warning for node 5 `0/62/0` element Some(1): logged [], expected one whose error names `noc`
+  warning for node 6 `0/40/19` element None: logged [], expected one whose error names `subscriptionsPerFabric`
+  warning for node 7 `0/31/1` element Some(0): logged [], expected one whose error names `data`
+  warning for node 7 `0/31/1` element Some(1): logged [], expected one whose error names `data`
+  migration logged 0 warnings naming an Attribute Path, expected 6: []
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.21s
+  ```
+
+- **Verification** (after the fix):
+  - `cargo test -p matter-rs-server --test legacy_octet_string_migration_e2e --test compat_golden_storage_e2e --test e2e_matter_server`: 2, 2 (plus the ignored generator), and 12 passed. `legacy_octet_string_migration_e2e` also passed five more times, three in parallel and two with `--test-threads=1`.
+  - `cargo test -p rs-matter-ws-controller --test config_legacy_and_loaders --test codec_and_custom_clusters`: 7 and 9 passed.
+  - `(cd fixtures/compat/golden-storage && sha256sum -c SHA256SUMS)`: all 10 files OK, and `git status` lists nothing under `fixtures/`.
+  - `cargo clippy -p rs-matter-ws-controller -p matter-rs-server --all-targets -- -D warnings`: clean.
+  - `rustfmt --edition 2024 --check` on both files: clean.
+  - `cargo test -p rs-matter-ws-client --test repo_guardrails` filtered to `zero_em_or_en_dashes_across_repository`, `zero_panic_macros_unwrap_expect_or_unsafe_in_production_sources`, `zero_forbidden_glossary_synonyms_in_production_identifiers`, and `schedule_1_markdown_relative_links_resolve_across_repository`: 4 passed, including this comment.
+  - `cargo +1.92 check -p rs-matter-ws-controller -p matter-rs-server --all-targets --locked`: clean.
+- **Open questions**:
+  - ADR-0003's 2026-11-10 amendment is now out of date in three places; this ticket does not own it. Proposed wording: for the fourth Decision bullet, "When the registry rejects a modeled list attribute, migration converts each element on its own, in order: through the registry when it accepts the element and without a schema otherwise, and logs each rejected element once at warning level with the node ID, the Attribute Path, the element index, and the registry error. Any other rejected value is converted whole without a schema and logged once with the node ID, the Attribute Path, and the registry error. Migration never drops an element, the attribute, or the node." In Consequences, replace "The fallback works per attribute, so one rejected list element leaves ... moves the fallback to list elements." with "The fallback works per list element (ticket 27, linked as the current sentence links it), so another Fabric's entry that lacks its fabric-sensitive fields no longer leaves the octet strings of the node's own entry double-encoded; a rejected element that itself holds octet strings keeps them as UTF-8, and none is known." In Enforcement, add "and pins `0/62/0` and `0/31/1` with another Fabric's FabricIndex-only entry served with the node's own octet strings unchanged, a list whose every element is rejected and a rejected `0/40/19` struct served as stored, and one warning per rejected element."
+  - The doc comment of ticket 21's `acl_with_other_fabric_entry` says migration "keeps the schema-less conversion" for that `0/31/0`; that now holds only for its rejected entry. It is left as is because ticket 21's test stays unchanged.
+  - A rejected element that itself holds octet strings would still keep them as UTF-8, because the fallback works per element and not per struct field. None is known; [ticket 23](23-validate-legacy-migration-against-real-python-matter-server-data.md) may find one in real node files.

@@ -40,7 +40,7 @@ use rs_matter_controller::subscription::{
     DESCRIPTOR_ATTR_PARTS_LIST, DESCRIPTOR_ATTR_SERVER_LIST, DESCRIPTOR_CLUSTER_ID, OwnedTlv,
 };
 
-use crate::codec::ClusterCodecRegistry;
+use crate::codec::{ClusterCodecRegistry, CodecError};
 use crate::config::{ConfigStorage, ConfigStorageError, ServerIdResolver};
 use crate::custom_clusters::ClusterFieldType;
 
@@ -2086,9 +2086,14 @@ impl LegacyDataInjector {
                 if is_skipped_legacy_attribute_marker(json_val) {
                     continue;
                 }
-                let Some(owned_tlv) =
-                    convert_tag_based_json_to_owned_tlv(&registry, cluster_id, attr_id, json_val)
-                else {
+                let Some(owned_tlv) = convert_tag_based_json_to_owned_tlv(
+                    &registry,
+                    node_id,
+                    endpoint_id,
+                    cluster_id,
+                    attr_id,
+                    json_val,
+                ) else {
                     continue;
                 };
 
@@ -2372,10 +2377,14 @@ fn is_skipped_legacy_attribute_marker(val: &serde_json::Value) -> bool {
 ///
 /// Descriptor lists keep their dedicated conversion. An attribute that `registry` models is
 /// converted by [`ClusterCodecRegistry::encode_attribute_json_to_tlv`], so its base64 octet strings
-/// become bytes. Unmodeled attributes, epoch-typed attributes, and values the registry rejects keep
-/// the schema-less conversion, which passes strings through as UTF-8.
+/// become bytes. If the registry rejects a list attribute, each element is converted on its own:
+/// through the registry when it accepts the element, schema-less otherwise. Unmodeled attributes,
+/// epoch-typed attributes, and other rejected values keep the schema-less conversion, which passes
+/// strings through as UTF-8. `node_id` and `endpoint_id` only name the value in rejection warnings.
 pub fn convert_tag_based_json_to_owned_tlv(
     registry: &ClusterCodecRegistry,
+    node_id: u64,
+    endpoint_id: u16,
     cluster_id: u32,
     attr_id: u32,
     val: &serde_json::Value,
@@ -2417,17 +2426,89 @@ pub fn convert_tag_based_json_to_owned_tlv(
     {
         match registry.encode_attribute_json_to_tlv(cluster_id, attr_id, val) {
             Ok(tlv) => return Some(tlv),
-            Err(err) => tracing::warn!(
-                cluster_id,
-                attribute_id = attr_id,
-                error = %err,
-                "Cluster Codec Registry rejected a migrated attribute value; keeping the schema-less conversion"
-            ),
+            Err(err) => {
+                let attribute_path = format!("{endpoint_id}/{cluster_id}/{attr_id}");
+                if let Some(elements) = val.as_array()
+                    && matches!(
+                        attr_def.field_type.non_null_type(),
+                        ClusterFieldType::Array(_)
+                    )
+                {
+                    return convert_list_per_element(
+                        registry,
+                        node_id,
+                        &attribute_path,
+                        cluster_id,
+                        attr_id,
+                        elements,
+                    );
+                }
+                tracing::warn!(
+                    node_id,
+                    attribute_path = %attribute_path,
+                    error = %err,
+                    "Cluster Codec Registry rejected a migrated attribute value; keeping the schema-less conversion"
+                );
+            }
         }
     }
 
     let tlv_val = json_value_to_tlv_value(val)?;
     OwnedTlv::from_tlv_value(&tlv_val).ok()
+}
+
+/// Convert the elements of a list attribute that `registry` rejected as a whole, in order: each
+/// through the registry when it accepts the element, schema-less otherwise. Logs each rejected
+/// element once.
+fn convert_list_per_element(
+    registry: &ClusterCodecRegistry,
+    node_id: u64,
+    attribute_path: &str,
+    cluster_id: u32,
+    attr_id: u32,
+    elements: &[serde_json::Value],
+) -> Option<OwnedTlv> {
+    let mut items = Vec::with_capacity(elements.len());
+    for (element_index, element) in elements.iter().enumerate() {
+        let item = match encode_list_element_with_registry(registry, cluster_id, attr_id, element) {
+            Ok(item) => item,
+            Err(err) => {
+                tracing::warn!(
+                    node_id,
+                    attribute_path = %attribute_path,
+                    element_index,
+                    error = %err,
+                    "Cluster Codec Registry rejected an element of a migrated list attribute; keeping the schema-less conversion for that element"
+                );
+                json_value_to_tlv_value(element)?
+            }
+        };
+        items.push((None, item));
+    }
+    OwnedTlv::from_tlv_value(&TlvValue::List(items)).ok()
+}
+
+/// Encode one element of a list attribute with `registry`, which encodes only whole attribute
+/// values: encode a one-element list and take its item.
+fn encode_list_element_with_registry(
+    registry: &ClusterCodecRegistry,
+    cluster_id: u32,
+    attr_id: u32,
+    element: &serde_json::Value,
+) -> Result<TlvValue, CodecError> {
+    let one_element_list = serde_json::Value::Array(vec![element.clone()]);
+    let tlv = registry.encode_attribute_json_to_tlv(cluster_id, attr_id, &one_element_list)?;
+    let decoded = tlv
+        .decode_tlv_value()
+        .map_err(|err| CodecError::TlvDecode(err.to_string()))?;
+    if let TlvValue::List(items) = decoded
+        && let Ok([(_, item)]) = <[(Option<u8>, TlvValue); 1]>::try_from(items)
+    {
+        return Ok(item);
+    }
+    Err(CodecError::TlvDecode(
+        "the registry did not encode a one-element list".to_string(),
+    ))
 }
 
 fn contains_epoch_type(field_type: &ClusterFieldType) -> bool {
