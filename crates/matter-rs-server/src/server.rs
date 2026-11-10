@@ -23,9 +23,7 @@ use rs_matter_controller::error::{
 };
 use rs_matter_controller::rs_matter::crypto::generate_p256_keypair;
 use rs_matter_controller::seal::{AeadSecretSeal, SecretSeal};
-use rs_matter_controller::store::{
-    ControllerStore, DirControllerStore, FsOtaBlobStore, OtaBlobStore, RedbControllerStore,
-};
+use rs_matter_controller::store::{ControllerStore, FsOtaBlobStore, OtaBlobStore};
 use rs_matter_controller::virtual_net::VirtualFabricNetwork;
 use rs_matter_ws_client::{
     ApiCommand, CommandMessage, ErrorResultMessage, RawCommandMessage, ServerErrorCode,
@@ -223,6 +221,17 @@ pub enum ServerError {
     #[error("{0}")]
     Storage(#[from] StorageError),
 
+    /// Startup cannot open the Controller's store `<storage_path>/<server_id>/controller.redb`, so
+    /// it stops before it opens `ConfigStorage`, migrates the Legacy Data Store, or binds a
+    /// listener. It never falls back to an empty store.
+    #[error("cannot open the Controller store `{}`: {reason}", path.display())]
+    ControllerStoreUnavailable {
+        /// Path of `controller.redb`.
+        path: PathBuf,
+        /// Why the store cannot be opened.
+        reason: ControllerStoreUnavailableReason,
+    },
+
     /// Underlying `OtaBlobStore` or `OtaManager` failure.
     #[error("{0}")]
     Ota(#[from] OtaError),
@@ -242,6 +251,49 @@ pub enum ServerError {
     /// Invalid [`MatterServerSnapshot`] invariant.
     #[error("invalid MatterServerSnapshot: {0}")]
     InvalidSnapshot(String),
+}
+
+/// Why [`ServerError::ControllerStoreUnavailable`] stopped startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControllerStoreUnavailableReason {
+    /// Another running Matter Server holds the store: one in this process, or the process whose
+    /// PID the lock file `controller.redb.lock` next to the store records.
+    HeldByAnotherMatterServer {
+        /// PID of the process that holds the store, when known.
+        holder_pid: Option<u32>,
+    },
+    /// The lock file `controller.redb.lock` next to the store cannot be opened or locked.
+    LockFileUnusable {
+        /// Path of the lock file.
+        lock_path: PathBuf,
+        /// The I/O error.
+        detail: String,
+    },
+    /// The store file cannot be opened as a Controller store, for example because it is damaged,
+    /// is not a database, or cannot be read.
+    Unreadable {
+        /// The error that `RedbControllerStore::open` reported.
+        detail: String,
+    },
+}
+
+impl fmt::Display for ControllerStoreUnavailableReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HeldByAnotherMatterServer {
+                holder_pid: Some(pid),
+            } => write!(f, "another Matter Server (PID {pid}) holds it"),
+            Self::HeldByAnotherMatterServer { holder_pid: None } => {
+                f.write_str("another Matter Server holds it")
+            }
+            Self::LockFileUnusable { lock_path, detail } => write!(
+                f,
+                "its lock file `{}` cannot be used: {detail}",
+                lock_path.display()
+            ),
+            Self::Unreadable { detail } => write!(f, "the file is unreadable: {detail}"),
+        }
+    }
 }
 
 impl LogLevelController for DynamicLogController {
@@ -679,11 +731,15 @@ impl MatterServerBuilder {
             let store: Arc<dyn ControllerStore> = match self.store.take() {
                 Some(custom_store) => custom_store,
                 None => {
-                    let redb_path = server_storage_dir.join("controller.redb");
-                    match RedbControllerStore::open(&redb_path) {
-                        Ok(redb_store) => Arc::new(redb_store),
-                        Err(_) => Arc::new(DirControllerStore::open(&server_storage_dir)?),
-                    }
+                    let (opened_store, store_lease) =
+                        controller_store_lock::open_controller_store(&server_storage_dir).await?;
+                    // `stop()` and the startup failure cleanup abort `background_tasks`, which
+                    // ends this server's lease on the store.
+                    background_tasks.push(tokio::spawn(async move {
+                        let _store_lease = store_lease;
+                        std::future::pending::<()>().await;
+                    }));
+                    opened_store
                 }
             };
 
@@ -1549,6 +1605,238 @@ impl MatterServer {
             }
         });
         Ok(handle)
+    }
+}
+
+// ============================================================================
+// Internal Helpers: Controller Store Lock (`controller.redb.lock`)
+// ============================================================================
+
+/// Startup step 3 opens `<storage_path>/<server_id>/controller.redb` through
+/// `controller_store_lock::open_controller_store` and never falls back to an empty store.
+///
+/// The lock file `controller.redb.lock` next to the store, locked with [`fs::File::try_lock`] and
+/// holding the PID of the process that locked it, tells Matter Servers in other processes that
+/// the store is open. A per-process registry tells this process. Upstream `rs-matter-controller`
+/// keeps a reference to the store in a process-wide subscription registry after its
+/// `MatterController` is dropped, so a store can outlive the Matter Server that opened it: the
+/// registry keeps the lock file locked while the store stays open, and a later start in this
+/// process reuses that store unless a running Matter Server still holds its lease. Dropping a
+/// lease, or the next start, unlocks the lock files of stores that have closed.
+mod controller_store_lock {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::io::{self, Seek as _, SeekFrom, Write as _};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex, Weak};
+    use std::time::Duration;
+
+    use rs_matter_controller::store::{ControllerStore, RedbControllerStore};
+
+    use super::{ControllerStoreUnavailableReason, ServerError};
+
+    const CONTROLLER_STORE_FILE: &str = "controller.redb";
+    const CONTROLLER_STORE_LOCK_FILE: &str = "controller.redb.lock";
+
+    /// How long startup waits for another Matter Server to release the store before it fails.
+    const RELEASE_WAIT: Duration = Duration::from_secs(2);
+    const RELEASE_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+    /// Marks an opened store as used by a running Matter Server until it is dropped.
+    #[derive(Debug)]
+    pub(super) struct ControllerStoreLease;
+
+    impl Drop for ControllerStoreLease {
+        fn drop(&mut self) {
+            // A start that failed before it built its `MatterController` has closed its store:
+            // unlock the lock file now instead of at the next start in this process.
+            OPEN_STORES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|_, open| open.store.strong_count() > 0);
+        }
+    }
+
+    /// A store this process opened, keyed in [`OPEN_STORES`] by its canonical path.
+    struct OpenStore {
+        store: Weak<dyn ControllerStore>,
+        lease: Weak<ControllerStoreLease>,
+        /// Stays locked while the store may be open in this process.
+        _lock_file: fs::File,
+    }
+
+    static OPEN_STORES: Mutex<BTreeMap<PathBuf, OpenStore>> = Mutex::new(BTreeMap::new());
+
+    enum OpenAttempt {
+        Opened(Arc<dyn ControllerStore>, Arc<ControllerStoreLease>),
+        Held { holder_pid: Option<u32> },
+    }
+
+    /// Open `<server_storage_dir>/controller.redb`, waiting up to [`RELEASE_WAIT`] for another
+    /// Matter Server to release it, or fail with [`ServerError::ControllerStoreUnavailable`]
+    /// without changing anything on disk.
+    pub(super) async fn open_controller_store(
+        server_storage_dir: &Path,
+    ) -> Result<(Arc<dyn ControllerStore>, Arc<ControllerStoreLease>), ServerError> {
+        let store_path = server_storage_dir.join(CONTROLLER_STORE_FILE);
+        let deadline = tokio::time::Instant::now() + RELEASE_WAIT;
+        loop {
+            let holder_pid = match try_open(server_storage_dir, &store_path)? {
+                OpenAttempt::Opened(store, lease) => return Ok((store, lease)),
+                OpenAttempt::Held { holder_pid } => holder_pid,
+            };
+            if tokio::time::Instant::now() >= deadline {
+                return Err(unavailable(
+                    &store_path,
+                    ControllerStoreUnavailableReason::HeldByAnotherMatterServer { holder_pid },
+                ));
+            }
+            tokio::time::sleep(RELEASE_POLL_INTERVAL).await;
+        }
+    }
+
+    fn try_open(server_storage_dir: &Path, store_path: &Path) -> Result<OpenAttempt, ServerError> {
+        let key = fs::canonicalize(server_storage_dir)
+            .unwrap_or_else(|_| server_storage_dir.to_path_buf())
+            .join(CONTROLLER_STORE_FILE);
+        let mut open_stores = OPEN_STORES.lock().unwrap_or_else(|e| e.into_inner());
+        // Dropping the entry of a closed store unlocks its lock file.
+        open_stores.retain(|_, open| open.store.strong_count() > 0);
+        if let Some(open) = open_stores.get_mut(&key)
+            && let Some(store) = open.store.upgrade()
+        {
+            if open.lease.strong_count() > 0 {
+                return Ok(OpenAttempt::Held {
+                    holder_pid: Some(std::process::id()),
+                });
+            }
+            let lease = Arc::new(ControllerStoreLease);
+            open.lease = Arc::downgrade(&lease);
+            tracing::info!(
+                path = %store_path.display(),
+                "reusing the Controller store that an earlier Matter Server in this process left open"
+            );
+            return Ok(OpenAttempt::Opened(store, lease));
+        }
+        // Not open in this process, or closed since `retain`: unlock its lock file first.
+        open_stores.remove(&key);
+
+        let lock_path = store_path.with_file_name(CONTROLLER_STORE_LOCK_FILE);
+        let (lock_file, created) = match open_lock_file(&lock_path) {
+            Ok(opened) => opened,
+            Err(err) => return Err(lock_file_unusable(store_path, &lock_path, &err)),
+        };
+        match lock_file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                return Ok(OpenAttempt::Held {
+                    holder_pid: read_holder_pid(&lock_path),
+                });
+            }
+            Err(fs::TryLockError::Error(err)) => {
+                discard_lock_file(lock_file, created, &lock_path);
+                return Err(lock_file_unusable(store_path, &lock_path, &err));
+            }
+        }
+        if store_file_locked(store_path) {
+            discard_lock_file(lock_file, created, &lock_path);
+            return Ok(OpenAttempt::Held { holder_pid: None });
+        }
+        let store: Arc<dyn ControllerStore> = match RedbControllerStore::open(store_path) {
+            Ok(store) => Arc::new(store),
+            Err(err) => {
+                discard_lock_file(lock_file, created, &lock_path);
+                return Err(unavailable(
+                    store_path,
+                    ControllerStoreUnavailableReason::Unreadable {
+                        detail: err.to_string(),
+                    },
+                ));
+            }
+        };
+        if let Err(err) = record_holder_pid(&lock_file) {
+            tracing::warn!(
+                path = %lock_path.display(),
+                error = %err,
+                "cannot record this process in the Controller store lock file"
+            );
+        }
+        let lease = Arc::new(ControllerStoreLease);
+        open_stores.insert(
+            key,
+            OpenStore {
+                store: Arc::downgrade(&store),
+                lease: Arc::downgrade(&lease),
+                _lock_file: lock_file,
+            },
+        );
+        Ok(OpenAttempt::Opened(store, lease))
+    }
+
+    /// Open the lock file, creating it when missing; `true` when this call created it.
+    fn open_lock_file(lock_path: &Path) -> io::Result<(fs::File, bool)> {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(lock_path)
+        {
+            Ok(file) => Ok((file, true)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                let file = fs::OpenOptions::new().write(true).open(lock_path)?;
+                Ok((file, false))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Close a lock file this start cannot use, removing it when this start created it, so a
+    /// failed start leaves the storage directory as it found it.
+    fn discard_lock_file(lock_file: fs::File, created: bool, lock_path: &Path) {
+        if created && let Err(err) = fs::remove_file(lock_path) {
+            tracing::warn!(
+                path = %lock_path.display(),
+                error = %err,
+                "cannot remove the Controller store lock file of a failed start"
+            );
+        }
+        drop(lock_file);
+    }
+
+    /// Whether an open `redb` database still locks `controller.redb`: a store of this process
+    /// that another thread is still closing (dropping it commits and syncs the file after its
+    /// last reference is gone), or a store opened by a process that does not use the lock file.
+    /// `redb` locks the file as [`fs::File::try_lock`] does (`flock` on Unix, `LockFile` on
+    /// Windows), so the two locks exclude each other.
+    fn store_file_locked(store_path: &Path) -> bool {
+        fs::File::open(store_path)
+            .is_ok_and(|file| matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)))
+    }
+
+    fn read_holder_pid(lock_path: &Path) -> Option<u32> {
+        fs::read_to_string(lock_path).ok()?.trim().parse().ok()
+    }
+
+    fn record_holder_pid(mut lock_file: &fs::File) -> io::Result<()> {
+        lock_file.set_len(0)?;
+        lock_file.seek(SeekFrom::Start(0))?;
+        writeln!(lock_file, "{}", std::process::id())
+    }
+
+    fn unavailable(store_path: &Path, reason: ControllerStoreUnavailableReason) -> ServerError {
+        ServerError::ControllerStoreUnavailable {
+            path: store_path.to_path_buf(),
+            reason,
+        }
+    }
+
+    fn lock_file_unusable(store_path: &Path, lock_path: &Path, err: &io::Error) -> ServerError {
+        unavailable(
+            store_path,
+            ControllerStoreUnavailableReason::LockFileUnusable {
+                lock_path: lock_path.to_path_buf(),
+                detail: err.to_string(),
+            },
+        )
     }
 }
 
