@@ -49,11 +49,12 @@ use rs_matter_ws_controller::legacy::LegacyServerFile;
 use rs_matter_ws_controller::ota_upload::{MatterSoftwareVersion, OTA_UPLOAD_ERROR_CODE};
 
 use support::{
-    ScopedScratchDir, SealKey, add_commissionable_device, edit_node_file, prepare_scratch_storage,
+    ScopedScratchDir, SealKey, ShortSocketDir, add_commissionable_device, edit_node_file,
+    prepare_scratch_storage,
 };
 
-/// A scratch directory under `target/e2e/`: the short directory name keeps Unix domain socket paths
-/// well within `SUN_LEN` (108 bytes).
+/// A scratch directory under `target/e2e/`. Its paths grow with the workspace path, so the suite's
+/// Unix domain sockets live in a [`ShortSocketDir`] instead.
 struct ScopedE2eDir(ScopedScratchDir);
 
 impl ScopedE2eDir {
@@ -301,8 +302,9 @@ async fn connect_raw_websocket_tcp(addr: SocketAddr, path: &str) -> TcpStream {
 #[tokio::test]
 async fn e2e_multi_listener_ws_greeting_health_dashboard_and_dynamic_logging() {
     let scratch = ScopedE2eDir::new("s1");
+    let socket_dir = ShortSocketDir::new("s1");
     let storage_dir = scratch.path().join("storage");
-    let sock_path = scratch.path().join("matter.sock");
+    let sock_path = socket_dir.socket_path("matter.sock");
     let log_path = scratch.path().join("logs").join("matter-server.log");
 
     let options = CliOptions::parse_from([
@@ -1856,8 +1858,9 @@ async fn e2e_legacy_python_migration_writer_sync_and_startup_directory_ingestion
 #[tokio::test]
 async fn e2e_graceful_shutdown_broadcast_503_refusal_unix_unlink_and_diagnostic_snapshot() {
     let scratch = ScopedE2eDir::new("s6");
+    let socket_dir = ShortSocketDir::new("s6");
     let storage_dir = scratch.path().join("storage");
-    let sock_path = scratch.path().join("shutdown.sock");
+    let sock_path = socket_dir.socket_path("shutdown.sock");
 
     let options = CliOptions::parse_from([
         "matter-server",
@@ -2024,7 +2027,8 @@ async fn e2e_startup_failure_cleanup_after_controller_start() {
     );
 
     // 2. Fail at Step 10 (`bind_all_listeners`) when Unix socket path is a regular file
-    let occupied_sock = scratch.path().join("occupied.sock");
+    let socket_dir = ShortSocketDir::new("s7");
+    let occupied_sock = socket_dir.socket_path("occupied.sock");
     fs::write(&occupied_sock, b"regular-file").unwrap();
     let fail_bind_opts = CliOptions::parse_from([
         "matter-server",

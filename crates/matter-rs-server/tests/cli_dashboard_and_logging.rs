@@ -30,7 +30,7 @@ use matter_rs_server::server::{
 };
 use rs_matter_controller::seal::{SCHEME_CHACHA20_POLY1305_V1, SCHEME_PLAINTEXT_TEST_V1};
 
-use support::ScopedScratchDir;
+use support::{ScopedScratchDir, ShortSocketDir};
 
 // ============================================================================
 // 1. CLI Options & Environment Variable Parsing Tests
@@ -595,8 +595,8 @@ fn resolved_bind_target_interface_expansion_ipv6_scopes_and_deduplication() {
 
 #[test]
 fn prepare_unix_socket_path_handles_missing_stale_active_and_regular_files() {
-    let scratch = ScopedScratchDir::new("unix-sock");
-    let sock_path = scratch.path().join("matter.sock");
+    let scratch = ShortSocketDir::new("unix-sock");
+    let sock_path = scratch.socket_path("matter.sock");
 
     // 1. Non-existent socket path -> Ok(())
     prepare_unix_socket_path(&sock_path).expect("missing socket path should succeed");

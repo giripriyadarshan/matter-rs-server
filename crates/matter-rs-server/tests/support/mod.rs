@@ -6,7 +6,10 @@
 //! A suite includes it with `mod support;`. Scratch directories live under `target/test-scratch/`
 //! (or another directory under `target/`, see [`ScopedScratchDir::new_in`]), and every helper here
 //! that writes, or starts a Matter Server, refuses a path outside `target/`, so `fixtures/` stays
-//! byte-identical (`fixtures/compat/README.md`). A golden-storage test looks like this:
+//! byte-identical (`fixtures/compat/README.md`). The one exception, [`ShortSocketDir`], keeps Unix
+//! domain sockets in a private directory under the system temporary directory, because a socket
+//! path under `target/` grows with the workspace path and can exceed `SUN_LEN`. A golden-storage
+//! test looks like this:
 //!
 //! ```ignore
 //! let fixture_bytes_before = snapshot_tree(&golden_storage_dir());
@@ -157,9 +160,9 @@ impl ScopedScratchDir {
         Self::new_in("test-scratch", prefix)
     }
 
-    /// [`ScopedScratchDir::new`] in `target/<dir_name>/` instead of `target/test-scratch/`, for a
-    /// suite whose paths must stay short, such as Unix domain socket paths within `SUN_LEN` (108
-    /// bytes).
+    /// [`ScopedScratchDir::new`] in `target/<dir_name>/` instead of `target/test-scratch/`. Its
+    /// paths still grow with the workspace path, so put Unix domain sockets in a
+    /// [`ShortSocketDir`] instead.
     pub fn new_in(dir_name: &str, prefix: &str) -> Self {
         let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
         let path = workspace_root()
@@ -183,6 +186,117 @@ impl ScopedScratchDir {
 impl Drop for ScopedScratchDir {
     fn drop(&mut self) {
         drop(fs::remove_dir_all(&self.path));
+    }
+}
+
+#[cfg(unix)]
+static SOCKET_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// A fresh directory for Unix domain sockets, `<temp>/mrs-<prefix>-<pid>-<seq>` (`mrs` for
+/// matter-rs-server), where `<temp>` is [`std::env::temp_dir`]: `$TMPDIR`, or else `/tmp`.
+///
+/// A Unix domain socket path must fit in `sockaddr_un.sun_path` (`SUN_LEN`: 108 bytes on Linux
+/// with the terminating NUL, 104 on macOS). A path under `target/` grows with the workspace path,
+/// so a long home directory or a copy under `target/pin/` pushes it over the limit; this
+/// directory's path does not depend on where the workspace sits. Take every path that a test
+/// binds, connects to, or passes to `--listen-address` from [`ShortSocketDir::socket_path`].
+///
+/// Other processes and users share the temporary directory, so this never deletes what it did not
+/// create: [`ShortSocketDir::new`] creates its directory exclusively, with mode `0o700`, and takes
+/// the next name when one exists, and the drop removes the directory with its contents only while
+/// it is still the one that `new` created.
+#[cfg(unix)]
+pub struct ShortSocketDir {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+impl ShortSocketDir {
+    /// Create the directory. `prefix` names the test: 1 to 16 ASCII letters, digits, or `-`.
+    /// Panics unless the temporary directory is an absolute UTF-8 path without a comma, as
+    /// `--listen-address` needs for a Unix domain socket path.
+    pub fn new(prefix: &str) -> Self {
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+
+        assert!(
+            (1..=16).contains(&prefix.len())
+                && prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+            "socket dir prefix `{prefix}` must be 1 to 16 ASCII letters, digits, or `-`"
+        );
+        let temp_dir = std::env::temp_dir();
+        assert!(
+            temp_dir.is_absolute() && temp_dir.to_str().is_some_and(|dir| !dir.contains(',')),
+            "temporary directory `{}` must be an absolute UTF-8 path without a comma: set TMPDIR \
+             to a short directory such as /tmp",
+            temp_dir.display()
+        );
+        let pid = std::process::id();
+        for _ in 0..1000 {
+            let seq = SOCKET_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = temp_dir.join(format!("mrs-{prefix}-{pid}-{seq}"));
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => {
+                    let meta = fs::symlink_metadata(&path)
+                        .unwrap_or_else(|e| panic!("stat {}: {e}", path.display()));
+                    return Self {
+                        path,
+                        dev: meta.dev(),
+                        ino: meta.ino(),
+                    };
+                }
+                // Not ours, maybe left by an earlier process with the same pid: leave it alone.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => panic!("create {}: {e}", path.display()),
+            }
+        }
+        panic!(
+            "no free name mrs-{prefix}-{pid}-<seq> in {}",
+            temp_dir.display()
+        );
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// `<dir>/<file_name>` for a Unix domain socket. Panics unless `file_name` is a plain file
+    /// name without a comma and the path fits in `sun_path`, checked as `bind` checks it.
+    pub fn socket_path(&self, file_name: &str) -> PathBuf {
+        assert!(
+            !file_name.is_empty()
+                && file_name != "."
+                && file_name != ".."
+                && !file_name.contains('/')
+                && !file_name.contains(','),
+            "socket file name `{file_name}` must be a plain file name without a comma"
+        );
+        let path = self.path.join(file_name);
+        if let Err(e) = std::os::unix::net::SocketAddr::from_pathname(&path) {
+            panic!(
+                "Unix domain socket path {} ({} bytes) cannot be bound: {e}; set TMPDIR to a \
+                 shorter directory such as /tmp",
+                path.display(),
+                path.as_os_str().len()
+            );
+        }
+        path
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ShortSocketDir {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let still_ours = fs::symlink_metadata(&self.path)
+            .is_ok_and(|meta| meta.is_dir() && meta.dev() == self.dev && meta.ino() == self.ino);
+        if still_ours {
+            drop(fs::remove_dir_all(&self.path));
+        }
     }
 }
 
