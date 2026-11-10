@@ -1572,6 +1572,495 @@ fn bite_markdown_discovery_keeps_markdown_at_any_depth_and_drops_target_and_git(
     );
 }
 
+const AGENTS_MD_PATH: &str = "AGENTS.md";
+const SCHEDULES_MD_PATH: &str = ".scratch/wiki/schedules.md";
+
+/// A schedule as `AGENTS.md` or `.scratch/wiki/schedules.md` names it: the 1-based line, the
+/// number after `Schedule`, and the name.
+struct ScheduleEntry<'a> {
+    line: usize,
+    number: usize,
+    name: &'a str,
+}
+
+/// `text` as a number if it is one or more ASCII digits, without a sign or spaces.
+fn parse_decimal(text: &str) -> Option<usize> {
+    if !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn starts_with_digit(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// Splits the Chief-of-Staff Schedules item `<ordinal>. **Schedule <number> (<name>)**: ...` into
+/// its ordinal, schedule number, and non-empty name.
+fn parse_schedule_list_item(item: &str) -> Option<(usize, usize, &str)> {
+    let (ordinal, rest) = item.split_once(". **Schedule ")?;
+    let (number, rest) = rest.split_once(" (")?;
+    let (name, _) = rest.split_once(")**")?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some((parse_decimal(ordinal)?, parse_decimal(number)?, name))
+}
+
+/// Splits the schedule heading `<section>. Schedule <number>: <name>` (the text after `## `) into
+/// its section number, schedule number, and non-empty name.
+fn parse_schedule_heading(heading: &str) -> Option<(usize, usize, &str)> {
+    let (section, rest) = heading.split_once(". Schedule ")?;
+    let (number, name) = rest.split_once(": ")?;
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some((parse_decimal(section)?, parse_decimal(number)?, name))
+}
+
+/// The schedules that the `- **Chief-of-Staff Schedules` bullet of `agents_md` (the text of
+/// `AGENTS.md`) lists: every line indented deeper than the bullet, up to the next non-blank line
+/// that is not, whose text starts with a list ordinal `<k>. `. Pushes a violation for a missing or
+/// empty list and for each item `<k>` that does not read `<k>. **Schedule <k> (<name>)**`, and
+/// leaves malformed items out of the result.
+fn schedule_list_items<'a>(
+    agents_md: &'a str,
+    violations: &mut Vec<String>,
+) -> Vec<ScheduleEntry<'a>> {
+    let indentation = |line: &str| line.len() - line.trim_start().len();
+    let mut lines = agents_md.lines().enumerate();
+    let Some((bullet_index, bullet)) = lines.by_ref().find(|(_, line)| {
+        line.trim_start()
+            .starts_with("- **Chief-of-Staff Schedules")
+    }) else {
+        violations.push(format!(
+            "{AGENTS_MD_PATH}: no `- **Chief-of-Staff Schedules` list to compare with the \
+             schedule headings of {SCHEDULES_MD_PATH}"
+        ));
+        return Vec::new();
+    };
+
+    let mut items = Vec::new();
+    let mut position = 0;
+    for (index, line) in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if indentation(line) <= indentation(bullet) {
+            break;
+        }
+        let item = line.trim();
+        if !item
+            .split_once(". ")
+            .is_some_and(|(ordinal, _)| parse_decimal(ordinal).is_some())
+        {
+            continue;
+        }
+        position += 1;
+        let location = format!("{AGENTS_MD_PATH}:{}", index + 1);
+        match parse_schedule_list_item(item) {
+            Some((ordinal, number, name)) => {
+                if ordinal != position || number != position {
+                    violations.push(format!(
+                        "{location}: item {position} of the Chief-of-Staff Schedules list reads \
+                         `{ordinal}. **Schedule {number} ({name})**`, not \
+                         `{position}. **Schedule {position} ({name})**`"
+                    ));
+                }
+                items.push(ScheduleEntry {
+                    line: index + 1,
+                    number,
+                    name,
+                });
+            }
+            None => violations.push(format!(
+                "{location}: item {position} of the Chief-of-Staff Schedules list does not read \
+                 `{position}. **Schedule {position} (<name>)**`"
+            )),
+        }
+    }
+    if position == 0 {
+        violations.push(format!(
+            "{AGENTS_MD_PATH}:{}: the Chief-of-Staff Schedules list has no \
+             `<k>. **Schedule <k> (<name>)**` items",
+            bullet_index + 1
+        ));
+    }
+    items
+}
+
+/// The schedules that the `## ` headings of `schedules_md` (the text of
+/// `.scratch/wiki/schedules.md`) define: every `## ` heading that starts with a number, or with
+/// `Schedule ` and a number; other sections are not schedules. Pushes a violation when there is
+/// none and for each heading `<k>` that does not read `## <k>. Schedule <k>: <name>`, and leaves
+/// malformed headings out of the result.
+fn schedule_headings<'a>(
+    schedules_md: &'a str,
+    violations: &mut Vec<String>,
+) -> Vec<ScheduleEntry<'a>> {
+    let mut headings = Vec::new();
+    let mut position = 0;
+    for (index, line) in schedules_md.lines().enumerate() {
+        let Some(heading) = line.strip_prefix("## ") else {
+            continue;
+        };
+        if !starts_with_digit(heading)
+            && !heading
+                .strip_prefix("Schedule ")
+                .is_some_and(starts_with_digit)
+        {
+            continue;
+        }
+        position += 1;
+        let location = format!("{SCHEDULES_MD_PATH}:{}", index + 1);
+        match parse_schedule_heading(heading) {
+            Some((section, number, name)) => {
+                if section != position || number != position {
+                    violations.push(format!(
+                        "{location}: schedule heading {position} reads \
+                         `## {section}. Schedule {number}: {name}`, not \
+                         `## {position}. Schedule {position}: {name}`"
+                    ));
+                }
+                headings.push(ScheduleEntry {
+                    line: index + 1,
+                    number,
+                    name,
+                });
+            }
+            None => violations.push(format!(
+                "{location}: schedule heading {position} does not read \
+                 `## {position}. Schedule {position}: <name>`"
+            )),
+        }
+    }
+    if position == 0 {
+        violations.push(format!(
+            "{SCHEDULES_MD_PATH}: no `## <k>. Schedule <k>: <name>` headings to compare with the \
+             Chief-of-Staff Schedules list of {AGENTS_MD_PATH}"
+        ));
+    }
+    headings
+}
+
+/// Checks that the Chief-of-Staff Schedules list in `agents_md` (the text of `AGENTS.md`) and the
+/// schedule headings in `schedules_md` (the text of `.scratch/wiki/schedules.md`) name the same
+/// schedules, by number and exact name. Item `<k>` must read `<k>. **Schedule <k> (<name>)**` and
+/// heading `<k>` must read `## <k>. Schedule <k>: <name>`. Returns one violation, naming the file
+/// and line, the schedule number, and the names, for each malformed or misnumbered item or
+/// heading, each schedule that only one file names, and each schedule that the files name
+/// differently. A missing or empty list and a page without schedule headings are violations too,
+/// so the check cannot pass vacuously.
+fn schedule_list_violations(agents_md: &str, schedules_md: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let items = schedule_list_items(agents_md, &mut violations);
+    let headings = schedule_headings(schedules_md, &mut violations);
+    if items.is_empty() || headings.is_empty() {
+        // Nothing to compare: the side without schedules is already reported.
+        return violations;
+    }
+
+    // A repeated number is already reported as misnumbered, so it keeps its first entry here.
+    let mut items_by_number = BTreeMap::new();
+    for item in &items {
+        items_by_number.entry(item.number).or_insert(item);
+    }
+    let mut headings_by_number = BTreeMap::new();
+    for heading in &headings {
+        headings_by_number.entry(heading.number).or_insert(heading);
+    }
+    let numbers: BTreeSet<usize> = items_by_number
+        .keys()
+        .chain(headings_by_number.keys())
+        .copied()
+        .collect();
+    for number in numbers {
+        match (
+            items_by_number.get(&number),
+            headings_by_number.get(&number),
+        ) {
+            (Some(item), None) => violations.push(format!(
+                "{AGENTS_MD_PATH}:{}: Schedule {number} ({}) has no heading \
+                 `## {number}. Schedule {number}: {}` in {SCHEDULES_MD_PATH}",
+                item.line, item.name, item.name
+            )),
+            (None, Some(heading)) => violations.push(format!(
+                "{SCHEDULES_MD_PATH}:{}: Schedule {number} ({}) has no item \
+                 `{number}. **Schedule {number} ({})**` in the Chief-of-Staff Schedules list of \
+                 {AGENTS_MD_PATH}",
+                heading.line, heading.name, heading.name
+            )),
+            (Some(item), Some(heading)) if item.name != heading.name => {
+                violations.push(format!(
+                    "{AGENTS_MD_PATH}:{}: Schedule {number} is named `{}`, but \
+                     {SCHEDULES_MD_PATH}:{} names it `{}`",
+                    item.line, item.name, heading.line, heading.name
+                ));
+            }
+            _ => {}
+        }
+    }
+    violations
+}
+
+#[test]
+fn schedule_1_agents_md_schedule_list_matches_wiki_schedule_headings() {
+    let root = repo_root();
+    let read = |relative_path: &str| {
+        fs::read_to_string(root.join(relative_path))
+            .unwrap_or_else(|err| panic!("read `{relative_path}`: {err}"))
+    };
+    let violations = schedule_list_violations(&read(AGENTS_MD_PATH), &read(SCHEDULES_MD_PATH));
+    assert!(
+        violations.is_empty(),
+        "Schedule 1 schedules list check failed: item <k> of the Chief-of-Staff Schedules list in \
+         {AGENTS_MD_PATH} must read `<k>. **Schedule <k> (<name>)**` and name the same schedule as \
+         the heading `## <k>. Schedule <k>: <name>` of {SCHEDULES_MD_PATH}. Fix each:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn bite_schedule_list_check_rejects_renamed_and_one_sided_schedules() {
+    let agents_md = [
+        "# Agent Guide",
+        "",
+        "- **Chief-of-Staff Schedules (`.scratch/wiki/schedules.md`)**:",
+        "  1. **Schedule 1 (Wiki Lint & Link Check)**: Verify links.",
+        "  2. **Schedule 2 (Wire Contract Audit)**: Verify the wire.",
+        "  3. **Schedule 3 (Upstream Drift Watch)**: Record upstream commits.",
+    ];
+    let schedules_md = [
+        "# Chief-of-Staff Schedules",
+        "",
+        "## 1. Schedule 1: Wiki Lint & Link Check",
+        "",
+        "## 2. Schedule 2: WebSocket Wire Contract Audit",
+        "",
+        "## 3. Schedule 3: Upstream Drift Watch",
+    ];
+    // Names compare exactly: a name that is part of the other is still a rename.
+    let renamed = "AGENTS.md:5: Schedule 2 is named `Wire Contract Audit`, but \
+                   .scratch/wiki/schedules.md:5 names it `WebSocket Wire Contract Audit`";
+
+    // The list names Schedule 3, which the page does not define.
+    assert_eq!(
+        schedule_list_violations(&agents_md.join("\n"), &schedules_md[..5].join("\n")),
+        [
+            renamed,
+            "AGENTS.md:6: Schedule 3 (Upstream Drift Watch) has no heading \
+             `## 3. Schedule 3: Upstream Drift Watch` in .scratch/wiki/schedules.md",
+        ]
+    );
+    // The page defines Schedule 3, which the list leaves out.
+    assert_eq!(
+        schedule_list_violations(&agents_md[..5].join("\n"), &schedules_md.join("\n")),
+        [
+            renamed,
+            ".scratch/wiki/schedules.md:7: Schedule 3 (Upstream Drift Watch) has no item \
+             `3. **Schedule 3 (Upstream Drift Watch)**` in the Chief-of-Staff Schedules list of \
+             AGENTS.md",
+        ]
+    );
+}
+
+#[test]
+fn bite_schedule_list_check_rejects_misnumbered_and_malformed_items_and_headings() {
+    let agents_md = [
+        "- **Chief-of-Staff Schedules (`.scratch/wiki/schedules.md`)**:",
+        "  1. **Schedule 1 (Wiki Lint & Link Check)**: Verify links.",
+        "  3. **Schedule 2 (Wire Contract Audit)**: A wrong ordinal.",
+        "  3. **Schedule 4 (Migration Audit)**: A wrong schedule number.",
+        "  4. Schedule 4 (Boundary Verification): Not bold.",
+        "  5. **Schedule 5 ( )**: No name.",
+        "  6. **Schedule +6 (Signed Number)**: A signed number.",
+    ]
+    .join("\n");
+    let schedules_md = [
+        "# Chief-of-Staff Schedules",
+        "## 1. Schedule 1: Wiki Lint & Link Check",
+        "## 3. Schedule 2: Wire Contract Audit", // a wrong section number
+        "## 3. Schedule 4: Migration Audit",     // a wrong schedule number
+        "## 4 Schedule 4: Boundary Verification", // no `. ` after the section number
+        "## 5. Schedule 5: ",                    // no name
+        "## 6. Schedule +6: Signed Number",      // a signed number
+        "## Schedule 7: Toolchain Drift Audit",  // no section number
+    ]
+    .join("\n");
+
+    // Schedules 1, 2, and 4 match by number and name, so only numbering and shape are reported.
+    assert_eq!(
+        schedule_list_violations(&agents_md, &schedules_md),
+        [
+            "AGENTS.md:3: item 2 of the Chief-of-Staff Schedules list reads \
+             `3. **Schedule 2 (Wire Contract Audit)**`, not \
+             `2. **Schedule 2 (Wire Contract Audit)**`",
+            "AGENTS.md:4: item 3 of the Chief-of-Staff Schedules list reads \
+             `3. **Schedule 4 (Migration Audit)**`, not `3. **Schedule 3 (Migration Audit)**`",
+            "AGENTS.md:5: item 4 of the Chief-of-Staff Schedules list does not read \
+             `4. **Schedule 4 (<name>)**`",
+            "AGENTS.md:6: item 5 of the Chief-of-Staff Schedules list does not read \
+             `5. **Schedule 5 (<name>)**`",
+            "AGENTS.md:7: item 6 of the Chief-of-Staff Schedules list does not read \
+             `6. **Schedule 6 (<name>)**`",
+            ".scratch/wiki/schedules.md:3: schedule heading 2 reads \
+             `## 3. Schedule 2: Wire Contract Audit`, not `## 2. Schedule 2: Wire Contract Audit`",
+            ".scratch/wiki/schedules.md:4: schedule heading 3 reads \
+             `## 3. Schedule 4: Migration Audit`, not `## 3. Schedule 3: Migration Audit`",
+            ".scratch/wiki/schedules.md:5: schedule heading 4 does not read \
+             `## 4. Schedule 4: <name>`",
+            ".scratch/wiki/schedules.md:6: schedule heading 5 does not read \
+             `## 5. Schedule 5: <name>`",
+            ".scratch/wiki/schedules.md:7: schedule heading 6 does not read \
+             `## 6. Schedule 6: <name>`",
+            ".scratch/wiki/schedules.md:8: schedule heading 7 does not read \
+             `## 7. Schedule 7: <name>`",
+        ]
+    );
+}
+
+#[test]
+fn bite_schedule_list_check_fails_loudly_without_list_or_headings() {
+    let agents_md = [
+        "- **Chief-of-Staff Schedules (`.scratch/wiki/schedules.md`)**:",
+        "  1. **Schedule 1 (Wiki Lint & Link Check)**: Verify links.",
+    ]
+    .join("\n");
+    let schedules_md = [
+        "# Chief-of-Staff Schedules",
+        "",
+        "## 1. Schedule 1: Wiki Lint & Link Check",
+    ]
+    .join("\n");
+    let violations = schedule_list_violations(&agents_md, &schedules_md);
+    assert!(violations.is_empty(), "{violations:#?}");
+
+    let no_list = "AGENTS.md: no `- **Chief-of-Staff Schedules` list to compare with the schedule \
+                   headings of .scratch/wiki/schedules.md";
+    let no_headings = ".scratch/wiki/schedules.md: no `## <k>. Schedule <k>: <name>` headings to \
+                       compare with the Chief-of-Staff Schedules list of AGENTS.md";
+
+    // Without the bullet, an ordered list elsewhere in the guide is not the schedules list.
+    let without_list = [
+        "# Agent Guide",
+        "",
+        "## Workflow",
+        "",
+        "1. **Schedule 1 (Wiki Lint & Link Check)**: Read the map.",
+    ]
+    .join("\n");
+    assert_eq!(
+        schedule_list_violations(&without_list, &schedules_md),
+        [no_list]
+    );
+
+    // The bullet holds no ordered item, and its list ends at the next top-level bullet.
+    let empty_list = [
+        "- **Chief-of-Staff Schedules (`.scratch/wiki/schedules.md`)**:",
+        "  - **Schedule 1 (Wiki Lint & Link Check)**: a nested bullet, not an item.",
+        "- **Workflow**:",
+        "  1. **Schedule 1 (Wiki Lint & Link Check)**: Read the map.",
+    ]
+    .join("\n");
+    let no_items = "AGENTS.md:1: the Chief-of-Staff Schedules list has no \
+                    `<k>. **Schedule <k> (<name>)**` items";
+    assert_eq!(
+        schedule_list_violations(&empty_list, &schedules_md),
+        [no_items]
+    );
+
+    // Neither a section without a number nor a deeper heading is a schedule heading.
+    let without_headings = [
+        "# Chief-of-Staff Schedules",
+        "",
+        "## Run Log",
+        "",
+        "### 1. Schedule 1: Wiki Lint & Link Check",
+    ]
+    .join("\n");
+    assert_eq!(
+        schedule_list_violations(&agents_md, &without_headings),
+        [no_headings]
+    );
+
+    assert_eq!(schedule_list_violations("", ""), [no_list, no_headings]);
+}
+
+#[test]
+fn bite_schedule_list_check_accepts_matching_list_and_headings() {
+    let agents_md = [
+        "# Agent Guide",
+        "",
+        "- **Vocabulary (`GLOSSARY.md`)**: Read before naming anything.",
+        "- **Chief-of-Staff Schedules (`.scratch/wiki/schedules.md`)**:",
+        "  1. **Schedule 1 (Wiki Lint & Link Check)**: Verify relative links,",
+        "     dates, and commit citations.",
+        "",
+        "  2. **Schedule 2 (Wire Contract, Codec (TLV) & Backpressure Audit)**: Verify the wire.",
+        "     - Check every `APICommands` entry. Report each gap.",
+        "  3. **Schedule 3 (Upstream Drift and Coordination Watch)**: Record upstream commits.",
+        "- **Parallel Work (`docs/agents/parallel-work.md`)**: Read before a wave.",
+        "  1. **Schedule 9 (Not a Schedule)**: an item of the next bullet.",
+        "",
+        "## Workflow",
+        "",
+        "1. Read `.scratch/wiki/schedules.md` (Schedules 1-3).",
+    ]
+    .join("\n");
+    let schedules_md = [
+        "# Chief-of-Staff Schedules",
+        "",
+        "On 2026-11-10, three schedules were established.",
+        "",
+        "## 1. Schedule 1: Wiki Lint & Link Check",
+        "",
+        "- **Cadence**: weekly.",
+        "",
+        "### 1.1 Scope",
+        "",
+        "## 2. Schedule 2: Wire Contract, Codec (TLV) & Backpressure Audit",
+        "",
+        "## 3. Schedule 3: Upstream Drift and Coordination Watch",
+        "",
+        "## Run Log",
+    ]
+    .join("\n");
+
+    let violations = schedule_list_violations(&agents_md, &schedules_md);
+    assert!(violations.is_empty(), "{violations:#?}");
+
+    // Each file yields exactly its three schedules, with full names; nothing else is read.
+    let mut parse_violations = Vec::new();
+    let items: Vec<(usize, usize, &str)> = schedule_list_items(&agents_md, &mut parse_violations)
+        .iter()
+        .map(|item| (item.line, item.number, item.name))
+        .collect();
+    let headings: Vec<(usize, usize, &str)> =
+        schedule_headings(&schedules_md, &mut parse_violations)
+            .iter()
+            .map(|heading| (heading.line, heading.number, heading.name))
+            .collect();
+    assert!(parse_violations.is_empty(), "{parse_violations:#?}");
+    assert_eq!(
+        items,
+        [
+            (5, 1, "Wiki Lint & Link Check"),
+            (8, 2, "Wire Contract, Codec (TLV) & Backpressure Audit"),
+            (10, 3, "Upstream Drift and Coordination Watch"),
+        ]
+    );
+    assert_eq!(
+        headings,
+        [
+            (5, 1, "Wiki Lint & Link Check"),
+            (11, 2, "Wire Contract, Codec (TLV) & Backpressure Audit"),
+            (13, 3, "Upstream Drift and Coordination Watch"),
+        ]
+    );
+}
+
 // ============================================================================
 // Shared test harness of the `matter-rs-server` suites (ticket 36)
 // ============================================================================
