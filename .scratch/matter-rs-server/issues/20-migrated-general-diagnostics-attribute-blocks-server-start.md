@@ -1,6 +1,6 @@
 # Keep a Migrated General Diagnostics `NetworkInterfaces` Attribute from Blocking Matter Server Start
 
-Status: ready-for-agent
+Status: closed
 Type: task
 Blocked by: none
 
@@ -42,13 +42,13 @@ Fix it in this repository; upstream stays read-only (see Notes):
 
 ## Acceptance criteria
 
-- [ ] A new test in `e2e_matter_server.rs` migrates a Legacy Data Store in which one node holds a realistic `0/51/0` value. Build the store at test time, as `e2e_legacy_python_migration_writer_sync_and_startup_directory_ingestion` does, or start from a scratch copy of `fixtures/compat/golden-storage/storage/` (never by editing the committed set). Write the octet strings as `"hex:<hex>"` until [ticket 21](21-legacy-migration-bypasses-cluster-codec-registry.md) lands. The test asserts that:
+- [x] A new test in `e2e_matter_server.rs` migrates a Legacy Data Store in which one node holds a realistic `0/51/0` value. Build the store at test time, as `e2e_legacy_python_migration_writer_sync_and_startup_directory_ingestion` does, or start from a scratch copy of `fixtures/compat/golden-storage/storage/` (never by editing the committed set). Write the octet strings as `"hex:<hex>"` until [ticket 21](21-legacy-migration-bypasses-cluster-codec-registry.md) lands. The test asserts that:
   - the first start succeeds and migrates the node;
   - `start_listening` serves that node's `0/51/0` with the expected padded base64 literals;
   - a second start on the same `RedbControllerStore`, shared through `with_controller_store`, also succeeds.
-- [ ] A new test applies a `0/51/0` report through `AttributeCache::apply_attribute_report` on a running server, stops it, and asserts that a second start on the same shared store succeeds.
-- [ ] Both tests are written first and fail before the fix with the error above (paste the failures into Comments).
-- [ ] `compat_golden_storage_e2e`, `e2e_matter_server`, and `cli_dashboard_and_logging` pass, and nothing under `fixtures/` changes (`sha256sum -c` passes in `fixtures/compat/golden-storage/`).
+- [x] A new test applies a `0/51/0` report through `AttributeCache::apply_attribute_report` on a running server, stops it, and asserts that a second start on the same shared store succeeds.
+- [x] Both tests are written first and fail before the fix with the error above (paste the failures into Comments).
+- [x] `compat_golden_storage_e2e`, `e2e_matter_server`, and `cli_dashboard_and_logging` pass, and nothing under `fixtures/` changes (`sha256sum -c` passes in `fixtures/compat/golden-storage/`).
 
 ## Verification
 
@@ -68,3 +68,40 @@ rustfmt --edition 2024 --check crates/matter-rs-server/src/server.rs crates/matt
 - Every part of `MatterControllerSnapshot` has a public source upstream: `identity`, `actor_snapshot`, `store`, `dcl`, `authority_snapshot`, `ota_manager`, and `nodes` (`controller.rs:301-534`), plus `attribute_cache` (`subscription.rs:1837`). `FabricTopologySnapshot` derives `Default` (`topology.rs:1247`).
 
 ## Comments
+
+On 2026-11-10, Matter Server startup tolerates a Fabric Topology that fails to load, and two new end-to-end tests cover a migrated and a live-reported `0/51/0`. Files changed: `crates/matter-rs-server/src/server.rs` (only the `initial_controller_snapshot` line of startup step 5 and a new private helper, `startup_controller_snapshot`, placed before `build_dcl_source_config`) and `crates/matter-rs-server/tests/e2e_matter_server.rs` (two `use` lines, then a new section 7 with helpers and two tests). No `ServerError` variant was added, and nothing under `fixtures/` changed.
+
+- **Root cause**: upstream `rs-matter-controller` keeps its own JSON in the cached attribute record of the real General Diagnostics `NetworkInterfaces` attribute (`0/51/0`): `store_node_diagnostics` writes it, and `load_node_diagnostics` parses it with `serde_json::from_slice`, returning `StorageError::Codec` for anything else. `LegacyDataInjector` and `AttributeCache::apply_attribute_report` cache the attribute's TLV in that same record. Startup step 5 called `MatterController::diagnostic_snapshot()`, whose `topology_snapshot()` loads node diagnostics for every Commissioned Node, so one cached TLV value aborted every start with `Controller(Storage(Codec("expected value at line 1 column 1")))`.
+- **Fix**: step 5 calls `startup_controller_snapshot(&controller)`, which returns upstream's `diagnostic_snapshot()` when it succeeds. When it fails, the helper calls `topology_snapshot()` once more. If the Fabric Topology loads, the original error is returned and startup fails as before. If it fails, the helper logs a warning (`Fabric Topology unavailable at startup; using an empty Fabric Topology snapshot`, with the topology error) and assembles the `MatterControllerSnapshot` from upstream's public parts in upstream's order (`identity`, `actor_snapshot`, `store().diagnostic_snapshot()`, `attribute_cache().snapshot()`, the `ota_manager()` `snapshot` and `blob_store_snapshot`, `dcl().snapshot()`, `authority_snapshot`, and `nodes()` sorted by Node ID with each node's `diagnostic_snapshot`) plus `FabricTopologySnapshot::default()`. An error in any of those parts still fails startup. No persisted format changed: migrated and reported values stay TLV in their record, `/ws` serves them as before, and `MatterServerSnapshot` validation is unchanged.
+- **Tests** (section 7 of `e2e_matter_server.rs`, through `MatterServer` + `MatterWsClient` + `VirtualFabricNetwork`; both starts of each test share one `RedbControllerStore` through `with_controller_store`):
+  - `e2e_legacy_migration_with_network_interfaces_attribute_starts_and_restarts` copies `fixtures/compat/golden-storage/storage/` and `seal-master.key.bin` (as `seal-master.key`) into a `ScopedE2eDir` under `target/e2e/` and adds a Wi-Fi `0/51/0` to node 5 of the scratch `4558762474457838398.json` (name `wlan0`, both off-premise flags `null`, MAC `hex:02c0ffee0005`, IPv4 `hex:c0a8010a`, IPv6 `hex:fe8000000000000000c0fffffeee0005`, type `1`). The first start migrates node 5, `start_listening` serves its `0/51/0` with `AsD/7gAF`, `wKgBCg==`, and `/oAAAAAAAAAAwP///u4ABQ==` (literals checked with Python `base64.b64encode(bytes.fromhex(..))`, noted in the test), and `MatterServer::diagnostic_snapshot()` validates and still lists nodes 5 and 6. After `stop()`, a second start on the same store succeeds without migrating again and serves the same value.
+  - `e2e_live_network_interfaces_report_does_not_block_restart` starts on a fresh storage path, commissions a virtual device with `commission_with_code`, applies the same `NetworkInterfaces` as TLV through `controller().attribute_cache().apply_attribute_report(node_id, DecodedAttrReport { endpoint_id: 0, cluster_id: 0x0033, attr_id: 0, data_version: 9, .. }, None)`, stops, and starts again on the same store. The restart succeeds and serves the reported value with the same literals.
+- **Red before the fix** (both tests written first and run against the unchanged `server.rs`):
+
+  ```text
+  test e2e_legacy_migration_with_network_interfaces_attribute_starts_and_restarts ... FAILED
+  thread 'e2e_legacy_migration_with_network_interfaces_attribute_starts_and_restarts' (1058449) panicked at crates/matter-rs-server/tests/e2e_matter_server.rs:2216:10:
+  first start migrates a Legacy Data Store holding 0/51/0: Controller(Storage(Codec("expected value at line 1 column 1")))
+
+  test e2e_live_network_interfaces_report_does_not_block_restart ... FAILED
+  thread 'e2e_live_network_interfaces_report_does_not_block_restart' (1059315) panicked at crates/matter-rs-server/tests/e2e_matter_server.rs:2327:10:
+  restart after a live 0/51/0 report: Controller(Storage(Codec("expected value at line 1 column 1")))
+  ```
+
+  In the second test the first start, commissioning, the report, and `stop()` succeeded; only the restart failed. After the fix the warning is logged on both starts of the first test and on the restart of the second, so both run through the fallback.
+- **Verification** (after the fix):
+  - `cargo test -p matter-rs-server --test e2e_matter_server --test compat_golden_storage_e2e --test cli_dashboard_and_logging`: 9, 2 (plus the ignored generator), and 10 passed. The two new tests also passed 6 runs in a row (about 0.4 s per run).
+  - `(cd fixtures/compat/golden-storage && sha256sum -c SHA256SUMS)`: all 10 files OK, and `git status` shows no change under `fixtures/`.
+  - `cargo clippy -p matter-rs-server --all-targets -- -D warnings`: clean.
+  - `rustfmt --edition 2024 --check crates/matter-rs-server/src/server.rs crates/matter-rs-server/tests/e2e_matter_server.rs`: clean. Both files were formatted by hand; `rustfmt` never rewrote them.
+  - `cargo test -p rs-matter-ws-client --test repo_guardrails`: 13 passed.
+  - `cargo +1.92 check -p matter-rs-server --all-targets --locked`: clean (no manifest change; let-else is the newest language feature used).
+- **Deviations**:
+  - The second test runs on a fresh install with a commissioned virtual device instead of the golden storage copy from reproduction step 2, so each test covers one source of the TLV (migration or live report) and the second needs no Legacy Data Store.
+  - The helper confirms the topology failure with one extra `topology_snapshot()` call before it falls back, so it tolerates a Fabric Topology failure and nothing else, as the ticket asks.
+  - The helper names `rs_matter_controller::topology::FabricTopologySnapshot` by its full path to stay out of the shared import block. Moving it into the `use` list is a formatting choice for the pass after the wave.
+  - Both restarts assert more than success (no second migration, the same `0/51/0` served), so a fallback to an empty store as in ticket 24 cannot make them pass. They rely on `with_controller_store` bypassing ticket 24's store lock, as that ticket plans.
+- **Upstream follow-up** (wording for an upstream `matter-rs` session): "In `crates/rs-matter-controller/src/topology.rs`, `store_node_diagnostics` writes `NodeDiagnostics::hardware_interfaces` as JSON into the cached attribute record of the real General Diagnostics `NetworkInterfaces` attribute (endpoint 0, cluster `0x0033`, `ATTR_GENERAL_NETWORK_INTERFACES = 0x0000`), and `load_node_diagnostics` parses that record with `serde_json::from_slice`, returning `StorageError::Codec` for anything else. `AttributeCache::apply_attribute_report` persists each device's own TLV report of that attribute in the same record (`StructureAndConfigOnly` always persists Endpoint 0), and so does any downstream import of cached attributes. From then on `MatterController::topology_snapshot()`, `refresh_diagnostics`, and `diagnostic_snapshot()` fail with `Storage(Codec("expected value at line 1 column 1"))`, which covers every real node. Keep the JSON under a private attribute ID like the Thread, Wi-Fi, and Ethernet snapshots (`0xFF00` to `0xFF02`, for example `0xFF03`), or decode the real `NetworkInterfaces` TLV in `load_node_diagnostics`. Treat JSON that earlier versions left in that record as stale, and skip a node whose diagnostics cannot be decoded (with a warning) instead of failing the whole snapshot. Add a regression test that caches a TLV `NetworkInterfaces` report through `apply_attribute_report` and asserts that `topology_snapshot()` and `diagnostic_snapshot()` succeed." Once that lands, this repository can drop the fallback in `startup_controller_snapshot`, as its doc comment says.
+- **Open questions**:
+  - `MatterServer::diagnostic_snapshot()` and `stop()` (outside this ticket's region of `server.rs`) still call `controller.diagnostic_snapshot()` directly. With a cached `0/51/0` they keep serving the startup snapshot, with stale actor, node, and cache data, until upstream changes. Reusing `startup_controller_snapshot` there is a small follow-up; should it get a ticket?
+  - The golden storage `README.md` lists the set's consumers and does not name the new migration test, which reads a scratch copy of the set. Adding it, and optionally `0/51/0` to the set, belongs in a fixture-only commit.

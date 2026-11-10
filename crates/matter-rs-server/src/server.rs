@@ -768,7 +768,7 @@ impl MatterServerBuilder {
                 }
             }
 
-            let initial_controller_snapshot = controller.diagnostic_snapshot().await?;
+            let initial_controller_snapshot = startup_controller_snapshot(&controller).await?;
 
             // Step 6: Awaited `--revocation-sets-dir` load (`load_revocation_sets_dir`) before HTTP listen
             let revocation_load_report = match self.options.revocation_sets_dir {
@@ -1631,6 +1631,59 @@ async fn cleanup_after_start_failure(
             "startup failure cleanup timed out"
         );
     }
+}
+
+/// Capture the startup [`MatterControllerSnapshot`] (step 5), tolerating only a Fabric Topology
+/// that fails to load.
+///
+/// `rs-matter-controller` reads the cached General Diagnostics `NetworkInterfaces` attribute
+/// (`0/51/0`) back as its own JSON when it loads node diagnostics for the Fabric Topology, so the
+/// TLV value that a Legacy Data Store migration or a live report caches there fails
+/// `MatterController::diagnostic_snapshot()`. When the Fabric Topology alone fails, every other
+/// part is taken from its public source as `diagnostic_snapshot()` takes it, with an empty
+/// `FabricTopologySnapshot`. Any other failure still fails startup. Drop this fallback once
+/// `rs-matter-controller` keeps that JSON under a private attribute ID or decodes the TLV.
+async fn startup_controller_snapshot(
+    controller: &MatterController,
+) -> Result<MatterControllerSnapshot, ControllerError> {
+    let snapshot_err = match controller.diagnostic_snapshot().await {
+        Ok(snapshot) => return Ok(snapshot),
+        Err(err) => err,
+    };
+    let Err(topology_err) = controller.topology_snapshot().await else {
+        return Err(snapshot_err);
+    };
+    tracing::warn!(
+        error = %topology_err,
+        "Fabric Topology unavailable at startup; using an empty Fabric Topology snapshot"
+    );
+
+    let actor = controller.actor_snapshot().await?;
+    let store = controller.store().diagnostic_snapshot().await?;
+    let attribute_cache = controller.attribute_cache().snapshot();
+    let ota_manager = controller.ota_manager();
+    let ota = ota_manager.snapshot();
+    let ota_blob_store = ota_manager.blob_store_snapshot().await?;
+    let dcl_client = controller.dcl().snapshot();
+    let fabric_authority = controller.authority_snapshot()?;
+    let mut commissioned_nodes = controller.nodes().await?;
+    commissioned_nodes.sort_by_key(|node| node.id());
+    let nodes = commissioned_nodes
+        .iter()
+        .map(|node| node.diagnostic_snapshot())
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(MatterControllerSnapshot {
+        fabric_identity: controller.identity().clone(),
+        actor,
+        store,
+        attribute_cache,
+        ota,
+        ota_blob_store,
+        dcl_client,
+        fabric_authority,
+        topology: rs_matter_controller::topology::FabricTopologySnapshot::default(),
+        nodes,
+    })
 }
 
 fn build_dcl_source_config(

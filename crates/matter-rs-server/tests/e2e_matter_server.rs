@@ -33,7 +33,8 @@ use rs_matter_controller::rs_matter::ota::{OtaDigestType, OtaImageHeader};
 use rs_matter_controller::rs_matter::tlv::{TlvValue, encode_tlv};
 use rs_matter_controller::rs_matter::transport::network::BtAddr;
 use rs_matter_controller::seal::{SCHEME_CHACHA20_POLY1305_V1, SCHEME_PLAINTEXT_TEST_V1};
-use rs_matter_controller::store::compute_ota_digest;
+use rs_matter_controller::store::{ControllerStore, RedbControllerStore, compute_ota_digest};
+use rs_matter_controller::subscription::{DecodedAttrReport, OwnedTlv};
 use rs_matter_controller::virtual_net::{
     VirtualBorderRouter, VirtualCommissionableDevice, VirtualFabricNetwork,
 };
@@ -2090,4 +2091,250 @@ async fn e2e_startup_failure_cleanup_after_controller_start() {
         .stop()
         .await
         .expect("stop recovered server");
+}
+
+// ============================================================================
+// 7. Cached General Diagnostics `NetworkInterfaces` (`0/51/0`) Across Restarts
+// ============================================================================
+
+/// Copy the committed golden storage set (`fixtures/compat/golden-storage/`) into
+/// `<scratch>/storage`, with `seal-master.key.bin` as `seal-master.key`, and return that path.
+fn copy_golden_storage(scratch: &Path) -> PathBuf {
+    fn copy_dir(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let target = dst.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), &target).unwrap();
+            }
+        }
+    }
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let golden_dir = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root")
+        .join("fixtures")
+        .join("compat")
+        .join("golden-storage");
+    let storage_dir = scratch.join("storage");
+    copy_dir(&golden_dir.join("storage"), &storage_dir);
+    fs::copy(
+        golden_dir.join("seal-master.key.bin"),
+        storage_dir.join(DEFAULT_SEAL_KEY_FILE),
+    )
+    .unwrap();
+    storage_dir
+}
+
+/// Open the `RedbControllerStore` that both starts of a test share: the store of a stopped
+/// `MatterServer` keeps `controller.redb` locked until the process exits (ticket 24).
+fn open_shared_controller_store(storage_dir: &Path) -> Arc<dyn ControllerStore> {
+    let redb_path = storage_dir.join("server-1-fff1").join("controller.redb");
+    Arc::new(RedbControllerStore::open(redb_path).expect("open shared RedbControllerStore"))
+}
+
+// `NetworkInterfaces` of a Wi-Fi node as hex: MAC `02:c0:ff:ee:00:05`, IPv4 `192.168.1.10`, and
+// IPv6 `fe80::c0:ffff:feee:5`.
+const NETWORK_INTERFACE_MAC_HEX: &str = "02c0ffee0005";
+const NETWORK_INTERFACE_IPV4_HEX: &str = "c0a8010a";
+const NETWORK_INTERFACE_IPV6_HEX: &str = "fe8000000000000000c0fffffeee0005";
+
+/// The `NetworkInterfaces` value as `/ws` serves it. Each octet string is padded standard base64,
+/// checked with Python `base64.b64encode(bytes.fromhex(..))`: `02c0ffee0005` -> `AsD/7gAF`,
+/// `c0a8010a` -> `wKgBCg==`, and `fe8000000000000000c0fffffeee0005` ->
+/// `/oAAAAAAAAAAwP///u4ABQ==`.
+fn served_network_interfaces() -> serde_json::Value {
+    serde_json::json!([{
+        "0": "wlan0",
+        "1": true,
+        "2": null,
+        "3": null,
+        "4": "AsD/7gAF",
+        "5": ["wKgBCg=="],
+        "6": ["/oAAAAAAAAAAwP///u4ABQ=="],
+        "7": 1
+    }])
+}
+
+async fn assert_serves_network_interfaces(server: &MatterServer, node_id: u64) {
+    let client = MatterWsClient::connect(&server.ws_url().unwrap())
+        .await
+        .expect("connect MatterWsClient");
+    let nodes = client.start_listening().await.expect("start_listening");
+    let node = nodes
+        .iter()
+        .find(|node| node.node_id == node_id)
+        .expect("node served by start_listening");
+    assert_eq!(node.attributes["0/51/0"], served_network_interfaces());
+}
+
+#[tokio::test]
+async fn e2e_legacy_migration_with_network_interfaces_attribute_starts_and_restarts() {
+    let scratch = ScopedE2eDir::new("s8");
+    let storage_dir = copy_golden_storage(scratch.path());
+
+    // Node 5 of the golden Legacy Data Store already lists General Diagnostics (`51`) in its
+    // Descriptor ServerList; give it the `NetworkInterfaces` value every real node has.
+    let node_file = storage_dir.join("4558762474457838398.json");
+    let mut legacy_nodes: serde_json::Value =
+        serde_json::from_slice(&fs::read(&node_file).unwrap()).unwrap();
+    legacy_nodes["nodes"]["5"]["attributes"]["0/51/0"] = serde_json::json!([{
+        "0": "wlan0",
+        "1": true,
+        "2": null,
+        "3": null,
+        "4": format!("hex:{NETWORK_INTERFACE_MAC_HEX}"),
+        "5": [format!("hex:{NETWORK_INTERFACE_IPV4_HEX}")],
+        "6": [format!("hex:{NETWORK_INTERFACE_IPV6_HEX}")],
+        "7": 1
+    }]);
+    fs::write(
+        &node_file,
+        serde_json::to_vec_pretty(&legacy_nodes).unwrap(),
+    )
+    .unwrap();
+
+    let options = CliOptions::parse_from([
+        "matter-server",
+        "--storage-path",
+        storage_dir.to_str().unwrap(),
+        "--port",
+        "0",
+        "--listen-address",
+        "127.0.0.1",
+    ])
+    .expect("parse CLI options");
+    let store = open_shared_controller_store(&storage_dir);
+    let vnet = Arc::new(VirtualFabricNetwork::new());
+
+    let first = MatterServerBuilder::new(options.clone())
+        .with_virtual_network(Arc::clone(&vnet))
+        .with_controller_store(Arc::clone(&store))
+        .start()
+        .await
+        .expect("first start migrates a Legacy Data Store holding 0/51/0");
+    let migration = first.legacy_migration_report();
+    assert!(migration.migrated);
+    assert!(migration.imported_node_ids.contains(&5));
+    assert_serves_network_interfaces(&first, 5).await;
+    let snapshot = first.diagnostic_snapshot().await;
+    snapshot.validate().expect("valid MatterServerSnapshot");
+    let snapshot_node_ids: Vec<u64> = snapshot
+        .controller
+        .nodes
+        .iter()
+        .map(|node| node.node_id)
+        .collect();
+    assert_eq!(snapshot_node_ids, vec![5, 6]);
+    first.stop().await.expect("stop first server");
+
+    let second = MatterServerBuilder::new(options)
+        .with_virtual_network(vnet)
+        .with_controller_store(store)
+        .start()
+        .await
+        .expect("restart on the migrated store holding 0/51/0");
+    assert!(!second.legacy_migration_report().migrated);
+    assert_serves_network_interfaces(&second, 5).await;
+    second.stop().await.expect("stop second server");
+}
+
+#[tokio::test]
+async fn e2e_live_network_interfaces_report_does_not_block_restart() {
+    let scratch = ScopedE2eDir::new("s9");
+    let storage_dir = scratch.path().join("storage");
+    let options = CliOptions::parse_from([
+        "matter-server",
+        "--storage-path",
+        storage_dir.to_str().unwrap(),
+        "--port",
+        "0",
+        "--listen-address",
+        "127.0.0.1",
+    ])
+    .expect("parse CLI options");
+    let store = open_shared_controller_store(&storage_dir);
+
+    let vnet = Arc::new(VirtualFabricNetwork::new());
+    let passcode = Passcode::try_new(20_202_021).unwrap();
+    let mut vdev = VirtualCommissionableDevice::new_with_valid_attestation(
+        "MATTER-PLUG-51",
+        3840,
+        passcode,
+        0xFFF1,
+        0x8000,
+    );
+    vdev.ip_addresses = vec!["192.168.1.10:5540".parse::<SocketAddr>().unwrap()];
+    let qr_code = OnboardingPayload::from_raw(passcode, Discriminator::try_long(3840).unwrap())
+        .with_vendor_product(0xFFF1, 0x8000)
+        .encode_qr()
+        .unwrap();
+    vnet.add_device(vdev);
+
+    let first = MatterServerBuilder::new(options.clone())
+        .with_virtual_network(Arc::clone(&vnet))
+        .with_controller_store(Arc::clone(&store))
+        .start()
+        .await
+        .expect("first start on a fresh storage path");
+    let client = MatterWsClient::connect(&first.ws_url().unwrap())
+        .await
+        .expect("connect MatterWsClient");
+    let commissioned = client
+        .send_command(
+            ApiCommand::CommissionWithCode,
+            Some(serde_json::json!({"code": qr_code, "network_only": true})),
+        )
+        .await
+        .expect("commission_with_code");
+    let node_id = commissioned["node_id"].as_u64().unwrap();
+
+    // Virtual devices serve no General Diagnostics, so apply the `0/51/0` report that a real
+    // device's subscription delivers; the Attribute Cache persists Endpoint 0 values.
+    let octets = |hex_str: &str| TlvValue::Octets(hex::decode(hex_str).unwrap());
+    let octets_list = |hex_str: &str| TlvValue::List(vec![(None, octets(hex_str))]);
+    let network_interfaces = TlvValue::List(vec![(
+        None,
+        TlvValue::Struct(vec![
+            (0, TlvValue::Utf8("wlan0".to_string())),
+            (1, TlvValue::Bool(true)),
+            (2, TlvValue::Null),
+            (3, TlvValue::Null),
+            (4, octets(NETWORK_INTERFACE_MAC_HEX)),
+            (5, octets_list(NETWORK_INTERFACE_IPV4_HEX)),
+            (6, octets_list(NETWORK_INTERFACE_IPV6_HEX)),
+            (7, TlvValue::Unsigned(1)),
+        ]),
+    )]);
+    first
+        .controller()
+        .attribute_cache()
+        .apply_attribute_report(
+            node_id,
+            DecodedAttrReport {
+                endpoint_id: 0,
+                cluster_id: 0x0033,
+                attr_id: 0x0000,
+                data_version: 9,
+                value_tlv: OwnedTlv::from_tlv_value(&network_interfaces).unwrap(),
+            },
+            None,
+        )
+        .await
+        .expect("apply 0/51/0 report");
+    first.stop().await.expect("stop first server");
+
+    let second = MatterServerBuilder::new(options)
+        .with_virtual_network(vnet)
+        .with_controller_store(store)
+        .start()
+        .await
+        .expect("restart after a live 0/51/0 report");
+    assert_serves_network_interfaces(&second, node_id).await;
+    second.stop().await.expect("stop second server");
 }
