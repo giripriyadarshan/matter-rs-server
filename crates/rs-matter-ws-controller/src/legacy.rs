@@ -687,6 +687,8 @@ fn is_ignored_chip_key(key: &str) -> bool {
 
 /// Decode any Matter Core Specification Appendix A TLV element (supporting 1/2/4/8-byte integers,
 /// 1/2/4-byte strings/octets, structs `0x15`, arrays `0x16`, lists `0x17`, and anonymous/context/profile tags).
+/// Single and double floats have no schema here, so they become the codec's schema-less float
+/// marker.
 pub fn decode_matter_tlv_any(bytes: &[u8]) -> Result<TlvValue, LegacyMigrationError> {
     let mut pos = 0usize;
     let (_tag, val) = decode_any_tlv_element(bytes, &mut pos)?;
@@ -819,16 +821,16 @@ fn decode_any_tlv_element(
                 .get(*pos..*pos + 4)
                 .ok_or_else(|| LegacyMigrationError::Tlv("EOF reading f32".to_string()))?;
             *pos += 4;
-            TlvValue::Unsigned(u64::from(u32::from_le_bytes([s[0], s[1], s[2], s[3]])))
+            crate::codec::tlv_float_element_to_tlv_value(s)
+                .ok_or_else(|| LegacyMigrationError::Tlv("f32 is not 4 bytes".to_string()))?
         }
         0x0B => {
             let s = bytes
                 .get(*pos..*pos + 8)
                 .ok_or_else(|| LegacyMigrationError::Tlv("EOF reading f64".to_string()))?;
             *pos += 8;
-            TlvValue::Unsigned(u64::from_le_bytes([
-                s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-            ]))
+            crate::codec::tlv_float_element_to_tlv_value(s)
+                .ok_or_else(|| LegacyMigrationError::Tlv("f64 is not 8 bytes".to_string()))?
         }
         0x0C..=0x0E => {
             let len = read_tlv_length(bytes, pos, elem_type - 0x0C)?;
@@ -2380,7 +2382,8 @@ fn is_skipped_legacy_attribute_marker(val: &serde_json::Value) -> bool {
 /// become bytes. If the registry rejects a list attribute, each element is converted on its own:
 /// through the registry when it accepts the element, schema-less otherwise. Unmodeled attributes
 /// and other rejected values keep the schema-less conversion, which passes strings through as
-/// UTF-8. `node_id` and `endpoint_id` only name the value in rejection warnings.
+/// UTF-8 and carries fractional numbers as the codec's schema-less float marker. `node_id` and
+/// `endpoint_id` only name the value in rejection warnings.
 pub fn convert_tag_based_json_to_owned_tlv(
     registry: &ClusterCodecRegistry,
     node_id: u64,
@@ -2507,22 +2510,16 @@ fn encode_list_element_with_registry(
     ))
 }
 
-/// Schema-less conversion: a BigInt marker string becomes an unsigned integer, `"hex:<hex>"`
-/// becomes bytes, any other string stays UTF-8, and struct keys that are not `u8` tags are skipped.
+/// Schema-less conversion: a number that is neither `u64` nor `i64` becomes the codec's schema-less
+/// float marker, a BigInt marker string becomes an unsigned integer, `"hex:<hex>"` becomes bytes,
+/// any other string stays UTF-8, and struct keys that are not `u8` tags are skipped.
 fn json_value_to_tlv_value(val: &serde_json::Value) -> Option<TlvValue> {
     match val {
         serde_json::Value::Null => Some(TlvValue::Null),
         serde_json::Value::Bool(b) => Some(TlvValue::Bool(*b)),
         serde_json::Value::Number(num) => {
-            if let Some(u) = num.as_u64() {
-                return Some(TlvValue::Unsigned(u));
-            }
-            if let Some(i) = num.as_i64() {
-                return Some(TlvValue::Signed(i));
-            }
-            if let Some(f) = num.as_f64() {
-                let bits = (f as f32).to_bits();
-                return Some(TlvValue::Unsigned(u64::from(bits)));
+            if let Some(tlv) = crate::codec::json_number_to_tlv_value(num) {
+                return Some(tlv);
             }
             let raw_str = num.to_string();
             if let Ok(u) = raw_str.parse::<u64>() {

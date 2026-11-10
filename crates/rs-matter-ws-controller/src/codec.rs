@@ -20,6 +20,11 @@ use crate::custom_clusters::{
     webrtc_transport_requestor_cluster,
 };
 
+mod float;
+
+use float::FloatWidth;
+pub(crate) use float::{json_number_to_tlv_value, tlv_float_element_to_tlv_value};
+
 /// Seconds between the Unix epoch (`1970-01-01T00:00:00Z`) and the Matter epoch
 /// (`2000-01-01T00:00:00Z`): add it to a served `epoch-s` value to get Unix time. The
 /// [`ClusterCodecRegistry`] serves and accepts `epoch-s` values as raw Matter epoch and never
@@ -1350,6 +1355,9 @@ fn decode_tlv_with_type(
     if matches!(tlv, TlvValue::Null) {
         return serde_json::Value::Null;
     }
+    if let Some(value) = float::schema_less_float(tlv) {
+        return float::float_to_json(value);
+    }
 
     match field_type {
         ClusterFieldType::Nullable(inner) => decode_tlv_with_type(tlv, inner, mode, cluster_name),
@@ -1393,45 +1401,10 @@ fn decode_tlv_with_type(
             }
             other => decode_tlv_unmodeled(other),
         },
-        ClusterFieldType::Float32 => match tlv {
-            TlvValue::Unsigned(u) => {
-                let f = decode_f32_from_u64(*u);
-                f32_to_json_number(f)
-            }
-            TlvValue::Signed(i) => {
-                if let Ok(bits_i32) = i32::try_from(*i) {
-                    let bits = bits_i32 as u32;
-                    if is_normal_f32_bits(bits) {
-                        f32_to_json_number(f32::from_bits(bits))
-                    } else {
-                        serde_json::Number::from_f64(*i as f64)
-                            .map_or(serde_json::Value::Null, serde_json::Value::Number)
-                    }
-                } else {
-                    serde_json::Number::from_f64(*i as f64)
-                        .map_or(serde_json::Value::Null, serde_json::Value::Number)
-                }
-            }
-            other => decode_tlv_unmodeled(other),
-        },
-        ClusterFieldType::Float64 => match tlv {
-            TlvValue::Unsigned(u) => {
-                let f = decode_f64_from_u64(*u);
-                serde_json::Number::from_f64(f)
-                    .map_or(serde_json::Value::Null, serde_json::Value::Number)
-            }
-            TlvValue::Signed(i) => {
-                let bits = *i as u64;
-                let f = if is_normal_f64_bits(bits) {
-                    f64::from_bits(bits)
-                } else {
-                    *i as f64
-                };
-                serde_json::Number::from_f64(f)
-                    .map_or(serde_json::Value::Null, serde_json::Value::Number)
-            }
-            other => decode_tlv_unmodeled(other),
-        },
+        ClusterFieldType::Float32 => float::typed_float_from_tlv_value(tlv, FloatWidth::Single)
+            .map_or_else(|| decode_tlv_unmodeled(tlv), float::float_to_json),
+        ClusterFieldType::Float64 => float::typed_float_from_tlv_value(tlv, FloatWidth::Double)
+            .map_or_else(|| decode_tlv_unmodeled(tlv), float::float_to_json),
         ClusterFieldType::Utf8String => match tlv {
             TlvValue::Utf8(s) => serde_json::Value::String(s.clone()),
             TlvValue::Octets(bytes) => match std::str::from_utf8(bytes) {
@@ -1538,10 +1511,13 @@ fn decode_tlv_with_type(
     }
 }
 
-/// Unmodeled fallback decoder: converts `Octets` to base64, maps `List` recursively,
-/// and preserves `Struct` as a tag-keyed JSON object.
+/// Unmodeled fallback decoder: serves the schema-less float marker as its number, converts
+/// `Octets` to base64, maps `List` recursively, and preserves `Struct` as a tag-keyed JSON object.
 #[must_use]
 pub fn decode_tlv_unmodeled(tlv: &TlvValue) -> serde_json::Value {
+    if let Some(value) = float::schema_less_float(tlv) {
+        return float::float_to_json(value);
+    }
     match tlv {
         TlvValue::Null => serde_json::Value::Null,
         TlvValue::Bool(b) => serde_json::Value::Bool(*b),
@@ -1663,24 +1639,21 @@ fn encode_json_with_type(
         }
         ClusterFieldType::Float32 => {
             let f = parse_json_f64(value, field_name)?;
-            let f32_val = f as f32;
-            if !f32_val.is_finite() {
-                return Err(CodecError::OutOfRange {
+            float::typed_float_to_tlv_value(f, FloatWidth::Single).ok_or_else(|| {
+                CodecError::OutOfRange {
                     field: field_name.to_string(),
                     details: format!("{f} is not a finite float32"),
-                });
-            }
-            Ok(TlvValue::Unsigned(u64::from(f32_val.to_bits())))
+                }
+            })
         }
         ClusterFieldType::Float64 => {
             let f = parse_json_f64(value, field_name)?;
-            if !f.is_finite() {
-                return Err(CodecError::OutOfRange {
+            float::typed_float_to_tlv_value(f, FloatWidth::Double).ok_or_else(|| {
+                CodecError::OutOfRange {
                     field: field_name.to_string(),
                     details: format!("{f} is not a finite float64"),
-                });
-            }
-            Ok(TlvValue::Unsigned(f.to_bits()))
+                }
+            })
         }
         ClusterFieldType::Utf8String => {
             let Some(s) = value.as_str() else {
@@ -1814,7 +1787,8 @@ fn encode_json_struct_fields(
 }
 
 /// Unmodeled fallback encoder: converts JSON values into `TlvValue` when no cluster/attribute
-/// schema is registered.
+/// schema is registered. A number that is neither `u64` nor `i64` becomes the schema-less float
+/// marker.
 pub fn encode_json_unmodeled(value: &serde_json::Value) -> Result<TlvValue, CodecError> {
     match value {
         serde_json::Value::Null => Ok(TlvValue::Null),
@@ -1833,8 +1807,8 @@ pub fn encode_json_unmodeled(value: &serde_json::Value) -> Result<TlvValue, Code
             if let Ok(i) = raw.parse::<i64>() {
                 return Ok(TlvValue::Signed(i));
             }
-            if let Some(f) = num.as_f64() {
-                return Ok(TlvValue::Unsigned(u64::from((f as f32).to_bits())));
+            if let Some(tlv) = float::json_number_to_tlv_value(num) {
+                return Ok(tlv);
             }
             Err(CodecError::OutOfRange {
                 field: "unmodeled_number".to_string(),
@@ -2070,51 +2044,6 @@ fn resolve_bitmap_flag_bit(key: &str) -> Option<u8> {
     }
 }
 
-fn is_normal_f32_bits(bits: u32) -> bool {
-    let exp = bits & 0x7f80_0000;
-    exp != 0 && exp != 0x7f80_0000
-}
-
-fn is_normal_f64_bits(bits: u64) -> bool {
-    let exp = bits & 0x7ff0_0000_0000_0000;
-    exp != 0 && exp != 0x7ff0_0000_0000_0000
-}
-
-fn decode_f32_from_u64(u: u64) -> f32 {
-    if u == 0 {
-        return 0.0;
-    }
-    if let Ok(bits) = u32::try_from(u)
-        && is_normal_f32_bits(bits)
-    {
-        return f32::from_bits(bits);
-    }
-    u as f32
-}
-
-fn decode_f64_from_u64(u: u64) -> f64 {
-    if u == 0 {
-        return 0.0;
-    }
-    if is_normal_f64_bits(u) {
-        return f64::from_bits(u);
-    }
-    u as f64
-}
-
-fn f32_to_json_number(f: f32) -> serde_json::Value {
-    if !f.is_finite() {
-        return serde_json::Value::Null;
-    }
-    // Use shortest decimal representation of `f32` so `12.34_f32` serializes as `12.34`.
-    let parsed_f64 = f
-        .to_string()
-        .parse::<f64>()
-        .unwrap_or_else(|_| f64::from(f));
-    serde_json::Number::from_f64(parsed_f64)
-        .map_or(serde_json::Value::Null, serde_json::Value::Number)
-}
-
 fn json_value_as_u64(val: &serde_json::Value) -> Option<u64> {
     if let Some(u) = val.as_u64() {
         return Some(u);
@@ -2304,10 +2233,11 @@ fn global_cluster_attributes() -> Vec<CustomAttributeDef> {
     ]
 }
 
-/// Return all built-in standard Matter 1.6 cluster schemas.
+/// Return the built-in standard Matter 1.6 cluster schemas, a named subset of the standard
+/// clusters that includes the ten Concentration Measurement clusters.
 #[must_use]
 pub fn standard_cluster_schemas() -> Vec<CustomClusterSchema> {
-    vec![
+    let mut schemas = vec![
         identify_cluster_schema(),
         groups_cluster_schema(),
         on_off_cluster_schema(),
@@ -2348,7 +2278,13 @@ pub fn standard_cluster_schemas() -> Vec<CustomClusterSchema> {
         webrtc_transport_provider_cluster(),
         webrtc_transport_requestor_cluster(),
         chime_cluster(),
-    ]
+    ];
+    schemas.extend(
+        CONCENTRATION_MEASUREMENT_CLUSTERS
+            .iter()
+            .map(|&(cluster_id, name)| concentration_measurement_cluster_schema(cluster_id, name)),
+    );
+    schemas
 }
 
 fn identify_cluster_schema() -> CustomClusterSchema {
@@ -4658,5 +4594,47 @@ fn occupancy_sensing_cluster_schema() -> CustomClusterSchema {
             "occupancySensorTypeBitmap",
             ClusterFieldType::Bitmap32,
         ),
+    ])
+}
+
+/// The ten Concentration Measurement clusters, which share one attribute layout (CHIP SDK
+/// `v1.4.2.0`, `src/app/zap-templates/zcl/data-model/chip/concentration-measurement-cluster.xml`).
+const CONCENTRATION_MEASUREMENT_CLUSTERS: [(u32, &str); 10] = [
+    (0x040C, "CarbonMonoxideConcentrationMeasurement"),
+    (0x040D, "CarbonDioxideConcentrationMeasurement"),
+    (0x0413, "NitrogenDioxideConcentrationMeasurement"),
+    (0x0415, "OzoneConcentrationMeasurement"),
+    (0x042A, "Pm25ConcentrationMeasurement"),
+    (0x042B, "FormaldehydeConcentrationMeasurement"),
+    (0x042C, "Pm1ConcentrationMeasurement"),
+    (0x042D, "Pm10ConcentrationMeasurement"),
+    (
+        0x042E,
+        "TotalVolatileOrganicCompoundsConcentrationMeasurement",
+    ),
+    (0x042F, "RadonConcentrationMeasurement"),
+];
+
+/// A Concentration Measurement cluster: the measured, minimum, maximum, peak, and average values
+/// are nullable `single`, the two windows `elapsed-s`, the uncertainty a `single`, and the unit,
+/// medium, and level `enum8`.
+fn concentration_measurement_cluster_schema(cluster_id: u32, name: &str) -> CustomClusterSchema {
+    let measurement = || ClusterFieldType::nullable(ClusterFieldType::Float32);
+    CustomClusterSchema::new_standard(cluster_id, name).with_attributes(vec![
+        CustomAttributeDef::read_only(0x0000, "measuredValue", measurement()),
+        CustomAttributeDef::read_only(0x0001, "minMeasuredValue", measurement()),
+        CustomAttributeDef::read_only(0x0002, "maxMeasuredValue", measurement()),
+        CustomAttributeDef::read_only(0x0003, "peakMeasuredValue", measurement()),
+        CustomAttributeDef::read_only(0x0004, "peakMeasuredValueWindow", ClusterFieldType::UInt32),
+        CustomAttributeDef::read_only(0x0005, "averageMeasuredValue", measurement()),
+        CustomAttributeDef::read_only(
+            0x0006,
+            "averageMeasuredValueWindow",
+            ClusterFieldType::UInt32,
+        ),
+        CustomAttributeDef::read_only(0x0007, "uncertainty", ClusterFieldType::Float32),
+        CustomAttributeDef::read_only(0x0008, "measurementUnit", ClusterFieldType::UInt8),
+        CustomAttributeDef::read_only(0x0009, "measurementMedium", ClusterFieldType::UInt8),
+        CustomAttributeDef::read_only(0x000A, "levelValue", ClusterFieldType::UInt8),
     ])
 }

@@ -2062,6 +2062,145 @@ fn bite_schedule_list_check_accepts_matching_list_and_headings() {
 }
 
 // ============================================================================
+// Floats in upstream `TlvValue` (ADR-0002 float amendment of 2026-11-10, ticket 29)
+// ============================================================================
+
+/// The one production source that may turn a float into its IEEE 754 bits or bits into a float.
+/// Upstream `TlvValue` has no float variant, so this module alone decides how a float travels in
+/// it: as the registry's typed bit pattern, or as the schema-less float marker.
+const CODEC_FLOAT_MODULE: &str = "crates/rs-matter-ws-controller/src/codec/float.rs";
+
+/// Tokens that convert a float to or from its bits.
+const FLOAT_BIT_CONVERSIONS: [&str; 3] = [".to_bits()", "f32::from_bits", "f64::from_bits"];
+
+/// Checks `sources`, each the repository-relative path of a production `.rs` file and its text,
+/// and returns one violation naming the file, the line, the token, and [`CODEC_FLOAT_MODULE`] for
+/// each float bit conversion outside that module. Lines that start with `//` are comments and are
+/// skipped.
+fn float_bit_pattern_violations(sources: &[(PathBuf, String)]) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (path, text) in sources {
+        if path == Path::new(CODEC_FLOAT_MODULE) {
+            continue;
+        }
+        for (line_idx, line) in text.lines().enumerate() {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            for token in FLOAT_BIT_CONVERSIONS {
+                if line.contains(token) {
+                    violations.push(format!(
+                        "{}:{}: `{token}` converts a float to or from its bits outside \
+                         `{CODEC_FLOAT_MODULE}`; carry floats in `TlvValue` only through \
+                         `codec::float` (ADR-0002, 2026-11-10 float amendment)",
+                        path.display(),
+                        line_idx + 1
+                    ));
+                }
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn float_bit_patterns_only_in_codec_float_module() {
+    use std::path::Component;
+
+    let root = repo_root();
+    let mut files = Vec::new();
+    collect_files(&root.join("crates"), &mut files);
+    files.sort();
+    let mut sources = Vec::new();
+    for file in files {
+        let relative = file
+            .strip_prefix(&root)
+            .expect("file under the repository root")
+            .to_path_buf();
+        let in_src = relative
+            .components()
+            .any(|component| matches!(component, Component::Normal(name) if name == "src"));
+        if in_src
+            && relative
+                .extension()
+                .is_some_and(|extension| extension == "rs")
+        {
+            let text = fs::read_to_string(&file).expect("read production source");
+            sources.push((relative, text));
+        }
+    }
+
+    let violations = float_bit_pattern_violations(&sources);
+    assert!(
+        violations.is_empty(),
+        "float bit conversions outside `{CODEC_FLOAT_MODULE}`:\n{}",
+        violations.join("\n")
+    );
+    assert!(
+        sources
+            .iter()
+            .any(|(path, _)| path == Path::new(CODEC_FLOAT_MODULE)),
+        "`{CODEC_FLOAT_MODULE}` must exist: it is the only home of float bit conversions"
+    );
+}
+
+#[test]
+fn bite_float_bit_pattern_guardrail_names_file_line_token_and_codec_float_module() {
+    let sources = vec![
+        (
+            PathBuf::from("crates/rs-matter-ws-controller/src/legacy.rs"),
+            "fn bits(f: f64) -> u64 {\n    u64::from((f as f32).to_bits())\n}\n".to_string(),
+        ),
+        (
+            PathBuf::from("crates/rs-matter-ws-controller/src/codec.rs"),
+            "let single = f32::from_bits(bits);\nlet double = f64::from_bits(bits);\n".to_string(),
+        ),
+    ];
+    let violations = float_bit_pattern_violations(&sources);
+    assert_eq!(violations.len(), 3, "{violations:#?}");
+    for (violation, location, token) in [
+        (
+            &violations[0],
+            "crates/rs-matter-ws-controller/src/legacy.rs:2:",
+            ".to_bits()",
+        ),
+        (
+            &violations[1],
+            "crates/rs-matter-ws-controller/src/codec.rs:1:",
+            "f32::from_bits",
+        ),
+        (
+            &violations[2],
+            "crates/rs-matter-ws-controller/src/codec.rs:2:",
+            "f64::from_bits",
+        ),
+    ] {
+        assert!(violation.starts_with(location), "{violation}");
+        assert!(violation.contains(&format!("`{token}`")), "{violation}");
+        assert!(violation.contains(CODEC_FLOAT_MODULE), "{violation}");
+    }
+}
+
+#[test]
+fn bite_float_bit_pattern_guardrail_accepts_codec_float_module_and_comment_lines() {
+    let sources = vec![
+        (
+            PathBuf::from(CODEC_FLOAT_MODULE),
+            "fn bits(f: f64) -> u64 {\n    f.to_bits()\n}\nfn float(b: u64) -> f64 {\n    \
+             f64::from_bits(b)\n}\n"
+                .to_string(),
+        ),
+        (
+            PathBuf::from("crates/rs-matter-ws-controller/src/legacy.rs"),
+            "/// Never call `.to_bits()` here.\n    // f32::from_bits belongs to codec::float\n\
+             fn unrelated() {}\n"
+                .to_string(),
+        ),
+    ];
+    assert_eq!(float_bit_pattern_violations(&sources), Vec::<String>::new());
+}
+
+// ============================================================================
 // Shared test harness of the `matter-rs-server` suites (ticket 36)
 // ============================================================================
 
