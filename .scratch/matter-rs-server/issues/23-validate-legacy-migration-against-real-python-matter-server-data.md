@@ -1,6 +1,6 @@
 # Validate Legacy Data Store Migration Against Real python-matter-server and CHIP SDK Formats
 
-Status: ready-for-agent
+Status: closed
 Type: research
 Blocked by: none
 
@@ -75,3 +75,33 @@ cargo test -p rs-matter-ws-client --test repo_guardrails
 - Server Info semantics are [ticket 22](22-server-info-credential-readiness-flags-do-not-unseal.md)'s question, not this one's.
 
 ## Comments
+
+On 2026-11-10, the research is done: [research 04](../research/04-python-matter-server-legacy-data-formats.md) answers Q1 to Q5 with primary sources at pinned commits and a probe behind every loader verdict. Files changed: that note (new) and this ticket (status line and this comment). No source, test, fixture, or manifest changed.
+
+- **Method.** Formats come from `home-assistant-libs/python-matter-server@8dd49d5` (8.1.2, the last release pinning CHIP 2025.7.0; `4c820ed` has the same pins) and `project-chip/connectedhomeip@06523c2` (`v1.4.2.0`, the submodule of `home-assistant-libs/chip-wheels@17a0501`, tag `2025.7.0`).
+  - The samples were written by the real code: `python-matter-server[server]==8.1.2` with the pinned `home-assistant-chip-core`/`-clusters` 2025.7.0 wheels and orjson 3.11.5, run in a `bwrap` sandbox without network.
+  - Node data went through the SDK `TLVWriter` and `TLVReader` and python-matter-server's own `StorageController`.
+  - The samples were migrated by `MatterServer` + `MatterWsClient` + `VirtualFabricNetwork` on scratch copies under `target/agent-23/`, at `7417a0d`, again at `ae39f8f` (tickets 20 to 22 committed; probed from a byte-identical working-tree snapshot), and at `2dd2e92` (HEAD when finished, same results as `ae39f8f`).
+  - Samples, scripts, and probe outputs stay under `target/agent-23/` and are not committed; the note reproduces the scripts and commands.
+- **Formats confirmed.**
+  - `chip.json`: `sdk-config` values in padded standard base64 plus `repl-config.caList`, `indent=4`, no trailing newline. Raw 97-byte CA and ICA keys, X.509 DER `ExampleCA*` certificates (2021-01-01 to 2030-12-30, RCAC subject without Fabric ID), and an ICAC that always exists. Matter TLV `f/<idx>/r|i|n`, a new controller NOC on every start, no `f/<idx>/o`, and the default IPK. The Home Assistant add-on uses vendor 4939 and Fabric 2.
+  - Node file: decimal `<compressed_fabric_id>.json` plus `.json.backup`, orjson with a 2-space indent, and naive UTC timestamps. Attributes hold raw TLV values: tag-number struct keys, base64 octet strings, u64 numbers, `float32` written with its double digits, `{"TLVValue": null, "Reason": ...}` error markers, and duplicate `vendor_info` keys.
+  - The 34 CHIP versions pinned across releases did not change `chip.json`; the node-file history by major version is in note section 3.7.
+- **Mismatches** (note section 5.3):
+  - Confirmed with real-format data: ticket 20 (startup, High) and ticket 21 (octets, High). Both are fixed in `fc251c0` and `0e2759f`, except F3.
+  - New, not covered by tickets 20 to 22:
+    - F1 (Medium): unmodeled floats are served as integer bit patterns, which affects all ten Concentration Measurement clusters.
+    - F2 (High, latent): the RCAC and ICAC are re-minted with SHA-256 key IDs, a Fabric ID in the subject, and new validity, and the spec TLV decoder reads extension tags 2 and 3 instead of 4 and 5. Devices that python-matter-server commissioned cannot chain our NOC.
+    - F5 (Medium): `available: true` at startup.
+    - F6 to F12 (Low), among them F10: an orphan `null` node aborts migration.
+  - Confirmed realistic: F3 (`0/62/0` read unfiltered, Medium; filed as ticket 27) and F4 (epoch, Medium; filed as ticket 26).
+- **Deviations.**
+  - Verdicts are probed at `7417a0d` instead of `d909e52`; `git diff --stat d909e52 7417a0d -- crates/*/src` shows no change to the migration code.
+  - New tickets, and comments on tickets 20 to 22, were not written, because this run was limited to the note and this comment. Note section 6 lists the proposals.
+  - The first, unsandboxed start of the CHIP stack created an empty `/tmp/chip_kvs` and failed on `/data`. The file was deleted at once, and every later run redirected `/data` and `/tmp` into `target/agent-23/sbx/`.
+- **Tests.** `cargo test -p rs-matter-ws-client --test repo_guardrails`: 13 passed (including `schedule_1_markdown_relative_links_resolve_across_repository` and `zero_em_or_en_dashes_across_repository`).
+- **Open questions for the Chief of Staff.**
+  - F2: keep the python-matter-server RCAC and ICAC verbatim, as matterjs-server does, and report the facade's SHA-256 key identifier upstream?
+  - F4 is ticket 26's question; the note's `0/56/0` sample (raw Matter epoch `784111777000000`) is ready for it.
+  - F5: does `available` mean operational or reachable?
+  - Should the proposed `fixtures/compat/python-matter-server-8.1.2/` set (note section 7) land now that tickets 20 and 21 are committed, with an `expected/pending.json` ratchet for the open findings?
