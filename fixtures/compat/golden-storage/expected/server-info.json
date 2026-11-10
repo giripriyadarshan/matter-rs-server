@@ -1,0 +1,8 @@
+{
+  "compressed_fabric_id": 4558762474457838398,
+  "controller_node_id": 112233,
+  "fabric_id": 1,
+  "thread_credentials_set": true,
+  "wifi_credentials_set": true,
+  "wifi_ssid": "GoldenWiFi"
+}
