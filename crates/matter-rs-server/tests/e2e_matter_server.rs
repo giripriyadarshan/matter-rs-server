@@ -2338,3 +2338,173 @@ async fn e2e_live_network_interfaces_report_does_not_block_restart() {
     assert_serves_network_interfaces(&second, node_id).await;
     second.stop().await.expect("stop second server");
 }
+
+// ============================================================================
+// 8. Thread Diagnostics OTBR REST Probe on `--thread-rest-probe-port`
+// ============================================================================
+
+const MOCK_OTBR_EXT_PAN_ID: [u8; 8] = [0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xfe, 0xed];
+const MOCK_OTBR_EXT_PAN_ID_HEX: &str = "deadbeefcafefeed";
+const MOCK_OTBR_NODE_JSON: &str = r#"{"NetworkName":"OpenThread-Mock","ExtPanId":"deadbeefcafefeed","BaId":"00112233445566778899aabbccddeeff"}"#;
+const MOCK_OTBR_DIAGNOSTICS_JSON: &str = r#"[{"extAddress":"aabbccddeeff0011","rloc16":1024,"mode":{"rxOnWhenIdle":true,"fullThreadDevice":true,"fullNetworkData":true},"vendorName":"OpenThread"}]"#;
+const MOCK_OTBR_ACTIVE_DATASET_HEX: &str = "0E080000000000010000000300000F35060004001FFFE0";
+
+/// Loopback mock OpenThread Border Router REST server that serves `GET /node`,
+/// `GET /api/diagnostics`, and `GET /node/dataset/active`, and records each request line
+/// (`"<method> <path>"`).
+struct MockOtbrRestServer {
+    port: u16,
+    request_lines: Arc<std::sync::Mutex<Vec<String>>>,
+    accept_task: tokio::task::JoinHandle<()>,
+}
+
+impl MockOtbrRestServer {
+    async fn start() -> Self {
+        let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral mock OTBR REST port");
+        let port = tcp_listener.local_addr().expect("local_addr").port();
+        let request_lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let accept_task = tokio::spawn({
+            let request_lines = Arc::clone(&request_lines);
+            async move {
+                while let Ok((stream, _)) = tcp_listener.accept().await {
+                    tokio::spawn(serve_mock_otbr_rest_request(
+                        stream,
+                        Arc::clone(&request_lines),
+                    ));
+                }
+            }
+        });
+        Self {
+            port,
+            request_lines,
+            accept_task,
+        }
+    }
+
+    fn request_lines(&self) -> Vec<String> {
+        self.request_lines.lock().unwrap().clone()
+    }
+}
+
+impl Drop for MockOtbrRestServer {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+    }
+}
+
+async fn serve_mock_otbr_rest_request(
+    mut stream: TcpStream,
+    request_lines: Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    let mut head = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        match stream.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => head.extend_from_slice(&buf[..n]),
+        }
+    }
+    let head = String::from_utf8_lossy(&head);
+    let mut request_line = head.split_whitespace();
+    let method = request_line.next().unwrap_or_default().to_string();
+    let path = request_line.next().unwrap_or_default().to_string();
+    request_lines
+        .lock()
+        .unwrap()
+        .push(format!("{method} {path}"));
+    let (status, content_type, body) = match (method.as_str(), path.as_str()) {
+        ("GET", "/node") => ("200 OK", "application/json", MOCK_OTBR_NODE_JSON),
+        ("GET", "/api/diagnostics") => ("200 OK", "application/json", MOCK_OTBR_DIAGNOSTICS_JSON),
+        ("GET", "/node/dataset/active") => ("200 OK", "text/plain", MOCK_OTBR_ACTIVE_DATASET_HEX),
+        _ => ("404 Not Found", "application/json", "{}"),
+    };
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await.ok();
+}
+
+#[tokio::test]
+async fn e2e_thread_diagnostics_probe_otbr_rest_on_thread_rest_probe_port() {
+    let mock_otbr = MockOtbrRestServer::start().await;
+    assert_ne!(
+        mock_otbr.port, 8081,
+        "the mock OTBR REST server must not sit on the default probe port 8081"
+    );
+
+    let scratch = ScopedE2eDir::new("otbr");
+    let storage_dir = scratch.path().join("storage");
+    let probe_port = mock_otbr.port.to_string();
+    let options = CliOptions::parse_from([
+        "matter-server",
+        "--storage-path",
+        storage_dir.to_str().unwrap(),
+        "--port",
+        "0",
+        "--listen-address",
+        "127.0.0.1",
+        "--thread-rest-probe-port",
+        probe_port.as_str(),
+    ])
+    .expect("parse CLI options");
+
+    // The registry keeps only the Border Router's IP (`127.0.0.1`), so the configured probe port
+    // alone decides where the OTBR REST probe goes.
+    let vnet = Arc::new(VirtualFabricNetwork::new());
+    vnet.add_border_router(VirtualBorderRouter {
+        instance_name: "OTBR-Loopback".to_string(),
+        network_name: Some("OpenThread-Mock".to_string()),
+        extended_pan_id: MOCK_OTBR_EXT_PAN_ID,
+        extended_address: Some([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00, 0x11]),
+        state_bitmap: 0x0001,
+        addresses: vec!["127.0.0.1:49154".parse::<SocketAddr>().unwrap()],
+    });
+
+    let server = MatterServerBuilder::new(options)
+        .with_virtual_network(vnet)
+        .start()
+        .await
+        .expect("start MatterServer");
+    let client = MatterWsClient::connect(&server.ws_url().unwrap())
+        .await
+        .expect("connect MatterWsClient");
+
+    let border_routers = client
+        .send_command(ApiCommand::GetThreadBorderRouters, None)
+        .await
+        .expect("get_thread_border_routers");
+    let border_router = border_routers
+        .as_array()
+        .expect("Border Router list")
+        .iter()
+        .find(|br| br["extendedPanIdHex"] == "DEADBEEFCAFEFEED")
+        .expect("virtual Thread Border Router ingested");
+    assert_eq!(border_router["addresses"], serde_json::json!(["127.0.0.1"]));
+
+    let batch = client
+        .send_command(
+            ApiCommand::GetThreadDiagnostics,
+            Some(serde_json::json!({
+                "ext_pan_id": MOCK_OTBR_EXT_PAN_ID_HEX,
+                "force": true
+            })),
+        )
+        .await
+        .expect("get_thread_diagnostics");
+
+    let request_lines = mock_otbr.request_lines();
+    assert!(
+        request_lines.iter().any(|line| line == "GET /node"),
+        "the OTBR REST probe must reach --thread-rest-probe-port {}; mock requests: {request_lines:?}, batch: {batch}",
+        mock_otbr.port
+    );
+    assert_eq!(batch["source"], "otbr-rest", "batch: {batch}");
+    assert_eq!(batch["extPanIdHex"], "DEADBEEFCAFEFEED");
+    assert!(batch.get("partialReason").is_none(), "batch: {batch}");
+    assert_eq!(batch["nodes"].as_array().map(Vec::len), Some(1));
+
+    server.stop().await.expect("stop MatterServer");
+}

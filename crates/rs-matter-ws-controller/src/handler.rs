@@ -1532,6 +1532,9 @@ pub struct WebSocketControllerConfig {
     pub time_sync_enabled: bool,
     /// Whether `--disable-thread-diagnostics` is false.
     pub thread_diagnostics_enabled: bool,
+    /// OpenThread Border Router REST probe port used by `ThreadDiagnosticsService`
+    /// (`--thread-rest-probe-port` / `THREAD_REST_PROBE_PORT`, default `8081`).
+    pub thread_rest_probe_port: u16,
     /// Poll interval for `CustomClusterPoller` (`60..=86400` seconds).
     pub custom_cluster_poll_interval: Duration,
     /// Discovery scan duration for `discover_commissionable_nodes` (default `3 seconds`).
@@ -1552,6 +1555,7 @@ impl Default for WebSocketControllerConfig {
             fabric_label_cli_locked: false,
             time_sync_enabled: false,
             thread_diagnostics_enabled: true,
+            thread_rest_probe_port: crate::thread_diag::DEFAULT_REST_PROBE_PORT,
             custom_cluster_poll_interval: Duration::from_secs(60),
             discovery_scan_timeout: Duration::from_millis(DEFAULT_DISCOVERY_SCAN_TIMEOUT_MS),
             case_connection_timeout: Duration::from_millis(DEFAULT_CASE_CONNECTION_TIMEOUT_MS),
@@ -1693,6 +1697,7 @@ impl WebSocketControllerHandler {
 
         let td_config = ThreadDiagnosticsConfig {
             enabled: config.thread_diagnostics_enabled,
+            rest_probe_port: config.thread_rest_probe_port,
             ..ThreadDiagnosticsConfig::default()
         };
         let thread_diagnostics = ThreadDiagnosticsService::new(

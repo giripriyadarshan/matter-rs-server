@@ -958,6 +958,7 @@ impl MatterServerBuilder {
                 fabric_label_cli_locked: self.options.default_fabric_label.is_some(),
                 time_sync_enabled: self.options.enable_time_sync,
                 thread_diagnostics_enabled: !self.options.disable_thread_diagnostics,
+                thread_rest_probe_port: self.options.thread_rest_probe_port,
                 custom_cluster_poll_interval: Duration::from_secs(
                     self.options.custom_cluster_poll_interval,
                 ),
