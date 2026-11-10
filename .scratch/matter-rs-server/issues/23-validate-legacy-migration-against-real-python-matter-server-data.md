@@ -56,11 +56,11 @@ Which `chip.json` and `<compressed_fabric_id>.json` formats do python-matter-ser
 
 ## Acceptance criteria
 
-- [ ] Every format claim cites a primary source at a pinned commit (repository, commit, path, and lines) or an inspected example file of known origin, and says which.
-- [ ] The note lists the CHIP SDK versions that python-matter-server releases pinned, from its `pyproject.toml` history, with the format changes between them, or states that there were none.
-- [ ] Every loader verdict names the commit it was probed at and comes with a reproducible probe (commands or a test sketch on scratch copies).
-- [ ] The fixture plan states, for each proposed input, how its expected value is derived independently and where the input lands. Any change under `fixtures/compat/` is planned as a commit of its own with no dependency change (guardrail 6, see [`fixtures/compat/README.md`](../../../fixtures/compat/README.md)).
-- [ ] No real secret, real credential, or user data enters the repository: real examples are described rather than copied, and third-party fixtures are cited rather than vendored.
+- [x] Every format claim cites a primary source at a pinned commit (repository, commit, path, and lines) or an inspected example file of known origin, and says which.
+- [x] The note lists the CHIP SDK versions that python-matter-server releases pinned, from its `pyproject.toml` history, with the format changes between them, or states that there were none.
+- [x] Every loader verdict names the commit it was probed at and comes with a reproducible probe (commands or a test sketch on scratch copies).
+- [x] The fixture plan states, for each proposed input, how its expected value is derived independently and where the input lands. Any change under `fixtures/compat/` is planned as a commit of its own with no dependency change (guardrail 6, see [`fixtures/compat/README.md`](../../../fixtures/compat/README.md)).
+- [x] No real secret, real credential, or user data enters the repository: real examples are described rather than copied, and third-party fixtures are cited rather than vendored.
 
 ## Verification
 

@@ -59,10 +59,10 @@ Set at triage, depending on the option. Likely candidates:
 
 Whichever option triage picks:
 
-- [ ] Comments record the chosen option and the answers to the three questions, dated.
-- [ ] ADR-0002 states what `wifi_credentials_set` and `thread_credentials_set` mean. If the chosen option leaves the upgrade spec's "(which require unsealing)" wrong, Comments ask the Chief of Staff to correct it.
-- [ ] A new test starts a Matter Server on a scratch copy of `fixtures/compat/golden-storage/` with a wrong `seal-master.key` and pins the chosen behavior for Server Info, `get_all_credentials`, and commissioning with the default and with named credentials. With the committed key, the same test shows the default Wi-Fi credentials reaching a virtual device (`staged_wifi_credentials`).
-- [ ] `compat_golden_storage_e2e` passes with no change to its files. With the committed key every option keeps `expected/server-info.json` as it is (both flags `true`); only option 4 changes what happens with a wrong key.
+- [x] Comments record the chosen option and the answers to the three questions, dated.
+- [x] ADR-0002 states what `wifi_credentials_set` and `thread_credentials_set` mean. If the chosen option leaves the upgrade spec's "(which require unsealing)" wrong, Comments ask the Chief of Staff to correct it.
+- [x] A new test starts a Matter Server on a scratch copy of `fixtures/compat/golden-storage/` with a wrong `seal-master.key` and pins the chosen behavior for Server Info, `get_all_credentials`, and commissioning with the default and with named credentials. With the committed key, the same test shows the default Wi-Fi credentials reaching a virtual device (`staged_wifi_credentials`).
+- [x] `compat_golden_storage_e2e` passes with no change to its files. With the committed key every option keeps `expected/server-info.json` as it is (both flags `true`); only option 4 changes what happens with a wrong key.
 
 ## Verification
 

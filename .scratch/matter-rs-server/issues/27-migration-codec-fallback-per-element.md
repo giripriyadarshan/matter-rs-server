@@ -59,14 +59,14 @@ Fix it in `legacy.rs`:
 
 ## Acceptance criteria
 
-- [ ] A new test in `legacy_octet_string_migration_e2e.rs` migrates, through `MatterServer` + `MatterWsClient` + `VirtualFabricNetwork` on a scratch copy of `fixtures/compat/golden-storage/storage/` (never by editing the committed set), a python-matter-server style node file in which:
+- [x] A new test in `legacy_octet_string_migration_e2e.rs` migrates, through `MatterServer` + `MatterWsClient` + `VirtualFabricNetwork` on a scratch copy of `fixtures/compat/golden-storage/storage/` (never by editing the committed set), a python-matter-server style node file in which:
   - `0/62/0` holds the node's own entry with base64 `noc` and `icac` plus another Fabric's entry `{"254": 2}`;
   - `0/31/1` holds the node's own entry with base64 `data` plus another Fabric's entry `{"254": 2}`.
-- [ ] The test asserts that `start_listening` and `read_attribute` serve both values exactly as stored. Expected values are literals checked with Python `base64`, with a comment saying how.
-- [ ] The same test pins what must not change: a `0/62/0` without other Fabrics' entries, and a `0/31/0` with another Fabric's entry, are served as stored; a list attribute whose every element is rejected is still migrated and served as stored.
-- [ ] Each rejected element is logged once at warning level with the node ID, the Attribute Path, the element index, and the registry error. Comments quote one such line from a test run.
-- [ ] The test is written first and fails before the fix with the doubled strings above (paste the failure into Comments).
-- [ ] `legacy_octet_string_migration_e2e`, `compat_golden_storage_e2e`, `e2e_matter_server`, `config_legacy_and_loaders`, and `codec_and_custom_clusters` pass, and nothing under `fixtures/` changes (`sha256sum -c` passes in `fixtures/compat/golden-storage/`).
+- [x] The test asserts that `start_listening` and `read_attribute` serve both values exactly as stored. Expected values are literals checked with Python `base64`, with a comment saying how.
+- [x] The same test pins what must not change: a `0/62/0` without other Fabrics' entries, and a `0/31/0` with another Fabric's entry, are served as stored; a list attribute whose every element is rejected is still migrated and served as stored.
+- [x] Each rejected element is logged once at warning level with the node ID, the Attribute Path, the element index, and the registry error. Comments quote one such line from a test run.
+- [x] The test is written first and fails before the fix with the doubled strings above (paste the failure into Comments).
+- [x] `legacy_octet_string_migration_e2e`, `compat_golden_storage_e2e`, `e2e_matter_server`, `config_legacy_and_loaders`, and `codec_and_custom_clusters` pass, and nothing under `fixtures/` changes (`sha256sum -c` passes in `fixtures/compat/golden-storage/`).
 
 ## Verification
 

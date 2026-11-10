@@ -44,14 +44,14 @@ Fix it:
 
 ## Acceptance criteria
 
-- [ ] A new test starts Matter Server A on a scratch storage directory, then starts B on the same directory while A runs. B's start fails with the new `ServerError` variant, and its message contains the `controller.redb` path.
-- [ ] The test proves that the failed start changed nothing:
+- [x] A new test starts Matter Server A on a scratch storage directory, then starts B on the same directory while A runs. B's start fails with the new `ServerError` variant, and its message contains the `controller.redb` path.
+- [x] The test proves that the failed start changed nothing:
   - the storage directory's file list and the bytes of `config.json` are identical before and after, and so are `chip.json` and the Legacy Data Store files when the test runs on a scratch copy of the golden storage set;
   - no `fabric.json`, `nodes/`, `schema_info.json`, `dcl/`, `ota/`, or `rs_matter_kv/` appears;
   - A still serves the same Server Info and nodes.
-- [ ] A second test writes non-database bytes into `<scratch>/server-1-fff1/controller.redb` and asserts that startup fails with the same variant, reports the file as unreadable, and leaves its bytes untouched.
-- [ ] Both tests are written first and fail before the fix (paste the failures into Comments).
-- [ ] `compat_golden_storage_e2e`, `e2e_matter_server`, and `cli_dashboard_and_logging` pass, and nothing under `fixtures/` changes.
+- [x] A second test writes non-database bytes into `<scratch>/server-1-fff1/controller.redb` and asserts that startup fails with the same variant, reports the file as unreadable, and leaves its bytes untouched.
+- [x] Both tests are written first and fail before the fix (paste the failures into Comments).
+- [x] `compat_golden_storage_e2e`, `e2e_matter_server`, and `cli_dashboard_and_logging` pass, and nothing under `fixtures/` changes.
 
 ## Verification
 
