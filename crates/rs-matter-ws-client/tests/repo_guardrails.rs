@@ -363,15 +363,47 @@ fn workspace_toolchain_edition_and_msrv_invariants() {
         );
     }
 
-    let mut member_manifests: Vec<PathBuf> = fs::read_dir(root.join("crates"))
-        .expect("read crates directory")
-        .map(|entry| entry.expect("crates dir entry").path().join("Cargo.toml"))
-        .filter(|manifest| manifest.is_file())
+    let metadata_output = Command::new(env!("CARGO"))
+        .current_dir(&root)
+        .args([
+            "metadata",
+            "--no-deps",
+            "--offline",
+            "--format-version",
+            "1",
+        ])
+        .output()
+        .expect("run cargo metadata");
+    assert!(
+        metadata_output.status.success(),
+        "cargo metadata failed:\n{}",
+        String::from_utf8_lossy(&metadata_output.stderr)
+    );
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&metadata_output.stdout).expect("parse cargo metadata JSON");
+    let packages = metadata["packages"]
+        .as_array()
+        .expect("cargo metadata `packages` array");
+    let mut member_manifests: Vec<PathBuf> = metadata["workspace_members"]
+        .as_array()
+        .expect("cargo metadata `workspace_members` array")
+        .iter()
+        .map(|member_id| {
+            let package = packages
+                .iter()
+                .find(|package| package["id"] == *member_id)
+                .expect("workspace member id listed in cargo metadata `packages`");
+            PathBuf::from(
+                package["manifest_path"]
+                    .as_str()
+                    .expect("cargo metadata package `manifest_path` string"),
+            )
+        })
         .collect();
     member_manifests.sort();
     assert!(
         !member_manifests.is_empty(),
-        "no crates/*/Cargo.toml member manifests found"
+        "cargo metadata reported no workspace member manifests"
     );
 
     let mut upstream_dependencies = Vec::new();
@@ -425,8 +457,8 @@ fn workspace_toolchain_edition_and_msrv_invariants() {
 
     assert!(
         !upstream_dependencies.is_empty(),
-        "no crates/*/Cargo.toml declares `rs-matter-controller = {{ path = \"...\" }}`, so the \
-         upstream edition and rust-version lockstep cannot be verified"
+        "no workspace member manifest declares `rs-matter-controller = {{ path = \"...\" }}`, so \
+         the upstream edition and rust-version lockstep cannot be verified"
     );
     for (rel, package_dir) in &upstream_dependencies {
         let package_dir = fs::canonicalize(package_dir).unwrap_or_else(|err| {
@@ -507,11 +539,19 @@ fn workspace_toolchain_edition_and_msrv_invariants() {
     // Assembled with `concat!` so this file does not match its own needles.
     let legacy_expr_fragment = concat!("expr", "_2021");
     let raw_gen_identifier = concat!("r#", "gen");
-    let mut crate_files = Vec::new();
-    collect_files(&root.join("crates"), &mut crate_files);
-    crate_files.sort();
+    let member_dirs: BTreeSet<&Path> = member_manifests
+        .iter()
+        .map(|manifest| manifest.parent().expect("member manifest directory"))
+        .collect();
+    let mut member_files = Vec::new();
+    for member_dir in member_dirs {
+        collect_files(member_dir, &mut member_files);
+    }
+    // A member nested inside another member's directory would otherwise be scanned twice.
+    member_files.sort();
+    member_files.dedup();
     let mut violations = Vec::new();
-    for file in crate_files {
+    for file in member_files {
         if file.extension().and_then(|e| e.to_str()) != Some("rs") {
             continue;
         }
