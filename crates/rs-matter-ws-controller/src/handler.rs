@@ -1836,14 +1836,15 @@ impl WebSocketControllerHandler {
     }
 
     /// Apply a first-start [`LegacyMigrationReport`], preserving each migrated node's
-    /// `interview_version` and scheduling any node with `interview_version < 6` for re-interview (`ADR-0003`).
+    /// `interview_version` and scheduling the nodes that the report selects for re-interview with
+    /// [`LegacyDataInjector::requires_reinterview`] (`ADR-0003`).
     pub fn apply_legacy_migration(&self, report: &LegacyMigrationReport) {
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             for (&node_id, &raw_ver) in &report.node_interview_versions {
                 let ver = u16::try_from(raw_ver).unwrap_or(INTERVIEW_VERSION);
                 st.node_interview_versions.insert(node_id, ver);
-                if ver < INTERVIEW_VERSION {
+                if report.nodes_requiring_reinterview.contains(&node_id) {
                     st.nodes_requiring_reinterview.insert(node_id);
                 } else {
                     st.nodes_requiring_reinterview.remove(&node_id);
@@ -1864,28 +1865,39 @@ impl WebSocketControllerHandler {
         }
     }
 
-    /// Seed migrated node `interview_version` values and `interview_version < 6` re-interview
-    /// entries directly from a parsed [`LegacyServerFile`].
+    /// Seed migrated node `interview_version` values from a parsed [`LegacyServerFile`] and queue
+    /// for re-interview each node that `node_requires_reinterview` selects (`ADR-0003`).
     pub fn seed_from_legacy_server_file(&self, server_file: &LegacyServerFile) {
-        let versions = LegacyDataInjector::node_interview_versions(server_file);
-        let requires_reinterview = LegacyDataInjector::nodes_requiring_reinterview(server_file);
-        {
+        // A version recorded earlier in this process, such as 6 after a re-interview, wins.
+        let versions: Vec<(u64, u32)> = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            for (node_id, raw_ver) in versions {
-                let ver = u16::try_from(raw_ver).unwrap_or(INTERVIEW_VERSION);
-                st.node_interview_versions.entry(node_id).or_insert(ver);
-            }
-            for &node_id in &requires_reinterview {
-                let current_ver = st
-                    .node_interview_versions
-                    .get(&node_id)
-                    .copied()
-                    .unwrap_or(0);
-                if current_ver < INTERVIEW_VERSION {
-                    st.nodes_requiring_reinterview.insert(node_id);
-                }
-            }
-        }
+            LegacyDataInjector::node_interview_versions(server_file)
+                .into_iter()
+                .map(|(node_id, raw_ver)| {
+                    let recorded = st.node_interview_versions.get(&node_id).copied();
+                    st.node_interview_versions
+                        .entry(node_id)
+                        .or_insert_with(|| u16::try_from(raw_ver).unwrap_or(INTERVIEW_VERSION));
+                    (node_id, recorded.map_or(raw_ver, u32::from))
+                })
+                .collect()
+        };
+        let requires_reinterview: Vec<u64> = versions
+            .into_iter()
+            .filter(|&(node_id, interview_version)| {
+                let node_file_has_attributes = server_file
+                    .nodes
+                    .get(&node_id.to_string())
+                    .is_some_and(|n| !n.attributes.is_empty());
+                self.node_requires_reinterview(node_id, interview_version, node_file_has_attributes)
+            })
+            .map(|(node_id, _)| node_id)
+            .collect();
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .nodes_requiring_reinterview
+            .extend(requires_reinterview.iter().copied());
 
         for node_id in requires_reinterview {
             let is_lit = server_file
@@ -1897,6 +1909,45 @@ impl WebSocketControllerHandler {
         }
         if self.config.auto_subscription_enabled {
             self.reinterview_processor.schedule_if_needed();
+        }
+    }
+
+    /// python-matter-server's re-interview rule ([`LegacyDataInjector::requires_reinterview`]) for
+    /// `node_id`: a stored `interview_version` other than 6, or a migrated node that holds no
+    /// attributes, neither in its node file entry nor in the Attribute Cache. A node that this
+    /// Controller commissioned keeps BasicInformation and its Endpoint Tree as records, and
+    /// `LegacyDataWriter` writes it back with `attributes: {}`, so only its version counts.
+    fn node_requires_reinterview(
+        &self,
+        node_id: u64,
+        interview_version: u32,
+        node_file_has_attributes: bool,
+    ) -> bool {
+        let has_attributes = node_file_has_attributes
+            || self
+                .controller
+                .attribute_cache()
+                .cached_attribute_count_for_node(node_id)
+                > 0
+            || !self
+                .stored_node_record_now(node_id)
+                .as_ref()
+                .is_some_and(is_migrated_node);
+        LegacyDataInjector::requires_reinterview(interview_version, has_attributes)
+    }
+
+    /// Read the record of `node_id` from the Controller store without awaiting, as
+    /// `AttributeCache::ensure_hydrated_sync` does: upstream's stores answer at once. `None` when
+    /// the store holds no record for it or cannot answer at once.
+    fn stored_node_record_now(
+        &self,
+        node_id: u64,
+    ) -> Option<rs_matter_controller::store::CommissionedNodeRecord> {
+        let mut lookup = self.controller.store().get_node(node_id);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match lookup.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(Ok(record)) => record,
+            std::task::Poll::Ready(Err(_)) | std::task::Poll::Pending => None,
         }
     }
 
@@ -1926,19 +1977,22 @@ impl WebSocketControllerHandler {
         }
     }
 
-    /// Record `interview_version` for `node_id` and queue it for re-interview when `interview_version < 6`.
+    /// Record `interview_version` for `node_id` and queue it for re-interview when
+    /// `node_requires_reinterview` selects it (`ADR-0003`).
     pub fn queue_node_reinterview(&self, node_id: u64, interview_version: u16) {
+        let requires_reinterview =
+            self.node_requires_reinterview(node_id, u32::from(interview_version), false);
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.node_interview_versions
                 .insert(node_id, interview_version);
-            if interview_version < INTERVIEW_VERSION {
+            if requires_reinterview {
                 st.nodes_requiring_reinterview.insert(node_id);
             } else {
                 st.nodes_requiring_reinterview.remove(&node_id);
             }
         }
-        if interview_version < INTERVIEW_VERSION {
+        if requires_reinterview {
             self.reinterview_processor
                 .register_node_entry(node_id, false);
             if self.config.auto_subscription_enabled {
@@ -1980,7 +2034,8 @@ impl WebSocketControllerHandler {
         self.reinterview_processor.snapshot()
     }
 
-    /// Execute one immediate re-interview processing cycle for all queued legacy nodes with `interview_version < 6`.
+    /// Execute one immediate re-interview processing cycle for all nodes queued for re-interview
+    /// (`ADR-0003`).
     pub async fn run_pending_reinterviews(&self) -> usize {
         self.reinterview_processor.run_cycle().await
     }

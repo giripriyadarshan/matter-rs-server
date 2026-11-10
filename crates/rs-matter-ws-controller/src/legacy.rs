@@ -1688,8 +1688,32 @@ pub struct LegacyServerFile {
     pub vendor_info: BTreeMap<String, LegacyVendorInfo>,
     #[serde(default, deserialize_with = "deserialize_u64_or_string")]
     pub last_node_id: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_legacy_server_nodes")]
     pub nodes: BTreeMap<String, LegacyNodeData>,
+}
+
+/// Read the `nodes` of a node file, skipping each `null` entry with a warning. python-matter-server
+/// before 5.3.0 could leave one, and 5.3.0 and later remove it at start (`ADR-0003`).
+fn deserialize_legacy_server_nodes<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, LegacyNodeData>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize as _;
+    let entries = BTreeMap::<String, Option<LegacyNodeData>>::deserialize(deserializer)?;
+    let mut nodes = BTreeMap::new();
+    for (node_key, node_data) in entries {
+        if let Some(node_data) = node_data {
+            nodes.insert(node_key, node_data);
+        } else {
+            tracing::warn!(
+                node_id = %node_key,
+                "skipping a `null` node entry in a Legacy Data Store node file; python-matter-server 5.3.0 and later remove such entries at start"
+            );
+        }
+    }
+    Ok(nodes)
 }
 
 fn deserialize_u64_or_string<'de, D>(deserializer: D) -> Result<u64, D::Error>
@@ -1806,8 +1830,16 @@ pub struct LegacyMigrationReport {
 pub struct LegacyDataInjector;
 
 impl LegacyDataInjector {
-    /// Return the deterministic sorted list of valid operational `node_id`s in `server_file`
-    /// whose `interview_version < 6` (`LEGACY_INTERVIEW_VERSION`), requiring re-interview (`ADR-0003`).
+    /// python-matter-server's re-interview rule (`device_controller.py` of 8.1.2): a node is
+    /// re-interviewed when its stored `interview_version` is not [`LEGACY_INTERVIEW_VERSION`]
+    /// (`6`) or when it holds no attributes (`ADR-0003`).
+    #[must_use]
+    pub const fn requires_reinterview(interview_version: u32, has_attributes: bool) -> bool {
+        interview_version != LEGACY_INTERVIEW_VERSION || !has_attributes
+    }
+
+    /// Return the deterministic sorted list of valid operational `node_id`s in `server_file` whose
+    /// node file entries [`Self::requires_reinterview`] selects for re-interview (`ADR-0003`).
     #[must_use]
     pub fn nodes_requiring_reinterview(server_file: &LegacyServerFile) -> Vec<u64> {
         let mut nodes = Vec::new();
@@ -1820,7 +1852,10 @@ impl LegacyDataInjector {
             if !is_valid_operational_node_id(node_id) {
                 continue;
             }
-            if node_data.interview_version < LEGACY_INTERVIEW_VERSION {
+            if Self::requires_reinterview(
+                node_data.interview_version,
+                !node_data.attributes.is_empty(),
+            ) {
                 nodes.push(node_id);
             }
         }
@@ -2070,6 +2105,14 @@ impl LegacyDataInjector {
                 user_label,
             };
             store.upsert_node(&node_record).await?;
+            if !node_data.attribute_subscriptions.is_empty() {
+                let dropped = serde_json::Value::Array(node_data.attribute_subscriptions.clone());
+                tracing::info!(
+                    node_id,
+                    attribute_subscriptions = %dropped,
+                    "not migrating the attribute_subscriptions of a Legacy Data Store node: this server subscribes to every attribute of a Commissioned Node and serves attribute_subscriptions as []"
+                );
+            }
 
             let endpoints = extract_endpoint_descriptors(node_id, &node_data.attributes);
             for ep in &endpoints {
@@ -2085,18 +2128,25 @@ impl LegacyDataInjector {
                 else {
                     continue;
                 };
-                if is_skipped_legacy_attribute_marker(json_val) {
-                    continue;
-                }
-                let Some(owned_tlv) = convert_tag_based_json_to_owned_tlv(
-                    &registry,
-                    node_id,
-                    endpoint_id,
-                    cluster_id,
-                    attr_id,
-                    json_val,
-                ) else {
-                    continue;
+                let owned_tlv = if is_legacy_attribute_error_marker(json_val) {
+                    // python-matter-server's client reads an error marker as a present `None`, so
+                    // cache `null` directly: the registry rejects `null` for non-nullable types.
+                    let Ok(null_tlv) = OwnedTlv::from_tlv_value(&TlvValue::Null) else {
+                        continue;
+                    };
+                    null_tlv
+                } else {
+                    let Some(owned_tlv) = convert_tag_based_json_to_owned_tlv(
+                        &registry,
+                        node_id,
+                        endpoint_id,
+                        cluster_id,
+                        attr_id,
+                        json_val,
+                    ) else {
+                        continue;
+                    };
+                    owned_tlv
                 };
 
                 cluster_seen.insert((endpoint_id, cluster_id), 1u32);
@@ -2368,7 +2418,9 @@ fn parse_concrete_attribute_path(path: &str) -> Option<(u16, u32, u32)> {
     Some((ep, cl, at))
 }
 
-fn is_skipped_legacy_attribute_marker(val: &serde_json::Value) -> bool {
+/// Return `true` for an error marker: python-matter-server 5.0.0 and later store a failed read as
+/// `{"TLVValue": null, "Reason": "InteractionModelError: ..."}` (`ADR-0003`).
+fn is_legacy_attribute_error_marker(val: &serde_json::Value) -> bool {
     let Some(obj) = val.as_object() else {
         return false;
     };
@@ -2561,7 +2613,9 @@ fn json_value_to_tlv_value(val: &serde_json::Value) -> Option<TlvValue> {
 }
 
 fn parse_iso_timestamp(iso: &str) -> SystemTime {
-    // Parse "YYYY-MM-DDTHH:MM:SS" prefix into a rough Unix timestamp; fallback to UNIX_EPOCH.
+    // Parse a "YYYY-MM-DDTHH:MM:SS" prefix and an optional ".<digits>" fraction, kept to the
+    // nanosecond (python-matter-server writes microseconds, `ADR-0003`), as UTC; fall back to
+    // 2024-01-01T00:00:00Z.
     let bytes = iso.trim().as_bytes();
     if bytes.len() >= 19
         && bytes[4] == b'-'
@@ -2606,7 +2660,20 @@ fn parse_iso_timestamp(iso: &str) -> SystemTime {
             .saturating_add(hour * 3_600)
             .saturating_add(minute * 60)
             .saturating_add(second);
-        return UNIX_EPOCH + Duration::from_secs(total_secs);
+        let mut nanos = 0u32;
+        if bytes.get(19) == Some(&b'.') {
+            let mut place = 100_000_000u32;
+            for &digit in bytes
+                .iter()
+                .skip(20)
+                .take_while(|b| b.is_ascii_digit())
+                .take(9)
+            {
+                nanos += u32::from(digit - b'0') * place;
+                place /= 10;
+            }
+        }
+        return UNIX_EPOCH + Duration::new(total_secs, nanos);
     }
     UNIX_EPOCH + Duration::from_secs(1_704_067_200)
 }
