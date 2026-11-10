@@ -2508,3 +2508,220 @@ async fn e2e_thread_diagnostics_probe_otbr_rest_on_thread_rest_probe_port() {
 
     server.stop().await.expect("stop MatterServer");
 }
+
+// ============================================================================
+// 9. Current Controller Snapshot While `0/51/0` Is Cached: `diagnostic_snapshot()`,
+//    the `SIGUSR2` Dump, and the Final Snapshot of `stop()`
+// ============================================================================
+
+/// Add a commissionable virtual device to `vnet` and return its QR code Onboarding Payload.
+fn add_commissionable_device(
+    vnet: &VirtualFabricNetwork,
+    instance_name: &str,
+    discriminator: u16,
+    product_id: u16,
+    ip_address: &str,
+) -> String {
+    let passcode = Passcode::try_new(20_202_021).unwrap();
+    let mut vdev = VirtualCommissionableDevice::new_with_valid_attestation(
+        instance_name,
+        discriminator,
+        passcode,
+        0xFFF1,
+        product_id,
+    );
+    vdev.ip_addresses = vec![ip_address.parse::<SocketAddr>().unwrap()];
+    vnet.add_device(vdev);
+    OnboardingPayload::from_raw(passcode, Discriminator::try_long(discriminator).unwrap())
+        .with_vendor_product(0xFFF1, product_id)
+        .encode_qr()
+        .unwrap()
+}
+
+async fn commission_with_code(client: &MatterWsClient, qr_code: &str) -> u64 {
+    let commissioned = client
+        .send_command(
+            ApiCommand::CommissionWithCode,
+            Some(serde_json::json!({"code": qr_code, "network_only": true})),
+        )
+        .await
+        .expect("commission_with_code");
+    commissioned["node_id"].as_u64().unwrap()
+}
+
+/// Validate `snapshot` and return the Node IDs of its `controller` part.
+fn controller_node_ids(snapshot: &MatterServerSnapshot) -> Vec<u64> {
+    snapshot.validate().expect("valid MatterServerSnapshot");
+    snapshot
+        .controller
+        .nodes
+        .iter()
+        .map(|node| node.node_id)
+        .collect()
+}
+
+/// Give node 5 of the golden Legacy Data Store in `storage_dir` the `NetworkInterfaces` value of
+/// section 7, with its octet strings as `"hex:<hex>"`.
+fn add_legacy_network_interfaces_to_node_5(storage_dir: &Path) {
+    let node_file = storage_dir.join("4558762474457838398.json");
+    let mut legacy_nodes: serde_json::Value =
+        serde_json::from_slice(&fs::read(&node_file).unwrap()).unwrap();
+    legacy_nodes["nodes"]["5"]["attributes"]["0/51/0"] = serde_json::json!([{
+        "0": "wlan0",
+        "1": true,
+        "2": null,
+        "3": null,
+        "4": format!("hex:{NETWORK_INTERFACE_MAC_HEX}"),
+        "5": [format!("hex:{NETWORK_INTERFACE_IPV4_HEX}")],
+        "6": [format!("hex:{NETWORK_INTERFACE_IPV6_HEX}")],
+        "7": 1
+    }]);
+    fs::write(
+        &node_file,
+        serde_json::to_vec_pretty(&legacy_nodes).unwrap(),
+    )
+    .unwrap();
+}
+
+/// The `0/51/0` report of section 7's `NetworkInterfaces` value that a real device's subscription
+/// delivers (virtual devices serve no General Diagnostics).
+fn network_interfaces_report() -> DecodedAttrReport {
+    let octets = |hex_str: &str| TlvValue::Octets(hex::decode(hex_str).unwrap());
+    let octets_list = |hex_str: &str| TlvValue::List(vec![(None, octets(hex_str))]);
+    let network_interfaces = TlvValue::List(vec![(
+        None,
+        TlvValue::Struct(vec![
+            (0, TlvValue::Utf8("wlan0".to_string())),
+            (1, TlvValue::Bool(true)),
+            (2, TlvValue::Null),
+            (3, TlvValue::Null),
+            (4, octets(NETWORK_INTERFACE_MAC_HEX)),
+            (5, octets_list(NETWORK_INTERFACE_IPV4_HEX)),
+            (6, octets_list(NETWORK_INTERFACE_IPV6_HEX)),
+            (7, TlvValue::Unsigned(1)),
+        ]),
+    )]);
+    DecodedAttrReport {
+        endpoint_id: 0,
+        cluster_id: 0x0033,
+        attr_id: 0x0000,
+        data_version: 9,
+        value_tlv: OwnedTlv::from_tlv_value(&network_interfaces).unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn e2e_diagnostic_snapshot_and_stop_stay_current_with_migrated_network_interfaces() {
+    let scratch = ScopedE2eDir::new("s10");
+    let storage_dir = copy_golden_storage(scratch.path());
+    add_legacy_network_interfaces_to_node_5(&storage_dir);
+
+    let options = CliOptions::parse_from([
+        "matter-server",
+        "--storage-path",
+        storage_dir.to_str().unwrap(),
+        "--port",
+        "0",
+        "--listen-address",
+        "127.0.0.1",
+    ])
+    .expect("parse CLI options");
+    let vnet = Arc::new(VirtualFabricNetwork::new());
+    let first_qr_code =
+        add_commissionable_device(&vnet, "MATTER-PLUG-16", 3840, 0x8000, "192.168.50.16:5540");
+    let second_qr_code =
+        add_commissionable_device(&vnet, "MATTER-PLUG-17", 2600, 0x8001, "192.168.50.17:5540");
+    // The 600 s debounce leaves every node addition to the Legacy Data Store for `stop()` to flush.
+    let server = MatterServerBuilder::new(options)
+        .with_virtual_network(vnet)
+        .with_legacy_debounce_delay(Duration::from_secs(600))
+        .start()
+        .await
+        .expect("start on a migrated Legacy Data Store holding 0/51/0");
+    assert_eq!(
+        controller_node_ids(&server.diagnostic_snapshot().await),
+        vec![5, 6]
+    );
+
+    let client = MatterWsClient::connect(&server.ws_url().unwrap())
+        .await
+        .expect("connect MatterWsClient");
+    let first_node_id = commission_with_code(&client, &first_qr_code).await;
+    assert_eq!(
+        controller_node_ids(&server.diagnostic_snapshot().await),
+        vec![5, 6, first_node_id]
+    );
+    assert_eq!(
+        controller_node_ids(&server.log_diagnostic_dump().await),
+        vec![5, 6, first_node_id]
+    );
+
+    // Only the final snapshot that `stop()` captures can list a node commissioned after the last
+    // `diagnostic_snapshot()` call: once the Exchange Actor is shut down, no snapshot succeeds.
+    let second_node_id = commission_with_code(&client, &second_qr_code).await;
+    server.stop().await.expect("stop server");
+    assert_eq!(
+        controller_node_ids(&server.diagnostic_snapshot().await),
+        vec![5, 6, first_node_id, second_node_id]
+    );
+
+    let writer = server
+        .legacy_data_writer()
+        .expect("LegacyDataWriter attached");
+    let synced_legacy: LegacyServerFile =
+        serde_json::from_slice(&fs::read(writer.main_file_path()).unwrap()).unwrap();
+    let mut synced_node_ids: Vec<u64> = synced_legacy
+        .nodes
+        .keys()
+        .map(|node_id| node_id.parse().unwrap())
+        .collect();
+    synced_node_ids.sort_unstable();
+    assert_eq!(synced_node_ids, vec![5, 6, first_node_id, second_node_id]);
+}
+
+#[tokio::test]
+async fn e2e_diagnostic_snapshot_stays_current_after_live_network_interfaces_report() {
+    let scratch = ScopedE2eDir::new("s11");
+    let storage_dir = scratch.path().join("storage");
+    let options = CliOptions::parse_from([
+        "matter-server",
+        "--storage-path",
+        storage_dir.to_str().unwrap(),
+        "--port",
+        "0",
+        "--listen-address",
+        "127.0.0.1",
+    ])
+    .expect("parse CLI options");
+    let vnet = Arc::new(VirtualFabricNetwork::new());
+    let first_qr_code =
+        add_commissionable_device(&vnet, "MATTER-PLUG-01", 3840, 0x8000, "192.168.51.1:5540");
+    let second_qr_code =
+        add_commissionable_device(&vnet, "MATTER-PLUG-02", 2600, 0x8001, "192.168.51.2:5540");
+    let server = MatterServerBuilder::new(options)
+        .with_virtual_network(vnet)
+        .start()
+        .await
+        .expect("start on a fresh storage path");
+    let client = MatterWsClient::connect(&server.ws_url().unwrap())
+        .await
+        .expect("connect MatterWsClient");
+    let first_node_id = commission_with_code(&client, &first_qr_code).await;
+    assert_eq!(
+        controller_node_ids(&server.diagnostic_snapshot().await),
+        vec![first_node_id]
+    );
+
+    server
+        .controller()
+        .attribute_cache()
+        .apply_attribute_report(first_node_id, network_interfaces_report(), None)
+        .await
+        .expect("apply 0/51/0 report");
+    let second_node_id = commission_with_code(&client, &second_qr_code).await;
+    assert_eq!(
+        controller_node_ids(&server.diagnostic_snapshot().await),
+        vec![first_node_id, second_node_id]
+    );
+    server.stop().await.expect("stop server");
+}

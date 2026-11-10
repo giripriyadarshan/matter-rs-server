@@ -824,7 +824,8 @@ impl MatterServerBuilder {
                 }
             }
 
-            let initial_controller_snapshot = startup_controller_snapshot(&controller).await?;
+            let initial_controller_snapshot =
+                controller_snapshot_tolerating_topology(&controller).await?;
 
             // Step 6: Awaited `--revocation-sets-dir` load (`load_revocation_sets_dir`) before HTTP listen
             let revocation_load_report = match self.options.revocation_sets_dir {
@@ -1409,12 +1410,20 @@ impl MatterServer {
             return Ok(());
         }
 
-        // Refresh controller snapshot while ExchangeActor is still running
-        if let Ok(snap) = self.controller.diagnostic_snapshot().await {
-            *self
-                .last_controller_snapshot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = snap;
+        // Capture the final controller snapshot while the Exchange Actor is still running
+        match controller_snapshot_tolerating_topology(&self.controller).await {
+            Ok(snap) => {
+                *self
+                    .last_controller_snapshot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = snap;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "final controller snapshot unavailable; keeping the last one captured"
+                );
+            }
         }
 
         // Broadcast `server_shutdown` and close all active `/ws` sessions
@@ -1506,8 +1515,14 @@ impl MatterServer {
     }
 
     /// Capture a deterministic point-in-time [`MatterServerSnapshot`] (`CODING_STANDARDS.md` Section 4).
+    ///
+    /// The `controller` part tolerates a Fabric Topology that fails to load (it is then empty, see
+    /// `controller_snapshot_tolerating_topology`). When the controller snapshot fails for any other
+    /// reason, for example once `stop()` has shut the Exchange Actor down, the `controller` part is
+    /// the last one captured.
     pub async fn diagnostic_snapshot(&self) -> MatterServerSnapshot {
-        let controller_snap = match self.controller.diagnostic_snapshot().await {
+        let refreshed = controller_snapshot_tolerating_topology(&self.controller).await;
+        let controller_snap = match refreshed {
             Ok(fresh) => {
                 *self
                     .last_controller_snapshot
@@ -1515,11 +1530,16 @@ impl MatterServer {
                     .unwrap_or_else(|e| e.into_inner()) = fresh.clone();
                 fresh
             }
-            Err(_) => self
-                .last_controller_snapshot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "controller snapshot unavailable; serving the last one captured"
+                );
+                self.last_controller_snapshot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            }
         };
 
         let ws_controller_snap = self.ws_controller.diagnostic_snapshot();
@@ -1922,19 +1942,26 @@ async fn cleanup_after_start_failure(
     }
 }
 
-/// Capture the startup [`MatterControllerSnapshot`] (step 5), tolerating only a Fabric Topology
-/// that fails to load.
+/// Capture a [`MatterControllerSnapshot`], tolerating only a Fabric Topology that fails to load.
 ///
+/// Startup step 5, `MatterServer::diagnostic_snapshot()` (and so the `SIGUSR2` dump), and the
+/// final snapshot of `MatterServer::stop()` all capture the controller snapshot here.
 /// `rs-matter-controller` reads the cached General Diagnostics `NetworkInterfaces` attribute
 /// (`0/51/0`) back as its own JSON when it loads node diagnostics for the Fabric Topology, so the
-/// TLV value that a Legacy Data Store migration or a live report caches there fails
-/// `MatterController::diagnostic_snapshot()`. When the Fabric Topology alone fails, every other
-/// part is taken from its public source as `diagnostic_snapshot()` takes it, with an empty
-/// `FabricTopologySnapshot`. Any other failure still fails startup. Drop this fallback once
-/// `rs-matter-controller` keeps that JSON under a private attribute ID or decodes the TLV.
-async fn startup_controller_snapshot(
+/// TLV value that a Legacy Data Store migration or a live report caches there fails every
+/// `MatterController::diagnostic_snapshot()` call. When the Fabric Topology alone fails, every
+/// other part is taken from its public source as `diagnostic_snapshot()` takes it, with an empty
+/// `FabricTopologySnapshot`. The first such snapshot in a process logs a warning and later ones log
+/// at debug level, so a caller that polls `MatterServer::diagnostic_snapshot()` does not flood the
+/// log. Any other failure is returned: it fails startup, and the runtime callers keep the last
+/// snapshot they captured (for example once `stop()` has shut the Exchange Actor down). Drop this
+/// fallback once `rs-matter-controller` keeps that JSON under a private attribute ID or decodes the
+/// TLV.
+async fn controller_snapshot_tolerating_topology(
     controller: &MatterController,
 ) -> Result<MatterControllerSnapshot, ControllerError> {
+    static EMPTY_TOPOLOGY_WARNED: AtomicBool = AtomicBool::new(false);
+
     let snapshot_err = match controller.diagnostic_snapshot().await {
         Ok(snapshot) => return Ok(snapshot),
         Err(err) => err,
@@ -1942,10 +1969,6 @@ async fn startup_controller_snapshot(
     let Err(topology_err) = controller.topology_snapshot().await else {
         return Err(snapshot_err);
     };
-    tracing::warn!(
-        error = %topology_err,
-        "Fabric Topology unavailable at startup; using an empty Fabric Topology snapshot"
-    );
 
     let actor = controller.actor_snapshot().await?;
     let store = controller.store().diagnostic_snapshot().await?;
@@ -1961,6 +1984,17 @@ async fn startup_controller_snapshot(
         .iter()
         .map(|node| node.diagnostic_snapshot())
         .collect::<Result<Vec<_>, _>>()?;
+    if EMPTY_TOPOLOGY_WARNED.swap(true, Ordering::Relaxed) {
+        tracing::debug!(
+            error = %topology_err,
+            "Fabric Topology unavailable; using an empty Fabric Topology snapshot"
+        );
+    } else {
+        tracing::warn!(
+            error = %topology_err,
+            "Fabric Topology unavailable; using an empty Fabric Topology snapshot"
+        );
+    }
     Ok(MatterControllerSnapshot {
         fabric_identity: controller.identity().clone(),
         actor,
