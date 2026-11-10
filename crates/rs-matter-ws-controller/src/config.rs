@@ -88,8 +88,36 @@ pub enum ConfigStorageError {
     #[error("secret seal error in ConfigStorage: {0}")]
     Seal(#[from] SealError),
 
+    #[error(
+        "stored {credential} cannot be unsealed with the current `seal-master.key` ({source}); restore the original `seal-master.key`, or set or remove the credential"
+    )]
+    UnreadableCredential {
+        credential: StoredCredential,
+        source: SealError,
+    },
+
     #[error("invalid ConfigStorageSnapshot: {0}")]
     InvalidSnapshot(String),
+}
+
+/// A stored default or named Wi-Fi or Thread credential profile.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum StoredCredential {
+    DefaultWifi,
+    NamedWifi(String),
+    DefaultThread,
+    NamedThread(String),
+}
+
+impl fmt::Display for StoredCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DefaultWifi => f.write_str("default Wi-Fi credentials"),
+            Self::NamedWifi(id) => write!(f, "Wi-Fi credentials `{id}`"),
+            Self::DefaultThread => f.write_str("default Thread dataset"),
+            Self::NamedThread(id) => write!(f, "Thread dataset `{id}`"),
+        }
+    }
 }
 
 /// Truncate a UTF-8 string to at most `max_chars` Unicode scalar values (`char`s).
@@ -511,7 +539,12 @@ impl NamedCredentialEntry {
             return Ok(creds.clone());
         }
         if let Some(ref sealed) = self.sealed_credentials {
-            let bytes = seal.open(AAD_CONFIG_WIFI_CREDENTIALS, sealed)?;
+            let bytes = seal
+                .open(AAD_CONFIG_WIFI_CREDENTIALS, sealed)
+                .map_err(|source| ConfigStorageError::UnreadableCredential {
+                    credential: StoredCredential::NamedWifi(self.id.clone()),
+                    source,
+                })?;
             return String::from_utf8(bytes).map_err(|e| {
                 ConfigStorageError::InvalidWifiCredentials(format!(
                     "unsealed Wi-Fi credentials are not valid UTF-8: {e}"
@@ -522,7 +555,12 @@ impl NamedCredentialEntry {
             return Ok(ds.clone());
         }
         if let Some(ref sealed) = self.sealed_dataset {
-            let bytes = seal.open(AAD_CONFIG_THREAD_DATASET, sealed)?;
+            let bytes = seal
+                .open(AAD_CONFIG_THREAD_DATASET, sealed)
+                .map_err(|source| ConfigStorageError::UnreadableCredential {
+                    credential: StoredCredential::NamedThread(self.id.clone()),
+                    source,
+                })?;
             return String::from_utf8(bytes).map_err(|e| {
                 ConfigStorageError::InvalidThreadDataset(format!(
                     "unsealed Thread dataset is not valid UTF-8: {e}"
@@ -796,7 +834,8 @@ impl ServerConfigRecord {
         Ok(())
     }
 
-    /// Return `true` if default Wi-Fi credentials (both SSID and password) are configured.
+    /// Return `true` if default Wi-Fi credentials (both SSID and password) are stored, whether or not
+    /// the seal key opens them ([`ConfigStorage::wifi_credentials_set`] reports usable ones).
     #[must_use]
     pub fn wifi_credentials_set(&self) -> bool {
         let has_ssid = self.wifi_ssid.as_ref().is_some_and(|s| !s.is_empty());
@@ -805,7 +844,8 @@ impl ServerConfigRecord {
         has_ssid && has_password
     }
 
-    /// Return `true` if a default Thread operational dataset is configured.
+    /// Return `true` if a default Thread operational dataset is stored, whether or not the seal key
+    /// opens it ([`ConfigStorage::thread_credentials_set`] reports a usable one).
     #[must_use]
     pub fn thread_credentials_set(&self) -> bool {
         self.thread_dataset.is_some() || self.sealed_thread_dataset.is_some()
@@ -1231,13 +1271,94 @@ fn atomic_write_json<T: serde::Serialize>(
     Ok(())
 }
 
+fn unseal_default_wifi(
+    record: &ServerConfigRecord,
+    seal: &dyn SecretSeal,
+) -> Result<Option<(String, String)>, ConfigStorageError> {
+    let Some(ref ssid) = record.wifi_ssid else {
+        return Ok(None);
+    };
+    if let Some(ref plain) = record.wifi_credentials {
+        return Ok(Some((ssid.clone(), plain.clone())));
+    }
+    let Some(ref sealed) = record.sealed_wifi_credentials else {
+        return Ok(None);
+    };
+    let bytes = seal
+        .open(AAD_CONFIG_WIFI_CREDENTIALS, sealed)
+        .map_err(|source| ConfigStorageError::UnreadableCredential {
+            credential: StoredCredential::DefaultWifi,
+            source,
+        })?;
+    let password = String::from_utf8(bytes).map_err(|e| {
+        ConfigStorageError::InvalidWifiCredentials(format!(
+            "unsealed Wi-Fi password is not valid UTF-8: {e}"
+        ))
+    })?;
+    Ok(Some((ssid.clone(), password)))
+}
+
+fn unseal_default_thread(
+    record: &ServerConfigRecord,
+    seal: &dyn SecretSeal,
+) -> Result<Option<String>, ConfigStorageError> {
+    if let Some(ref plain) = record.thread_dataset {
+        return Ok(Some(plain.clone()));
+    }
+    let Some(ref sealed) = record.sealed_thread_dataset else {
+        return Ok(None);
+    };
+    let bytes = seal
+        .open(AAD_CONFIG_THREAD_DATASET, sealed)
+        .map_err(|source| ConfigStorageError::UnreadableCredential {
+            credential: StoredCredential::DefaultThread,
+            source,
+        })?;
+    let dataset = String::from_utf8(bytes).map_err(|e| {
+        ConfigStorageError::InvalidThreadDataset(format!(
+            "unsealed Thread dataset is not valid UTF-8: {e}"
+        ))
+    })?;
+    Ok(Some(dataset))
+}
+
+/// Try to unseal every stored credential in `record` and return each one that cannot be read.
+fn find_unusable_credentials(
+    record: &ServerConfigRecord,
+    seal: &dyn SecretSeal,
+) -> Vec<(StoredCredential, ConfigStorageError)> {
+    let mut unusable = Vec::new();
+    if let Err(err) = unseal_default_wifi(record, seal) {
+        unusable.push((StoredCredential::DefaultWifi, err));
+    }
+    for entry in &record.additional_wifi_credentials {
+        if let Err(err) = entry.open_secret(seal) {
+            unusable.push((StoredCredential::NamedWifi(entry.id().to_string()), err));
+        }
+    }
+    if let Err(err) = unseal_default_thread(record, seal) {
+        unusable.push((StoredCredential::DefaultThread, err));
+    }
+    for entry in &record.additional_thread_credentials {
+        if let Err(err) = entry.open_secret(seal) {
+            unusable.push((StoredCredential::NamedThread(entry.id().to_string()), err));
+        }
+    }
+    unusable
+}
+
 /// Persistent server configuration store (`<storage_path>/<server_id>/config.json`, `ADR-0003`).
+///
+/// Every stored credential is unsealed when the store opens and after each credential change, so
+/// the readiness flags report usable default credentials without decrypting on each read (`ADR-0002`).
 #[derive(Clone)]
 pub struct ConfigStorage {
     server_id: String,
     config_path: PathBuf,
     seal: Arc<dyn SecretSeal>,
     record: Arc<Mutex<ServerConfigRecord>>,
+    /// Stored credentials that cannot be read with `seal`; lock only while holding `record`.
+    unusable: Arc<Mutex<BTreeSet<StoredCredential>>>,
 }
 
 impl fmt::Debug for ConfigStorage {
@@ -1287,12 +1408,55 @@ impl ConfigStorage {
             initial
         };
 
-        Ok(Self {
+        let storage = Self {
             server_id,
             config_path,
             seal,
             record: Arc::new(Mutex::new(record)),
-        })
+            unusable: Arc::new(Mutex::new(BTreeSet::new())),
+        };
+        {
+            let guard = storage.record.lock().unwrap_or_else(|e| e.into_inner());
+            storage.revalidate_credentials(&guard);
+        }
+        Ok(storage)
+    }
+
+    /// Unseal every credential in `record` (the current record, locked by the caller), log each
+    /// one that has become unusable, and keep the result for the readiness flags.
+    fn revalidate_credentials(&self, record: &ServerConfigRecord) {
+        let found = find_unusable_credentials(record, &*self.seal);
+        let mut unusable = self.unusable.lock().unwrap_or_else(|e| e.into_inner());
+        for (credential, err) in &found {
+            if !unusable.contains(credential) {
+                tracing::warn!(
+                    config_path = %self.config_path.display(),
+                    credential = %credential,
+                    error = %err,
+                    "stored credential is not usable"
+                );
+            }
+        }
+        *unusable = found
+            .into_iter()
+            .map(|(credential, _)| credential)
+            .collect();
+    }
+
+    fn is_usable(&self, credential: &StoredCredential) -> bool {
+        !self
+            .unusable
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(credential)
+    }
+
+    fn default_wifi_usable(&self, record: &ServerConfigRecord) -> bool {
+        record.wifi_credentials_set() && self.is_usable(&StoredCredential::DefaultWifi)
+    }
+
+    fn default_thread_usable(&self, record: &ServerConfigRecord) -> bool {
+        record.thread_credentials_set() && self.is_usable(&StoredCredential::DefaultThread)
     }
 
     /// Return the resolved `server_id` for this `ConfigStorage`.
@@ -1448,13 +1612,12 @@ impl ConfigStorage {
         Ok(guard.next_node_id)
     }
 
-    /// Return `true` if default Wi-Fi credentials are set.
+    /// Return `true` if default Wi-Fi credentials are stored and usable: the seal key unsealed them
+    /// when this store opened or when they last changed (`ADR-0002`).
     #[must_use]
     pub fn wifi_credentials_set(&self) -> bool {
-        self.record
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .wifi_credentials_set()
+        let guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
+        self.default_wifi_usable(&guard)
     }
 
     /// Return the default Wi-Fi SSID if configured.
@@ -1467,20 +1630,21 @@ impl ConfigStorage {
             .clone()
     }
 
-    /// Return `true` if a default Thread operational dataset is set.
+    /// Return `true` if a default Thread operational dataset is stored and usable: the seal key
+    /// unsealed it when this store opened or when it last changed (`ADR-0002`).
     #[must_use]
     pub fn thread_credentials_set(&self) -> bool {
-        self.record
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .thread_credentials_set()
+        let guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
+        self.default_thread_usable(&guard)
     }
 
     /// Set or update default (`None` or `Some("default")`) or named Wi-Fi credentials.
     ///
     /// Rules enforced:
     /// - Rejects `"delete"` (case-insensitive) and non-lowercase `"default"` variants (such as `"DEFAULT"`).
-    /// - Updating `"default"` with the same `ssid` and an empty `""` password preserves the existing password.
+    /// - Updating `"default"` with the same `ssid` and an empty `""` password preserves the existing password,
+    ///   and fails with [`ConfigStorageError::UnreadableCredential`], storing nothing, when that password
+    ///   cannot be unsealed.
     /// - Updating `"default"` with a new `ssid` and an empty `""` password fails.
     /// - Tracks whether `wifi_credentials_set` or `wifi_ssid` changed so callers can broadcast `server_info_updated`.
     pub fn set_wifi_credentials(
@@ -1524,7 +1688,7 @@ impl ConfigStorage {
         };
 
         let mut guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
-        let was_wifi_set = guard.wifi_credentials_set();
+        let was_wifi_set = self.default_wifi_usable(&guard);
         let old_ssid = guard.wifi_ssid.clone();
 
         if is_default {
@@ -1537,6 +1701,8 @@ impl ConfigStorage {
                         "Wi-Fi password must not be empty when setting a new SSID".to_string(),
                     ));
                 }
+                // Keeping a stored password that cannot be unsealed would leave it unusable.
+                unseal_default_wifi(&guard, &*self.seal)?;
             } else {
                 let sealed = self
                     .seal
@@ -1574,16 +1740,43 @@ impl ConfigStorage {
             }
         }
 
+        self.revalidate_credentials(&guard);
         atomic_write_json(&self.config_path, &*guard)?;
-        let now_wifi_set = guard.wifi_credentials_set();
-        let wifi_credentials_set_changed = was_wifi_set != now_wifi_set;
-        let server_info_changed = wifi_credentials_set_changed || old_ssid != guard.wifi_ssid;
+        Ok(self.wifi_change_outcome(was_wifi_set, old_ssid, &guard))
+    }
 
-        Ok(CredentialChangeOutcome {
+    /// Compare Wi-Fi readiness, and the SSID that Server Info shows only while ready, before and
+    /// after a change to `record`.
+    fn wifi_change_outcome(
+        &self,
+        was_wifi_set: bool,
+        old_ssid: Option<String>,
+        record: &ServerConfigRecord,
+    ) -> CredentialChangeOutcome {
+        let now_wifi_set = self.default_wifi_usable(record);
+        let shown_ssid_before = old_ssid.filter(|_| was_wifi_set);
+        let shown_ssid_now = record.wifi_ssid.clone().filter(|_| now_wifi_set);
+        let wifi_credentials_set_changed = was_wifi_set != now_wifi_set;
+        CredentialChangeOutcome {
             wifi_credentials_set_changed,
             thread_credentials_set_changed: false,
-            server_info_changed,
-        })
+            server_info_changed: wifi_credentials_set_changed
+                || shown_ssid_before != shown_ssid_now,
+        }
+    }
+
+    /// Compare Thread readiness before and after a change to `record`.
+    fn thread_change_outcome(
+        &self,
+        was_thread_set: bool,
+        record: &ServerConfigRecord,
+    ) -> CredentialChangeOutcome {
+        let thread_credentials_set_changed = was_thread_set != self.default_thread_usable(record);
+        CredentialChangeOutcome {
+            wifi_credentials_set_changed: false,
+            thread_credentials_set_changed,
+            server_info_changed: thread_credentials_set_changed,
+        }
     }
 
     /// Create a new named Wi-Fi credential profile, rejecting reserved IDs (`"default"`, `"delete"`)
@@ -1622,6 +1815,7 @@ impl ConfigStorage {
             ));
         }
         guard.additional_wifi_credentials.push(entry);
+        self.revalidate_credentials(&guard);
         atomic_write_json(&self.config_path, &*guard)?;
         Ok(())
     }
@@ -1633,7 +1827,7 @@ impl ConfigStorage {
     ) -> Result<CredentialChangeOutcome, ConfigStorageError> {
         let trimmed = id.trim();
         let mut guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
-        let was_wifi_set = guard.wifi_credentials_set();
+        let was_wifi_set = self.default_wifi_usable(&guard);
         let old_ssid = guard.wifi_ssid.clone();
 
         if trimmed == "default" {
@@ -1646,16 +1840,9 @@ impl ConfigStorage {
                 .retain(|e| e.id() != trimmed);
         }
 
+        self.revalidate_credentials(&guard);
         atomic_write_json(&self.config_path, &*guard)?;
-        let now_wifi_set = guard.wifi_credentials_set();
-        let wifi_credentials_set_changed = was_wifi_set != now_wifi_set;
-        let server_info_changed = wifi_credentials_set_changed || old_ssid != guard.wifi_ssid;
-
-        Ok(CredentialChangeOutcome {
-            wifi_credentials_set_changed,
-            thread_credentials_set_changed: false,
-            server_info_changed,
-        })
+        Ok(self.wifi_change_outcome(was_wifi_set, old_ssid, &guard))
     }
 
     /// Retrieve and unseal Wi-Fi `(ssid, credentials)` by ID (`None` or `Some("default")` for default).
@@ -1669,22 +1856,7 @@ impl ConfigStorage {
             .unwrap_or("default");
         let guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
         if target_id == "default" {
-            let Some(ref ssid) = guard.wifi_ssid else {
-                return Ok(None);
-            };
-            if let Some(ref plain) = guard.wifi_credentials {
-                return Ok(Some((ssid.clone(), plain.clone())));
-            }
-            if let Some(ref sealed) = guard.sealed_wifi_credentials {
-                let bytes = self.seal.open(AAD_CONFIG_WIFI_CREDENTIALS, sealed)?;
-                let password = String::from_utf8(bytes).map_err(|e| {
-                    ConfigStorageError::InvalidWifiCredentials(format!(
-                        "unsealed Wi-Fi password is not valid UTF-8: {e}"
-                    ))
-                })?;
-                return Ok(Some((ssid.clone(), password)));
-            }
-            return Ok(None);
+            return unseal_default_wifi(&guard, &*self.seal);
         }
 
         let Some(entry) = guard
@@ -1735,7 +1907,7 @@ impl ConfigStorage {
         };
 
         let mut guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
-        let was_thread_set = guard.thread_credentials_set();
+        let was_thread_set = self.default_thread_usable(&guard);
 
         if is_default {
             let sealed = self
@@ -1769,15 +1941,9 @@ impl ConfigStorage {
             }
         }
 
+        self.revalidate_credentials(&guard);
         atomic_write_json(&self.config_path, &*guard)?;
-        let now_thread_set = guard.thread_credentials_set();
-        let thread_credentials_set_changed = was_thread_set != now_thread_set;
-
-        Ok(CredentialChangeOutcome {
-            wifi_credentials_set_changed: false,
-            thread_credentials_set_changed,
-            server_info_changed: thread_credentials_set_changed,
-        })
+        Ok(self.thread_change_outcome(was_thread_set, &guard))
     }
 
     /// Create a new named Thread dataset profile, rejecting reserved IDs (`"default"`, `"delete"`)
@@ -1810,6 +1976,7 @@ impl ConfigStorage {
             ));
         }
         guard.additional_thread_credentials.push(entry);
+        self.revalidate_credentials(&guard);
         atomic_write_json(&self.config_path, &*guard)?;
         Ok(())
     }
@@ -1821,7 +1988,7 @@ impl ConfigStorage {
     ) -> Result<CredentialChangeOutcome, ConfigStorageError> {
         let trimmed = id.trim();
         let mut guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
-        let was_thread_set = guard.thread_credentials_set();
+        let was_thread_set = self.default_thread_usable(&guard);
 
         if trimmed == "default" {
             guard.thread_dataset = None;
@@ -1834,15 +2001,9 @@ impl ConfigStorage {
                 .retain(|e| e.id() != trimmed);
         }
 
+        self.revalidate_credentials(&guard);
         atomic_write_json(&self.config_path, &*guard)?;
-        let now_thread_set = guard.thread_credentials_set();
-        let thread_credentials_set_changed = was_thread_set != now_thread_set;
-
-        Ok(CredentialChangeOutcome {
-            wifi_credentials_set_changed: false,
-            thread_credentials_set_changed,
-            server_info_changed: thread_credentials_set_changed,
-        })
+        Ok(self.thread_change_outcome(was_thread_set, &guard))
     }
 
     /// Retrieve and unseal a Thread operational dataset hex string by ID (`None` or `Some("default")` for default).
@@ -1856,19 +2017,7 @@ impl ConfigStorage {
             .unwrap_or("default");
         let guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
         if target_id == "default" {
-            if let Some(ref plain) = guard.thread_dataset {
-                return Ok(Some(plain.clone()));
-            }
-            if let Some(ref sealed) = guard.sealed_thread_dataset {
-                let bytes = self.seal.open(AAD_CONFIG_THREAD_DATASET, sealed)?;
-                let ds = String::from_utf8(bytes).map_err(|e| {
-                    ConfigStorageError::InvalidThreadDataset(format!(
-                        "unsealed Thread dataset is not valid UTF-8: {e}"
-                    ))
-                })?;
-                return Ok(Some(ds));
-            }
-            return Ok(None);
+            return unseal_default_thread(&guard, &*self.seal);
         }
 
         let Some(entry) = guard
@@ -1882,7 +2031,8 @@ impl ConfigStorage {
         Ok(Some(ds))
     }
 
-    /// Return write-only summaries of all configured Wi-Fi and Thread credentials (`"default"` listed first).
+    /// Return write-only summaries of all stored Wi-Fi and Thread credentials (`"default"` listed first),
+    /// including ones the seal key cannot open, so clients can still replace or remove them.
     #[must_use]
     pub fn get_all_credentials(&self) -> CredentialsSummary {
         let guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
@@ -1998,9 +2148,9 @@ impl ConfigStorage {
             fabric_label: guard.fabric_label.clone(),
             fabric_label_locked: guard.fabric_label_locked,
             next_node_id: guard.next_node_id,
-            wifi_credentials_set: guard.wifi_credentials_set(),
+            wifi_credentials_set: self.default_wifi_usable(&guard),
             wifi_ssid: guard.wifi_ssid.clone(),
-            thread_credentials_set: guard.thread_credentials_set(),
+            thread_credentials_set: self.default_thread_usable(&guard),
             named_wifi_ids: guard
                 .additional_wifi_credentials
                 .iter()

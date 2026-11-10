@@ -1670,14 +1670,25 @@ impl WebSocketControllerHandler {
         let border_routers = BorderRouterRegistry::new();
         let thread_credentials = Arc::new(InMemoryThreadCredentialStore::new());
 
-        // Seed any default/named Thread dataset into `thread_credentials`
-        if let Ok(Some(ds_hex)) = config_storage.get_thread_dataset(None)
-            && let Ok(meta) = parse_thread_dataset_hex(&ds_hex)
-            && let Some(ref xp_hex) = meta.ext_pan_id
-            && let Ok(bytes) = hex::decode(xp_hex)
-            && let Ok(arr) = <[u8; 8]>::try_from(bytes.as_slice())
-        {
-            thread_credentials.register_bootstrapped_dataset(arr, ds_hex);
+        // Seed the default Thread dataset into `thread_credentials`; an unreadable one only skips this.
+        match config_storage.get_thread_dataset(None) {
+            Ok(Some(ds_hex)) => {
+                if let Ok(meta) = parse_thread_dataset_hex(&ds_hex)
+                    && let Some(ref xp_hex) = meta.ext_pan_id
+                    && let Ok(bytes) = hex::decode(xp_hex)
+                    && let Ok(arr) = <[u8; 8]>::try_from(bytes.as_slice())
+                {
+                    thread_credentials.register_bootstrapped_dataset(arr, ds_hex);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::error!(
+                    config_path = %config_storage.config_path().display(),
+                    error = %err,
+                    "skipping the startup Thread credential bootstrap: the default Thread dataset cannot be read"
+                );
+            }
         }
 
         let td_config = ThreadDiagnosticsConfig {
@@ -3737,15 +3748,16 @@ impl WebSocketControllerHandler {
         if network_only {
             return Ok(NetworkCredentials::AlreadyOnNetwork);
         }
-        if let Ok(Some((ssid, pwd))) = self.config_storage.get_wifi_credentials(None) {
+        // Default credentials that are stored but unreadable fail here instead of falling through
+        // to `AlreadyOnNetwork`, which would leave a device that needs credentials without any.
+        if let Some((ssid, pwd)) = self.config_storage.get_wifi_credentials(None)? {
             return Ok(NetworkCredentials::WiFi {
                 ssid: ssid.into_bytes(),
                 credentials: pwd.into_bytes(),
             });
         }
-        if let Ok(Some(ds_hex)) = self.config_storage.get_thread_dataset(None)
-            && let Ok(meta) = parse_thread_dataset_hex(&ds_hex)
-        {
+        if let Some(ds_hex) = self.config_storage.get_thread_dataset(None)? {
+            let meta = parse_thread_dataset_hex(&ds_hex)?;
             return Ok(NetworkCredentials::Thread {
                 operational_dataset_tlv: meta.raw_bytes,
             });
