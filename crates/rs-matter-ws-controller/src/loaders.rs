@@ -686,7 +686,7 @@ fn parse_standard_x509_paa_der(
     };
 
     // Extract Subject Key Identifier extension (OID 2.5.29.14 = `55 1D 0E`) or derive from P-256 pubkey
-    let subject_key_id = if let Some(skid) = find_x509_skid_extension(tbs_body) {
+    let subject_key_id = if let Some(skid) = find_x509_skid_extension(tbs_body, file_str)? {
         skid
     } else if let Some(pubkey) = find_x509_p256_pubkey(tbs_body) {
         compute_key_identifier(&pubkey)
@@ -768,23 +768,74 @@ fn read_der_tlv<'a>(
     Ok((tag, body))
 }
 
-fn find_x509_skid_extension(tbs: &[u8]) -> Option<[u8; 20]> {
-    // OID 2.5.29.14: `06 03 55 1D 0E` followed by OCTET STRING `04 16 04 14 <20 bytes>`
-    let oid: [u8; 5] = [0x06, 0x03, 0x55, 0x1D, 0x0E];
-    for idx in 0..tbs.len().saturating_sub(oid.len() + 24) {
-        if tbs[idx..idx + oid.len()] == oid {
-            let after = &tbs[idx + oid.len()..];
-            for offset in 0..after.len().saturating_sub(22).min(8) {
-                if after[offset] == 0x04
-                    && after[offset + 1] == 0x14
-                    && let Ok(arr) = <[u8; 20]>::try_from(&after[offset + 2..offset + 22])
-                {
-                    return Some(arr);
-                }
+/// Walk the DER `tbsCertificate` body (RFC 5280 Section 4.1) to its `[3]` extensions and return
+/// the key identifier of the SubjectKeyIdentifier extension (OID 2.5.29.14), wherever it sits
+/// among them. Returns `Ok(None)` when there is no such extension or its key identifier is not
+/// 20 bytes, and rejects a structure the walk cannot follow instead of falling back to the
+/// derived key identifier.
+fn find_x509_skid_extension(
+    tbs: &[u8],
+    file_str: &str,
+) -> Result<Option<[u8; 20]>, StartupLoaderError> {
+    const SUBJECT_KEY_IDENTIFIER_OID: [u8; 3] = [0x55, 0x1D, 0x0E];
+    let malformed = |reason: &str| StartupLoaderError::InvalidCertificate {
+        file: file_str.to_string(),
+        reason: format!("X.509 DER {reason}"),
+    };
+
+    let mut tbs_pos = 0usize;
+    while tbs_pos < tbs.len() {
+        // Only the `extensions` field of `tbsCertificate` carries the `[3]` tag
+        let (field_tag, field) = read_der_tlv(tbs, &mut tbs_pos, file_str)?;
+        if field_tag != 0xA3 {
+            continue;
+        }
+        let mut field_pos = 0usize;
+        let (extensions_tag, extensions) = read_der_tlv(field, &mut field_pos, file_str)?;
+        if extensions_tag != 0x30 || field_pos != field.len() {
+            return Err(malformed("extensions are not a single SEQUENCE"));
+        }
+
+        let mut extensions_pos = 0usize;
+        while extensions_pos < extensions.len() {
+            // Extension ::= SEQUENCE { extnID, critical BOOLEAN DEFAULT FALSE, extnValue }
+            let (extension_tag, extension) =
+                read_der_tlv(extensions, &mut extensions_pos, file_str)?;
+            if extension_tag != 0x30 {
+                return Err(malformed("extension is not a SEQUENCE"));
             }
+            let mut extension_pos = 0usize;
+            let (extn_id_tag, extn_id) = read_der_tlv(extension, &mut extension_pos, file_str)?;
+            if extn_id_tag != 0x06 {
+                return Err(malformed("extension does not start with an OID"));
+            }
+            if extn_id != SUBJECT_KEY_IDENTIFIER_OID {
+                continue;
+            }
+
+            let (mut value_tag, mut extn_value) =
+                read_der_tlv(extension, &mut extension_pos, file_str)?;
+            if value_tag == 0x01 {
+                (value_tag, extn_value) = read_der_tlv(extension, &mut extension_pos, file_str)?;
+            }
+            if value_tag != 0x04 || extension_pos != extension.len() {
+                return Err(malformed(
+                    "SubjectKeyIdentifier extnValue is not a single OCTET STRING",
+                ));
+            }
+            // extnValue holds the DER of `SubjectKeyIdentifier ::= OCTET STRING`
+            let mut value_pos = 0usize;
+            let (key_id_tag, key_id) = read_der_tlv(extn_value, &mut value_pos, file_str)?;
+            if key_id_tag != 0x04 || value_pos != extn_value.len() {
+                return Err(malformed(
+                    "SubjectKeyIdentifier is not a single OCTET STRING",
+                ));
+            }
+            // Only a 20-byte key identifier counts; other lengths keep the derived one
+            return Ok(<[u8; 20]>::try_from(key_id).ok());
         }
     }
-    None
+    Ok(None)
 }
 
 fn find_x509_p256_pubkey(tbs: &[u8]) -> Option<[u8; PKC_PUBKEY_LEN]> {

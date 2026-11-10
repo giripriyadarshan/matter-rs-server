@@ -934,6 +934,121 @@ async fn startup_loaders_revocations_paa_certs_and_ota_provider_dir() {
 }
 
 #[tokio::test]
+async fn certificates_dir_caches_paa_under_subject_key_identifier_when_it_is_the_last_extension() {
+    // Self-signed P-256 PAA whose SubjectKeyIdentifier is its last extension, and so the last
+    // element of `tbsCertificate`: it has no AuthorityKeyIdentifier, which RFC 5280 Section
+    // 4.2.1.1 allows for a self-signed CA. Generated once with OpenSSL 3.6.5 by the reproducer
+    // of `.scratch/matter-rs-server/issues/18-fix-x509-skid-lookup-when-last-extension.md`:
+    // `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out paa.key`, then
+    // `openssl req -x509 -new -config skid-last.cnf -extensions paa -key paa.key -sha256
+    // -set_serial 0x5C1D -not_after 99991231235959Z -out skid-last.paa.pem`, with `CN = SKID-last
+    // PAA` and an extension section of `basicConstraints = critical, CA:TRUE, pathlen:1`,
+    // `keyUsage = critical, keyCertSign, cRLSign`, `subjectKeyIdentifier = hash`, and
+    // `authorityKeyIdentifier = none` (`openssl asn1parse` shows the SubjectKeyIdentifier last).
+    const SKID_LAST_PAA_PEM: &str = concat!(
+        "-----BEGIN CERTIFICATE-----\n",
+        "MIIBaDCCAQ2gAwIBAgICXB0wCgYIKoZIzj0EAwIwGDEWMBQGA1UEAwwNU0tJRC1s\n",
+        "YXN0IFBBQTAgFw0yNjExMTAwMjU0MDVaGA85OTk5MTIzMTIzNTk1OVowGDEWMBQG\n",
+        "A1UEAwwNU0tJRC1sYXN0IFBBQTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABMPq\n",
+        "0kNHKfvHkMA+Y+lADrB36A3peE8sUlw9oKxCHIrFfau4Lh4aYUeuR/E1iXpWcIdo\n",
+        "5LdpOWAvmrsEQ29KHgKjRTBDMBIGA1UdEwEB/wQIMAYBAf8CAQEwDgYDVR0PAQH/\n",
+        "BAQDAgEGMB0GA1UdDgQWBBT+CkujAacQK+Ij2lAhVaY0VMoyszAKBggqhkjOPQQD\n",
+        "AgNJADBGAiEA+0AFHZmAEkNOHKm9lsBGBI52ilVAtJLJWgvbOI3Neq4CIQCC3LKG\n",
+        "pTLlVWclDlxOUDYVFZ5z07lgF6PHERIrZTza2A==\n",
+        "-----END CERTIFICATE-----\n",
+    );
+    // DER of `SKID_LAST_PAA_PEM` (`openssl x509 -in skid-last.paa.pem -outform DER | xxd -p`).
+    const SKID_LAST_PAA_DER_HEX: &str = concat!(
+        "308201683082010da00302010202025c1d300a06082a8648ce3d04030230",
+        "183116301406035504030c0d534b49442d6c617374205041413020170d32",
+        "36313131303032353430355a180f39393939313233313233353935395a30",
+        "183116301406035504030c0d534b49442d6c617374205041413059301306",
+        "072a8648ce3d020106082a8648ce3d03010703420004c3ead2434729fbc7",
+        "90c03e63e9400eb077e80de9784f2c525c3da0ac421c8ac57dabb82e1e1a",
+        "6147ae47f135897a56708768e4b76939602f9abb04436f4a1e02a3453043",
+        "30120603551d130101ff040830060101ff020101300e0603551d0f0101ff",
+        "040403020106301d0603551d0e04160414fe0a4ba301a7102be223da5021",
+        "55a63454ca32b3300a06082a8648ce3d0403020349003046022100fb4005",
+        "1d998012434e1ca9bd96c046048e768a5540b492c95a0bdb388dcd7aae02",
+        "210082dcb286a532e55567250e5c4e503615159e73d3b96017a3c711122b",
+        "653cdad8",
+    );
+    // Declared SubjectKeyIdentifier, the key device attestation looks the PAA up by: `openssl
+    // x509 -in skid-last.paa.pem -noout -ext subjectKeyIdentifier` printed
+    // `FE:0A:4B:A3:01:A7:10:2B:E2:23:DA:50:21:55:A6:34:54:CA:32:B3`, lowercased without colons
+    // (`sha1sum` over the 65-byte public key agrees: RFC 5280 Section 4.2.1.2 method 1).
+    const DECLARED_SUBJECT_KEY_ID_HEX: &str = "fe0a4ba301a7102be223da502155a63454ca32b3";
+    // Derived key identifier, which the loader must not use when the certificate declares its
+    // own: `openssl x509 -in skid-last.paa.pem -noout -pubkey | openssl pkey -pubin -outform DER
+    // | tail -c 65 | sha256sum | cut -c1-40`.
+    const DERIVED_KEY_ID_HEX: &str = "21b9746e910e1dddffb63b442627b451ba5ff8a9";
+
+    let declared_ski: [u8; 20] = hex::decode(DECLARED_SUBJECT_KEY_ID_HEX)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let derived_ski: [u8; 20] = hex::decode(DERIVED_KEY_ID_HEX).unwrap().try_into().unwrap();
+    let paa_der = hex::decode(SKID_LAST_PAA_DER_HEX).unwrap();
+
+    let scratch = ScopedProjectTempDir::new("x509-skid-last-extension");
+    let store = MemoryControllerStore::new();
+
+    // `test` import: cached under the declared SubjectKeyIdentifier, never the derived one
+    let test_pem_file = scratch.path().join("skid-last.paa.pem");
+    fs::write(&test_pem_file, SKID_LAST_PAA_PEM).unwrap();
+    let test_report = import_certificates_dir(scratch.path(), &store)
+        .await
+        .unwrap();
+    assert_eq!(test_report.imported_files, vec![test_pem_file.clone()]);
+    assert!(test_report.skipped_invalid_files.is_empty());
+    assert_eq!(test_report.imported_cert_count, 1);
+    assert!(!test_pem_file.exists());
+
+    let cached_paa = store
+        .get_dcl_paa_cert(&declared_ski)
+        .await
+        .unwrap()
+        .expect("PAA must be cached under its declared SubjectKeyIdentifier");
+    assert_eq!(cached_paa.subject_key_id, declared_ski);
+    assert_eq!(cached_paa.der_bytes, paa_der);
+    assert_eq!(cached_paa.dcl_net, DclNetKind::TestNet);
+    assert!(
+        store
+            .get_dcl_paa_cert(&derived_ski)
+            .await
+            .unwrap()
+            .is_none(),
+        "a declared SubjectKeyIdentifier must win over the derived key identifier"
+    );
+
+    // `.prod.paa.pem` re-import upgrades the record under the declared SubjectKeyIdentifier
+    let prod_pem_file = scratch.path().join("skid-last.prod.paa.pem");
+    fs::write(&prod_pem_file, SKID_LAST_PAA_PEM).unwrap();
+    let prod_report = import_certificates_dir(scratch.path(), &store)
+        .await
+        .unwrap();
+    assert_eq!(prod_report.imported_files, vec![prod_pem_file.clone()]);
+    assert_eq!(prod_report.upgraded_to_prod_count, 1);
+    assert!(!prod_pem_file.exists());
+
+    let upgraded_paa = store
+        .get_dcl_paa_cert(&declared_ski)
+        .await
+        .unwrap()
+        .expect("upgraded PAA must stay under its declared SubjectKeyIdentifier");
+    assert_eq!(upgraded_paa.dcl_net, DclNetKind::MainNet);
+    assert_eq!(upgraded_paa.der_bytes, paa_der);
+    assert!(
+        store
+            .get_dcl_paa_cert(&derived_ski)
+            .await
+            .unwrap()
+            .is_none(),
+        "the `prod` upgrade must not cache the PAA under the derived key identifier"
+    );
+}
+
+#[tokio::test]
 async fn matterjs_server_json_migration_cert_context_and_writer_backup_preservation() {
     let temp = ScopedProjectTempDir::new("matterjs-server-migration");
     let storage_dir = temp.path();
