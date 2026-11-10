@@ -40,7 +40,9 @@ use rs_matter_controller::subscription::{
     DESCRIPTOR_ATTR_PARTS_LIST, DESCRIPTOR_ATTR_SERVER_LIST, DESCRIPTOR_CLUSTER_ID, OwnedTlv,
 };
 
+use crate::codec::ClusterCodecRegistry;
 use crate::config::{ConfigStorage, ConfigStorageError, ServerIdResolver};
+use crate::custom_clusters::ClusterFieldType;
 
 /// Standard CHIP SDK default plain Identity Protection Key (`"temporary ipk 01"`).
 pub const CHIP_DEFAULT_IPK: &[u8; 16] = b"temporary ipk 01";
@@ -2024,6 +2026,7 @@ impl LegacyDataInjector {
         let mut imported_node_ids = Vec::new();
         let mut total_endpoints = 0usize;
         let mut total_attributes = 0usize;
+        let registry = ClusterCodecRegistry::new();
 
         for (node_key, node_data) in &server_file.nodes {
             let node_id = if node_data.node_id != 0 {
@@ -2084,7 +2087,7 @@ impl LegacyDataInjector {
                     continue;
                 }
                 let Some(owned_tlv) =
-                    convert_tag_based_json_to_owned_tlv(cluster_id, attr_id, json_val)
+                    convert_tag_based_json_to_owned_tlv(&registry, cluster_id, attr_id, json_val)
                 else {
                     continue;
                 };
@@ -2366,7 +2369,13 @@ fn is_skipped_legacy_attribute_marker(val: &serde_json::Value) -> bool {
 }
 
 /// Convert a tag-based JSON value from `<compressed_fabric_id>.json` into an [`OwnedTlv`].
+///
+/// Descriptor lists keep their dedicated conversion. An attribute that `registry` models is
+/// converted by [`ClusterCodecRegistry::encode_attribute_json_to_tlv`], so its base64 octet strings
+/// become bytes. Unmodeled attributes, epoch-typed attributes, and values the registry rejects keep
+/// the schema-less conversion, which passes strings through as UTF-8.
 pub fn convert_tag_based_json_to_owned_tlv(
+    registry: &ClusterCodecRegistry,
     cluster_id: u32,
     attr_id: u32,
     val: &serde_json::Value,
@@ -2401,10 +2410,41 @@ pub fn convert_tag_based_json_to_owned_tlv(
         }
     }
 
+    // The registry reads epoch-s and epoch-us JSON as Unix time, but the Legacy Data Store holds
+    // the raw Matter epoch values a device reports, which the schema-less conversion keeps as is.
+    if let Some(attr_def) = registry.attribute(cluster_id, attr_id)
+        && !contains_epoch_type(&attr_def.field_type)
+    {
+        match registry.encode_attribute_json_to_tlv(cluster_id, attr_id, val) {
+            Ok(tlv) => return Some(tlv),
+            Err(err) => tracing::warn!(
+                cluster_id,
+                attribute_id = attr_id,
+                error = %err,
+                "Cluster Codec Registry rejected a migrated attribute value; keeping the schema-less conversion"
+            ),
+        }
+    }
+
     let tlv_val = json_value_to_tlv_value(val)?;
     OwnedTlv::from_tlv_value(&tlv_val).ok()
 }
 
+fn contains_epoch_type(field_type: &ClusterFieldType) -> bool {
+    match field_type {
+        ClusterFieldType::EpochS | ClusterFieldType::EpochUs => true,
+        ClusterFieldType::Nullable(inner) | ClusterFieldType::Array(inner) => {
+            contains_epoch_type(inner)
+        }
+        ClusterFieldType::Struct(fields) => fields
+            .iter()
+            .any(|field| contains_epoch_type(&field.field_type)),
+        _ => false,
+    }
+}
+
+/// Schema-less conversion: a BigInt marker string becomes an unsigned integer, `"hex:<hex>"`
+/// becomes bytes, any other string stays UTF-8, and struct keys that are not `u8` tags are skipped.
 fn json_value_to_tlv_value(val: &serde_json::Value) -> Option<TlvValue> {
     match val {
         serde_json::Value::Null => Some(TlvValue::Null),
