@@ -2063,8 +2063,10 @@ async fn e2e_startup_failure_cleanup_after_controller_start() {
         .expect_err("occupied Unix socket path must fail startup");
     assert!(bind_err.to_string().contains("already in use"));
 
-    // 3. Because startup failure cleanup shut down the previous MatterController and released
-    //    the RedbControllerStore lock, starting a valid server on the same `storage_dir` succeeds!
+    // 3. Startup failure cleanup shut down the previous MatterController and ended its lease on
+    //    the Controller store, so a valid server starts on the same `storage_dir`: it reuses the
+    //    store that upstream keeps open in this process, or reopens `controller.redb` once that
+    //    store has closed.
     let valid_opts = CliOptions::parse_from([
         "matter-server",
         "--storage-path",

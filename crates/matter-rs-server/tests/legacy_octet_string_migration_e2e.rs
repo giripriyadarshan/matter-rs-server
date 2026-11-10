@@ -95,8 +95,9 @@ const UTC_TIME_UNIX_US: u64 = 1_730_796_577_000_000;
 
 /// `0/31/0` (`AccessControl.ACL`) with another Fabric's entry that holds only its FabricIndex, as
 /// an unfiltered read returns it (python-matter-server interviews with `fabric_filtered=False`).
-/// The Cluster Codec Registry rejects that entry for its missing `Privilege`, so migration keeps
-/// the schema-less conversion and `/ws` serves the value as stored.
+/// The Cluster Codec Registry rejects that entry for its missing `Privilege`, so migration
+/// converts that entry without a schema and the node's own entry through the registry, and `/ws`
+/// serves the value as stored.
 fn acl_with_other_fabric_entry() -> serde_json::Value {
     json!([
         {"1": 5, "2": 2, "3": [112_233], "4": null, "254": 1},
