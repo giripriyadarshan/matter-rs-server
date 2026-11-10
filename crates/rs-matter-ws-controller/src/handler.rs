@@ -136,6 +136,25 @@ pub const fn is_group_node_id(node_id: u64) -> bool {
     (node_id & 0xFFFF_FFFF_FFFF_0000) == 0xFFFF_FFFF_FFFF_0000
 }
 
+/// Return `true` when `record` belongs to a Commissioned Node migrated from the Legacy Data Store
+/// rather than commissioned by this Controller.
+///
+/// Invariant: `LegacyDataInjector::inject_node_data` stores every migrated record with
+/// `attestation_receipt: None` (`crates/rs-matter-ws-controller/src/legacy.rs:2060` at
+/// `matter-rs-server@794b968`), while upstream commissioning always stores the `AttestationReceipt`
+/// of its Commissioning Session in the Operational record it completes
+/// (`crates/rs-matter-controller/src/commissioning.rs:1182` and `:1540` at `matter-rs@d7d3ae3`).
+/// Rewrites of a stored record keep the receipt. A record whose commissioning is still running
+/// (`NodeLifecycleState::Commissioning`, `commissioning.rs:904-930`) has no receipt yet either and
+/// is not migrated.
+fn is_migrated_node(record: &rs_matter_controller::store::CommissionedNodeRecord) -> bool {
+    record.attestation_receipt.is_none()
+        && !matches!(
+            record.lifecycle_state,
+            NodeLifecycleState::Commissioning { .. }
+        )
+}
+
 /// Static vendor ID lookup table matching CSA standard and custom vendor IDs.
 #[must_use]
 pub fn static_vendor_names() -> BTreeMap<u16, &'static str> {
@@ -2903,41 +2922,24 @@ impl WebSocketControllerHandler {
         Ok(node_id)
     }
 
-    /// Build a complete [`MatterNodeData`] wire payload for a real [`CommissionedNode`].
-    pub async fn build_commissioned_node_data(
+    /// BasicInformation (`0/40/*`), Descriptor (`<ep>/29/*`) with default values of some listed
+    /// clusters, OperationalCredentials (`0/62/1`, `0/62/5`), and IcdManagement (`0/70/*`)
+    /// attributes rebuilt from the records of a Commissioned Node that this Controller
+    /// commissioned.
+    ///
+    /// Upstream commissioning reads BasicInformation and the Endpoint Tree into those records but
+    /// stores no attribute value, so for such a node they are the only source of these
+    /// attributes. A migrated node gets none: its records come from its own node file, padded with
+    /// placeholders, and python-matter-server serves a node exactly the attributes it stored.
+    fn attributes_rebuilt_from_records(
         &self,
-        node_id: u64,
-    ) -> Result<MatterNodeData, ServerCommandError> {
-        let Some(rec) = self
-            .controller
-            .store()
-            .get_node(node_id)
-            .await
-            .map_err(|e| ServerCommandError::stack_error(e.to_string()))?
-        else {
-            return Err(ServerCommandError::NodeNotExists { node_id });
-        };
-
-        self.controller
-            .attribute_cache()
-            .hydrate_node(node_id)
-            .await
-            .ok();
-
-        let endpoints = self
-            .controller
-            .store()
-            .list_endpoints(node_id)
-            .await
-            .unwrap_or_default();
-        let persisted_attrs = self
-            .controller
-            .store()
-            .list_attributes(node_id)
-            .await
-            .unwrap_or_default();
-
+        rec: &rs_matter_controller::store::CommissionedNodeRecord,
+        endpoints: &[rs_matter_controller::store::EndpointDescriptorRecord],
+    ) -> AttributesData {
         let mut attributes = AttributesData::new();
+        if is_migrated_node(rec) {
+            return attributes;
+        }
 
         // 1. Populate baseline BasicInformation (0/40/*) from CommissionedNodeRecord
         attributes.insert("0/40/0".to_string(), serde_json::json!(18));
@@ -2979,7 +2981,7 @@ impl WebSocketControllerHandler {
         attributes.insert("0/40/21".to_string(), serde_json::json!(0x0104_0000u32));
 
         // 2. Populate Descriptor (<ep>/29/0..3) and default cluster attributes from EndpointDescriptorRecords
-        for ep in &endpoints {
+        for ep in endpoints {
             let ep_id = ep.endpoint_id;
             let dt_list: Vec<serde_json::Value> = ep
                 .device_types
@@ -3065,6 +3067,45 @@ impl WebSocketControllerHandler {
                 );
             }
         }
+
+        attributes
+    }
+
+    /// Build a complete [`MatterNodeData`] wire payload for a real [`CommissionedNode`].
+    pub async fn build_commissioned_node_data(
+        &self,
+        node_id: u64,
+    ) -> Result<MatterNodeData, ServerCommandError> {
+        let Some(rec) = self
+            .controller
+            .store()
+            .get_node(node_id)
+            .await
+            .map_err(|e| ServerCommandError::stack_error(e.to_string()))?
+        else {
+            return Err(ServerCommandError::NodeNotExists { node_id });
+        };
+
+        self.controller
+            .attribute_cache()
+            .hydrate_node(node_id)
+            .await
+            .ok();
+
+        let endpoints = self
+            .controller
+            .store()
+            .list_endpoints(node_id)
+            .await
+            .unwrap_or_default();
+        let persisted_attrs = self
+            .controller
+            .store()
+            .list_attributes(node_id)
+            .await
+            .unwrap_or_default();
+
+        let mut attributes = self.attributes_rebuilt_from_records(&rec, &endpoints);
 
         // 5. Overlay persisted attributes from ControllerStore decoded via ClusterCodecRegistry
         for attr_rec in persisted_attrs {
