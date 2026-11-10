@@ -25,6 +25,9 @@ use rs_matter_ws_controller::camera::{
     h265_level_id_limits, parse_sdp_video_constraints, requested_snapshot_resolution,
     without_talkback,
 };
+use rs_matter_ws_controller::http_client::{
+    OutboundHttpClient, OutboundHttpClientError, build_outbound_http_client,
+};
 use rs_matter_ws_controller::services::{
     AttributesData, BoxServiceFuture, CustomClusterPoller, DstOffsetEntry, EVE_ATTR_CURRENT,
     EVE_ATTR_VOLTAGE, EVE_ATTR_WATT, EVE_ATTR_WATT_ACCUMULATED, EVE_CLUSTER_ID,
@@ -40,18 +43,19 @@ use rs_matter_ws_controller::test_nodes::{
     TestNodeError, TestNodeEvent, is_test_node_id,
 };
 use rs_matter_ws_controller::thread_diag::{
-    BorderRouterMdnsAdvertisement, BorderRouterRegistry, BorderRouterSource,
+    BorderRouterEntry, BorderRouterMdnsAdvertisement, BorderRouterRegistry, BorderRouterSource,
     DefaultThreadDiagnosticFetcher, DetectedNetworkType, InMemoryThreadCredentialStore,
-    NetworkTopologyService, OtbrDiagnosticsApi, OtbrKeyFormat, REGISTRY_MAX_ENTRIES,
-    ThreadCredentialStore, ThreadDetailsPoller, ThreadDiagChildEntry, ThreadDiagMode,
-    ThreadDiagUnknownTlv, ThreadDiagnosticsConfig, ThreadDiagnosticsPartialReason,
-    ThreadDiagnosticsService, ThreadDiagnosticsTransportSource, TopologyNodeRecord,
-    derive_xa_from_trel_instance, fetch_otbr_active_dataset, get_network_type_from_attributes,
-    hash_topology, probe_otbr_rest, rank_border_routers, serialize_batch,
-    sort_border_router_addresses, thread_detail_paths,
+    NetworkTopologyService, OtbrDiagnosticsApi, OtbrKeyFormat, OtbrRestCapability,
+    REGISTRY_MAX_ENTRIES, ThreadCredentialStore, ThreadDetailsPoller, ThreadDiagChildEntry,
+    ThreadDiagError, ThreadDiagMode, ThreadDiagUnknownTlv, ThreadDiagnosticsConfig,
+    ThreadDiagnosticsPartialReason, ThreadDiagnosticsService, ThreadDiagnosticsTransportSource,
+    TopologyNodeRecord, derive_xa_from_trel_instance, fetch_otbr_active_dataset,
+    get_network_type_from_attributes, hash_topology, probe_otbr_rest, rank_border_routers,
+    serialize_batch, sort_border_router_addresses, thread_detail_paths,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tracing::instrument::WithSubscriber;
 
 #[test]
 fn lit_icd_classification_checks_operating_mode_feature_map_and_spec_version() {
@@ -698,8 +702,9 @@ async fn thread_diagnostics_service_probes_mock_otbr_8081_bootstraps_dataset_and
         }
     });
 
-    // 1. Direct OTBR REST probe + active dataset fetch
-    let cap = probe_otbr_rest("127.0.0.1", port, Duration::from_secs(3))
+    // 1. Direct OTBR REST probe + active dataset fetch through one factory-built client
+    let http = build_outbound_http_client().expect("outbound HTTP client factory");
+    let cap = probe_otbr_rest(&http, "127.0.0.1", port, Duration::from_secs(3))
         .await
         .expect("probe_otbr_rest should detect mock OTBR");
     assert_eq!(cap.key_format, OtbrKeyFormat::Pascal);
@@ -710,37 +715,19 @@ async fn thread_diagnostics_service_probes_mock_otbr_8081_bootstraps_dataset_and
         [0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xfe, 0xed]
     );
 
-    let active_hex = fetch_otbr_active_dataset(&cap.base_url, Duration::from_secs(3))
+    let active_hex = fetch_otbr_active_dataset(&http, &cap.base_url, Duration::from_secs(3))
         .await
         .expect("fetch_otbr_active_dataset")
         .expect("dataset present");
     assert_eq!(active_hex, "0E080000000000010000000300000F35060004001FFFE0");
 
     // 2. Full ThreadDiagnosticsService flow: probes BR on custom port, bootstraps credentials, and fetches REST diagnostics
-    let reg = BorderRouterRegistry::new();
-    let mut txt = BTreeMap::new();
-    txt.insert("xa".to_string(), b"aabbccddeeff0011".to_vec());
-    txt.insert("xp".to_string(), b"deadbeefcafefeed".to_vec());
-    txt.insert("nn".to_string(), b"OpenThread-Mock".to_vec());
-    reg.upsert_advertisement(BorderRouterMdnsAdvertisement {
-        instance_name: "MockOTBR._meshcop._udp.local".to_string(),
-        source: Some(BorderRouterSource::Meshcop),
-        srv_target: Some("mock-otbr.local.".to_string()),
-        srv_port: Some(49154),
-        addresses: vec!["127.0.0.1".to_string()],
-        txt,
+    let ThreadDiagnosticsWithMockOtbr {
+        svc, cred_store, ..
+    } = ThreadDiagnosticsWithMockOtbr::new(ThreadDiagnosticsConfig {
+        rest_probe_port: port,
+        ..ThreadDiagnosticsConfig::default()
     });
-
-    let cred_store = Arc::new(InMemoryThreadCredentialStore::new());
-    let svc = ThreadDiagnosticsService::new(
-        ThreadDiagnosticsConfig {
-            rest_probe_port: port,
-            ..ThreadDiagnosticsConfig::default()
-        },
-        reg,
-        Arc::clone(&cred_store),
-        Arc::new(DefaultThreadDiagnosticFetcher),
-    );
 
     let batch = svc
         .get_or_fetch("deadbeefcafefeed", false)
@@ -800,6 +787,503 @@ async fn thread_diagnostics_service_probes_mock_otbr_8081_bootstraps_dataset_and
     );
 
     server_handle.abort();
+}
+
+const MOCK_EXT_PAN_ID_HEX: &str = "deadbeefcafefeed";
+const MOCK_EXT_PAN_ID: [u8; 8] = [0xde, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xfe, 0xed];
+const MOCK_ACTIVE_DATASET_HEX: &str = "0E080000000000010000000300000F35060004001FFFE0";
+const MOCK_OTBR_NODE_JSON: &str = r#"{"NetworkName":"OpenThread-Mock","ExtPanId":"deadbeefcafefeed","BaId":"00112233445566778899aabbccddeeff"}"#;
+const MOCK_OTBR_DIAGNOSTICS_JSON: &str = r#"[{"extAddress":"aabbccddeeff0011","rloc16":1024,"mode":{"rxOnWhenIdle":true,"fullThreadDevice":true,"fullNetworkData":true},"vendorName":"OpenThread"}]"#;
+
+// The Thread diagnostics probes need a factory-built client, and Phase 1 has no input that makes
+// the factory fail, so these pin the factory's typed signature and the `ThreadDiagError` variant
+// that carries its error at compile time.
+const _: fn() -> Result<OutboundHttpClient, OutboundHttpClientError> = build_outbound_http_client;
+const _: fn(OutboundHttpClientError) -> ThreadDiagError = ThreadDiagError::HttpClientUnavailable;
+const fn assert_typed_factory_error<
+    E: std::error::Error + Clone + PartialEq + Send + Sync + 'static,
+>() {
+}
+const _: () = assert_typed_factory_error::<OutboundHttpClientError>();
+
+/// `_meshcop._udp` advertisement of the loopback mock Thread Border Router (`xp` = [`MOCK_EXT_PAN_ID_HEX`]).
+fn mock_otbr_meshcop_advertisement() -> BorderRouterMdnsAdvertisement {
+    let mut txt = BTreeMap::new();
+    txt.insert("xa".to_string(), b"aabbccddeeff0011".to_vec());
+    txt.insert("xp".to_string(), MOCK_EXT_PAN_ID_HEX.as_bytes().to_vec());
+    txt.insert("nn".to_string(), b"OpenThread-Mock".to_vec());
+    BorderRouterMdnsAdvertisement {
+        instance_name: "MockOTBR._meshcop._udp.local".to_string(),
+        source: Some(BorderRouterSource::Meshcop),
+        srv_target: Some("mock-otbr.local.".to_string()),
+        srv_port: Some(49154),
+        addresses: vec!["127.0.0.1".to_string()],
+        txt,
+    }
+}
+
+/// Collection-API REST capability of the mock OTBR at `base_url`, for `register_rest_capability`.
+fn mock_otbr_rest_capability(base_url: String) -> OtbrRestCapability {
+    OtbrRestCapability {
+        base_url,
+        key_format: OtbrKeyFormat::Pascal,
+        probed_at: 0,
+        network_name: "OpenThread-Mock".to_string(),
+        ext_pan_id: MOCK_EXT_PAN_ID,
+        diagnostics_api: OtbrDiagnosticsApi::Collection,
+    }
+}
+
+/// Thread diagnostics service under test, wired to a fresh registry holding the mock OTBR (`br`)
+/// and to an initially empty credential store.
+struct ThreadDiagnosticsWithMockOtbr {
+    svc: ThreadDiagnosticsService,
+    br: BorderRouterEntry,
+    cred_store: Arc<InMemoryThreadCredentialStore>,
+}
+
+impl ThreadDiagnosticsWithMockOtbr {
+    /// Build the service as production does: `ThreadDiagnosticsService::new` calls the factory.
+    fn new(config: ThreadDiagnosticsConfig) -> Self {
+        Self::build(|reg, cred_store| {
+            ThreadDiagnosticsService::new(
+                config,
+                reg,
+                cred_store,
+                Arc::new(DefaultThreadDiagnosticFetcher),
+            )
+        })
+    }
+
+    /// Build the service from an injected outbound HTTP client factory outcome.
+    fn with_http_client(
+        config: ThreadDiagnosticsConfig,
+        http_client: Result<OutboundHttpClient, OutboundHttpClientError>,
+    ) -> Self {
+        Self::build(|reg, cred_store| {
+            ThreadDiagnosticsService::with_http_client(
+                config,
+                reg,
+                cred_store,
+                Arc::new(DefaultThreadDiagnosticFetcher),
+                http_client,
+                Arc::new(|| 1_000_u64),
+            )
+        })
+    }
+
+    fn build(
+        make_svc: impl FnOnce(
+            BorderRouterRegistry,
+            Arc<InMemoryThreadCredentialStore>,
+        ) -> ThreadDiagnosticsService,
+    ) -> Self {
+        let reg = BorderRouterRegistry::new();
+        let br = reg
+            .upsert_advertisement(mock_otbr_meshcop_advertisement())
+            .expect("mock OTBR advertisement should be ingested");
+        let cred_store = Arc::new(InMemoryThreadCredentialStore::new());
+        let svc = make_svc(reg, Arc::clone(&cred_store));
+        Self {
+            svc,
+            br,
+            cred_store,
+        }
+    }
+}
+
+/// Loopback mock Thread Border Router REST server that keeps HTTP/1.1 connections alive (it never
+/// sends `Connection: close`) and records which accepted TCP connection served each request path.
+struct KeepAliveOtbrRestServer {
+    port: u16,
+    accepted_connections: Arc<AtomicUsize>,
+    served_requests: Arc<Mutex<Vec<(usize, String)>>>,
+    accept_task: tokio::task::JoinHandle<()>,
+}
+
+impl KeepAliveOtbrRestServer {
+    /// Start the server; `response_delay` maps a request path to how long it waits before answering.
+    async fn start(response_delay: fn(&str) -> Duration) -> Self {
+        let tcp_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral mock OTBR REST port");
+        let port = tcp_listener.local_addr().expect("local_addr").port();
+        let accepted_connections = Arc::new(AtomicUsize::new(0));
+        let served_requests = Arc::new(Mutex::new(Vec::new()));
+        let accept_task = tokio::spawn({
+            let accepted_connections = Arc::clone(&accepted_connections);
+            let served_requests = Arc::clone(&served_requests);
+            async move {
+                while let Ok((stream, _)) = tcp_listener.accept().await {
+                    let connection_index = accepted_connections.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(serve_keep_alive_otbr_connection(
+                        stream,
+                        connection_index,
+                        Arc::clone(&served_requests),
+                        response_delay,
+                    ));
+                }
+            }
+        });
+        Self {
+            port,
+            accepted_connections,
+            served_requests,
+            accept_task,
+        }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn accepted_connections(&self) -> usize {
+        self.accepted_connections.load(Ordering::SeqCst)
+    }
+
+    fn served_requests(&self) -> Vec<(usize, String)> {
+        self.served_requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+impl Drop for KeepAliveOtbrRestServer {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+    }
+}
+
+async fn serve_keep_alive_otbr_connection(
+    mut stream: TcpStream,
+    connection_index: usize,
+    served_requests: Arc<Mutex<Vec<(usize, String)>>>,
+    response_delay: fn(&str) -> Duration,
+) {
+    let mut pending = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        while let Some(head_end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head: Vec<u8> = pending.drain(..head_end + 4).collect();
+            let path = String::from_utf8_lossy(&head)
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_default()
+                .to_string();
+            served_requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((connection_index, path.clone()));
+            let (status, content_type, body) = match path.as_str() {
+                "/node" => ("200 OK", "application/json", MOCK_OTBR_NODE_JSON),
+                "/api/diagnostics" => ("200 OK", "application/json", MOCK_OTBR_DIAGNOSTICS_JSON),
+                "/node/dataset/active" => ("200 OK", "text/plain", MOCK_ACTIVE_DATASET_HEX),
+                _ => ("404 Not Found", "application/json", "{}"),
+            };
+            let delay = response_delay(&path);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            if stream.write_all(response.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+        match stream.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => pending.extend_from_slice(&buf[..n]),
+        }
+    }
+}
+
+#[tokio::test]
+async fn thread_diagnostics_service_reuses_one_keep_alive_connection_across_otbr_rest_probes() {
+    let mock = KeepAliveOtbrRestServer::start(|_| Duration::ZERO).await;
+    let ThreadDiagnosticsWithMockOtbr {
+        svc,
+        br,
+        cred_store,
+    } = ThreadDiagnosticsWithMockOtbr::new(ThreadDiagnosticsConfig {
+        rest_probe_port: mock.port,
+        ..ThreadDiagnosticsConfig::default()
+    });
+
+    // 1. Three forced REST probes (`GET /node` + `GET /api/diagnostics` each)
+    for _ in 0..3 {
+        let cap = svc
+            .probe_br_for_rest(&br, true)
+            .await
+            .expect("probe_br_for_rest")
+            .expect("mock OTBR REST capability");
+        assert_eq!(cap.diagnostics_api, OtbrDiagnosticsApi::Collection);
+    }
+
+    // 2. Dataset bootstrap (`GET /node/dataset/active`) and the default fetcher's REST diagnostics
+    //    (`GET /api/diagnostics`) reuse the cached capability and the same client
+    let batch = svc
+        .get_or_fetch(MOCK_EXT_PAN_ID_HEX, true)
+        .await
+        .expect("get_or_fetch")
+        .expect("batch returned");
+    assert_eq!(batch.source, ThreadDiagnosticsTransportSource::OtbrRest);
+    assert_eq!(batch.partial_reason, None);
+    assert_eq!(batch.nodes.len(), 1);
+    assert_eq!(
+        cred_store.get_credentials(&MOCK_EXT_PAN_ID),
+        Some(MOCK_ACTIVE_DATASET_HEX.to_string())
+    );
+
+    // 3. A clone of the service shares its client
+    let clone_cap = svc
+        .clone()
+        .probe_br_for_rest(&br, true)
+        .await
+        .expect("probe_br_for_rest on clone");
+    assert!(clone_cap.is_some());
+
+    let served = mock.served_requests();
+    let paths: Vec<&str> = served.iter().map(|(_, path)| path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "/node",
+            "/api/diagnostics",
+            "/node",
+            "/api/diagnostics",
+            "/node",
+            "/api/diagnostics",
+            "/node/dataset/active",
+            "/api/diagnostics",
+            "/node",
+            "/api/diagnostics",
+        ]
+    );
+    assert!(
+        served
+            .iter()
+            .all(|(connection_index, _)| *connection_index == 0),
+        "every request must ride the first TCP connection: {served:?}"
+    );
+    assert_eq!(
+        mock.accepted_connections(),
+        1,
+        "one service instance must reuse one keep-alive TCP connection across probes"
+    );
+}
+
+#[tokio::test]
+async fn otbr_rest_per_request_timeouts_fire_against_delayed_mock_on_one_shared_client() {
+    // `/node` and `/api/diagnostics` stall far beyond every timeout below; the dataset answers after 400 ms.
+    let mock = KeepAliveOtbrRestServer::start(|path| match path {
+        "/node" | "/api/diagnostics" => Duration::from_secs(60),
+        "/node/dataset/active" => Duration::from_millis(400),
+        _ => Duration::ZERO,
+    })
+    .await;
+    let http = build_outbound_http_client().expect("outbound HTTP client factory");
+
+    // 1. Free-function probe: `GET /node` hits its 200 ms per-request timeout
+    let started = Instant::now();
+    let cap = probe_otbr_rest(&http, "127.0.0.1", mock.port, Duration::from_millis(200)).await;
+    assert_eq!(cap, None);
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    // 2. A 100 ms per-request timeout fires before the 400 ms dataset answer...
+    let started = Instant::now();
+    let err = fetch_otbr_active_dataset(&http, &mock.base_url(), Duration::from_millis(100))
+        .await
+        .expect_err("the 100 ms per-request timeout must fire first");
+    assert!(
+        matches!(err, ThreadDiagError::RestUnreachable(_)),
+        "{err:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    // ...and the same client completes the same request when that request gets a longer timeout
+    let active_hex = fetch_otbr_active_dataset(&http, &mock.base_url(), Duration::from_secs(10))
+        .await
+        .expect("fetch_otbr_active_dataset with a 10 s per-request timeout")
+        .expect("dataset present");
+    assert_eq!(active_hex, MOCK_ACTIVE_DATASET_HEX);
+
+    // 3. Service probe with `rest_probe_timeout_ms = 200`
+    let ThreadDiagnosticsWithMockOtbr {
+        svc,
+        br,
+        cred_store,
+    } = ThreadDiagnosticsWithMockOtbr::new(ThreadDiagnosticsConfig {
+        rest_probe_port: mock.port,
+        rest_probe_timeout_ms: 200,
+        window_ms: 100,
+        ..ThreadDiagnosticsConfig::default()
+    });
+    let started = Instant::now();
+    let probed = svc
+        .probe_br_for_rest(&br, true)
+        .await
+        .expect("probe_br_for_rest");
+    assert_eq!(probed, None);
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    // 4. Default fetcher: `GET /api/diagnostics` stalls until its per-request timeout of
+    //    `max(window, 3 s)` fires, which yields a `rest_unreachable` partial batch
+    svc.register_rest_capability(
+        MOCK_EXT_PAN_ID_HEX,
+        mock_otbr_rest_capability(mock.base_url()),
+    );
+    cred_store.register_bootstrapped_dataset(MOCK_EXT_PAN_ID, MOCK_ACTIVE_DATASET_HEX.to_string());
+    let started = Instant::now();
+    let batch = svc
+        .get_or_fetch(MOCK_EXT_PAN_ID_HEX, true)
+        .await
+        .expect("get_or_fetch")
+        .expect("batch returned");
+    let elapsed = started.elapsed();
+    assert_eq!(batch.source, ThreadDiagnosticsTransportSource::OtbrRest);
+    assert_eq!(
+        batch.partial_reason,
+        Some(ThreadDiagnosticsPartialReason::RestUnreachable)
+    );
+    assert!(
+        elapsed >= Duration::from_millis(2_900) && elapsed < Duration::from_secs(10),
+        "the default fetcher's 3 s per-request timeout must end the stalled request, took {elapsed:?}"
+    );
+}
+
+/// Records the fields of every `ERROR` event dispatched while it is the default subscriber.
+#[derive(Clone, Default)]
+struct ErrorEventRecorder {
+    events: Arc<Mutex<Vec<String>>>,
+}
+
+impl ErrorEventRecorder {
+    fn error_events(&self) -> Vec<String> {
+        self.events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+struct EventFieldText(String);
+
+impl tracing::field::Visit for EventFieldText {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push_str(&format!("{}={value:?} ", field.name()));
+    }
+}
+
+impl tracing::Subscriber for ErrorEventRecorder {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if *event.metadata().level() == tracing::Level::ERROR {
+            let mut text = EventFieldText(String::new());
+            event.record(&mut text);
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(text.0);
+        }
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn thread_diagnostics_service_factory_failure_logs_once_and_every_probe_returns_typed_error()
+{
+    let injected =
+        OutboundHttpClientError::Build("injected TLS backend initialization failure".to_string());
+    let recorder = ErrorEventRecorder::default();
+    let carries_injected = |err: &ThreadDiagError| matches!(err, ThreadDiagError::HttpClientUnavailable(inner) if *inner == injected);
+
+    async {
+        let ThreadDiagnosticsWithMockOtbr {
+            svc,
+            br,
+            cred_store,
+        } = ThreadDiagnosticsWithMockOtbr::with_http_client(
+            ThreadDiagnosticsConfig {
+                // Nothing listens here; a probe that reached the network would fail differently.
+                rest_probe_port: 9,
+                ..ThreadDiagnosticsConfig::default()
+            },
+            Err(injected.clone()),
+        );
+        assert_eq!(recorder.error_events().len(), 1);
+
+        // 1. REST probe, twice: a failed factory never turns into a silent `None`
+        for _ in 0..2 {
+            let err = svc
+                .probe_br_for_rest(&br, false)
+                .await
+                .expect_err("REST probe must report the factory error");
+            assert!(carries_injected(&err), "{err:?}");
+        }
+
+        // 2. A diagnostics request starts with the REST probe
+        let err = svc
+            .get_or_fetch(MOCK_EXT_PAN_ID_HEX, false)
+            .await
+            .expect_err("get_or_fetch must report the factory error");
+        assert!(carries_injected(&err), "{err:?}");
+
+        // 3. With a seeded capability the probe is skipped and the dataset bootstrap reports it
+        svc.register_rest_capability(
+            MOCK_EXT_PAN_ID_HEX,
+            mock_otbr_rest_capability("http://127.0.0.1:9".to_string()),
+        );
+        let err = svc
+            .get_or_fetch(MOCK_EXT_PAN_ID_HEX, true)
+            .await
+            .expect_err("dataset bootstrap must report the factory error");
+        assert!(carries_injected(&err), "{err:?}");
+
+        // 4. With credentials the bootstrap is skipped and the default fetcher's REST diagnostics
+        //    request reports it (after MeshCoP fails)
+        cred_store
+            .register_bootstrapped_dataset(MOCK_EXT_PAN_ID, MOCK_ACTIVE_DATASET_HEX.to_string());
+        let err = svc
+            .get_or_fetch(MOCK_EXT_PAN_ID_HEX, true)
+            .await
+            .expect_err("REST diagnostics must report the factory error");
+        assert!(carries_injected(&err), "{err:?}");
+        assert!(
+            err.to_string()
+                .contains("injected TLS backend initialization failure"),
+            "{err}"
+        );
+    }
+    .with_subscriber(recorder.clone())
+    .await;
+
+    let events = recorder.error_events();
+    assert_eq!(
+        events.len(),
+        1,
+        "construction logs the factory failure once and probes add no error logs: {events:?}"
+    );
+    assert!(
+        events[0].contains("injected TLS backend initialization failure"),
+        "{events:?}"
+    );
 }
 
 #[tokio::test]

@@ -6,6 +6,7 @@ pub mod codec;
 pub mod config;
 pub mod custom_clusters;
 pub mod handler;
+pub mod http_client;
 pub mod legacy;
 pub mod loaders;
 pub mod ota_upload;
@@ -69,6 +70,9 @@ pub use crate::handler::{
     ServerCommandError, WebSocketControllerConfig, WebSocketControllerHandler,
     WebSocketControllerSnapshot, classify_commission_failure, is_group_node_id,
     normalize_log_level_str, static_vendor_names, vendor_name_for_id,
+};
+pub use crate::http_client::{
+    OutboundHttpClient, OutboundHttpClientError, build_outbound_http_client,
 };
 pub use crate::legacy::{
     CHIP_DEFAULT_IPK, ChipCaCredentialSet, ChipConfigData, ChipFabricEntry, ChipFabricIndexList,

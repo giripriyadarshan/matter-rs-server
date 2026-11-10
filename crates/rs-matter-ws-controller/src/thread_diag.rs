@@ -1,4 +1,8 @@
 //! Thread diagnostics (`ThreadDiagnosticsService`, `BorderRouterRegistry`) and `NetworkTopologyService`.
+//!
+//! OTBR REST probes go through one [`OutboundHttpClient`] per [`ThreadDiagnosticsService`], built
+//! by the outbound HTTP client factory ([`crate::http_client`]) when the service is constructed and
+//! reused for every probe, with a timeout on each request.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -12,6 +16,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Semaphore, broadcast};
 use tokio::task::JoinHandle;
 
+use crate::http_client::{OutboundHttpClient, OutboundHttpClientError, build_outbound_http_client};
 use crate::services::{
     AttributesData, BoxServiceFuture, NodeAttributeReader, NodeProcessor, NodeProcessorSnapshot,
     NodeProcessorTask, TIME_SYNC_STARTUP_BASE_DELAY, is_long_idle_time_device, json_as_u64,
@@ -89,6 +94,10 @@ pub enum ThreadDiagError {
     /// Diagnostic query timed out.
     #[error("Thread diagnostic query timed out: {0}")]
     Timeout(String),
+    /// OTBR REST probes cannot run because the outbound HTTP client factory failed when the
+    /// [`ThreadDiagnosticsService`] was constructed. Every probe that needs HTTP returns it.
+    #[error("OTBR REST probes unavailable: {0}")]
+    HttpClientUnavailable(#[from] OutboundHttpClientError),
 }
 
 fn current_epoch_ms() -> u64 {
@@ -780,6 +789,19 @@ pub enum OtbrDiagnosticsApi {
     None,
 }
 
+impl OtbrDiagnosticsApi {
+    /// OTBR REST path serving this diagnostics flavor (`/api/diagnostics` or `/diagnostics`), or
+    /// `None` for [`OtbrDiagnosticsApi::None`].
+    #[must_use]
+    pub const fn path(self) -> Option<&'static str> {
+        match self {
+            Self::Collection => Some("/api/diagnostics"),
+            Self::Legacy => Some("/diagnostics"),
+            Self::None => None,
+        }
+    }
+}
+
 /// Probed OTBR REST capability for a Border Router address.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OtbrRestCapability {
@@ -880,17 +902,21 @@ fn parse_ext_pan_id_8(s: &str) -> Option<[u8; 8]> {
     decoded.try_into().ok()
 }
 
-/// Probe `host:port` for an OpenThread Border Router REST endpoint (`GET /node` + `/api/diagnostics` or `/diagnostics`).
+/// Probe `host:port` for an OpenThread Border Router REST endpoint (`GET /node` + `/api/diagnostics` or `/diagnostics`)
+/// over `http`, applying `timeout` to each request.
+///
+/// Returns `None` when the address does not serve OTBR REST (connection failure, timeout, non-success
+/// `GET /node`, or an unrecognized `/node` body).
 pub async fn probe_otbr_rest(
+    http: &OutboundHttpClient,
     host: &str,
     port: u16,
     timeout: Duration,
 ) -> Option<OtbrRestCapability> {
     let base_url = format_base_url(host, port);
-    let client = reqwest::Client::builder().timeout(timeout).build().ok()?;
 
-    let node_resp = client
-        .get(format!("{base_url}/node"))
+    let node_resp = http
+        .get(&format!("{base_url}/node"), timeout)
         .header("Accept", "application/json")
         .send()
         .await
@@ -907,34 +933,25 @@ pub async fn probe_otbr_rest(
     let ext_pan_id_str = norm_obj.get("extPanId")?.as_str()?;
     let ext_pan_id = parse_ext_pan_id_8(ext_pan_id_str)?;
 
-    let collection_ok = match client
-        .get(format!("{base_url}/api/diagnostics"))
-        .header("Accept", "application/json")
-        .send()
-        .await
+    let mut diagnostics_api = OtbrDiagnosticsApi::None;
+    for (api, path) in [OtbrDiagnosticsApi::Collection, OtbrDiagnosticsApi::Legacy]
+        .into_iter()
+        .filter_map(|api| api.path().map(|path| (api, path)))
     {
-        Ok(r) => r.status().is_success(),
-        Err(_) => return None,
-    };
-
-    let diagnostics_api = if collection_ok {
-        OtbrDiagnosticsApi::Collection
-    } else {
-        let legacy_ok = match client
-            .get(format!("{base_url}/diagnostics"))
+        let resp = http
+            .get(&format!("{base_url}{path}"), timeout)
             .header("Accept", "application/json")
             .send()
             .await
-        {
-            Ok(r) => r.status().is_success(),
-            Err(_) => return None,
-        };
-        if legacy_ok {
-            OtbrDiagnosticsApi::Legacy
-        } else {
-            OtbrDiagnosticsApi::None
+            .ok()?;
+        let available = resp.status().is_success();
+        // Read the body to its end so the keep-alive connection returns to the pool for the next probe.
+        resp.bytes().await.ok();
+        if available {
+            diagnostics_api = api;
+            break;
         }
-    };
+    }
 
     Some(OtbrRestCapability {
         base_url,
@@ -946,19 +963,17 @@ pub async fn probe_otbr_rest(
     })
 }
 
-/// Fetch the active Thread Operational Dataset hex string from `<base_url>/node/dataset/active`.
+/// Fetch the active Thread Operational Dataset hex string from `<base_url>/node/dataset/active`
+/// over `http`, applying `timeout` to the request.
 /// Returns `Ok(None)` when the Border Router responds `204 No Content`.
 pub async fn fetch_otbr_active_dataset(
+    http: &OutboundHttpClient,
     base_url: &str,
     timeout: Duration,
 ) -> Result<Option<String>, ThreadDiagError> {
-    let client = reqwest::Client::builder()
-        .timeout(timeout)
-        .build()
-        .map_err(|e| ThreadDiagError::RestUnreachable(e.to_string()))?;
     let url = format!("{}/node/dataset/active", base_url.trim_end_matches('/'));
-    let resp = client
-        .get(&url)
+    let resp = http
+        .get(&url, timeout)
         .header("Accept", "text/plain, application/json")
         .send()
         .await
@@ -1494,14 +1509,19 @@ pub trait ThreadDiagnosticFetcher: Send + Sync + 'static {
     ) -> BoxServiceFuture<'a, Result<Vec<ThreadDiagnosticResponse>, ThreadDiagError>>;
 
     /// Query OTBR REST diagnostics via `capability` over `window`.
+    ///
+    /// `http` is the [`ThreadDiagnosticsService`]'s shared [`OutboundHttpClient`]; implementations
+    /// issue their requests through it instead of building their own client.
     fn fetch_otbr_rest<'a>(
         &'a self,
+        http: &'a OutboundHttpClient,
         capability: &'a OtbrRestCapability,
         window: Duration,
     ) -> BoxServiceFuture<'a, Result<Vec<ThreadDiagnosticResponse>, ThreadDiagError>>;
 }
 
-/// Default HTTP-backed [`ThreadDiagnosticFetcher`] that queries OTBR REST `/diagnostics` or `/api/diagnostics`.
+/// Default HTTP-backed [`ThreadDiagnosticFetcher`] that queries OTBR REST `/diagnostics` or `/api/diagnostics`
+/// through the service's shared [`OutboundHttpClient`], with a per-request timeout of `window` (at least `3s`).
 #[derive(Debug, Default, Clone)]
 pub struct DefaultThreadDiagnosticFetcher;
 
@@ -1522,26 +1542,19 @@ impl ThreadDiagnosticFetcher for DefaultThreadDiagnosticFetcher {
 
     fn fetch_otbr_rest<'a>(
         &'a self,
+        http: &'a OutboundHttpClient,
         capability: &'a OtbrRestCapability,
         window: Duration,
     ) -> BoxServiceFuture<'a, Result<Vec<ThreadDiagnosticResponse>, ThreadDiagError>> {
         Box::pin(async move {
-            let client = reqwest::Client::builder()
-                .timeout(window.max(Duration::from_secs(3)))
-                .build()
-                .map_err(|e| ThreadDiagError::RestUnreachable(e.to_string()))?;
-            let path = match capability.diagnostics_api {
-                OtbrDiagnosticsApi::Collection => "/api/diagnostics",
-                OtbrDiagnosticsApi::Legacy => "/diagnostics",
-                OtbrDiagnosticsApi::None => {
-                    return Err(ThreadDiagError::RestProtocol(
-                        "OTBR diagnostics API is none".to_string(),
-                    ));
-                }
+            let Some(path) = capability.diagnostics_api.path() else {
+                return Err(ThreadDiagError::RestProtocol(
+                    "OTBR diagnostics API is none".to_string(),
+                ));
             };
             let url = format!("{}{path}", capability.base_url.trim_end_matches('/'));
-            let resp = client
-                .get(&url)
+            let resp = http
+                .get(&url, window.max(Duration::from_secs(3)))
                 .header("Accept", "application/json")
                 .send()
                 .await
@@ -1682,6 +1695,12 @@ struct ThreadDiagState {
 
 /// Service managing OTBR REST port 8081 probing, active dataset credential bootstrap,
 /// Border Router ranking, MeshCoP/REST diagnostic collection, and batch caching.
+///
+/// Each service builds one [`OutboundHttpClient`] through the outbound HTTP client factory when it
+/// is constructed and reuses it (and its keep-alive connections) for every OTBR REST probe,
+/// including the requests of its [`ThreadDiagnosticFetcher`]. Clones share that client. If the
+/// factory fails, the service still constructs: it logs the failure once at error level, keeps the
+/// typed error, and every probe that needs HTTP returns [`ThreadDiagError::HttpClientUnavailable`].
 #[derive(Clone)]
 pub struct ThreadDiagnosticsService<
     C: ThreadCredentialStore = InMemoryThreadCredentialStore,
@@ -1691,6 +1710,7 @@ pub struct ThreadDiagnosticsService<
     border_routers: BorderRouterRegistry,
     credentials: Arc<C>,
     fetcher: Arc<F>,
+    http_client: Result<OutboundHttpClient, OutboundHttpClientError>,
     state: Arc<Mutex<ThreadDiagState>>,
     batch_tx: broadcast::Sender<ThreadDiagnosticsBatch>,
     clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
@@ -1702,12 +1722,14 @@ impl<C: ThreadCredentialStore, F: ThreadDiagnosticFetcher> std::fmt::Debug
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ThreadDiagnosticsService")
             .field("config", &self.config)
+            .field("http_client_error", &self.http_client.as_ref().err())
             .finish()
     }
 }
 
 impl<C: ThreadCredentialStore, F: ThreadDiagnosticFetcher> ThreadDiagnosticsService<C, F> {
-    /// Construct a new [`ThreadDiagnosticsService`].
+    /// Construct a new [`ThreadDiagnosticsService`], building its [`OutboundHttpClient`] through
+    /// [`build_outbound_http_client`].
     #[must_use]
     pub fn new(
         config: ThreadDiagnosticsConfig,
@@ -1724,7 +1746,8 @@ impl<C: ThreadCredentialStore, F: ThreadDiagnosticFetcher> ThreadDiagnosticsServ
         )
     }
 
-    /// Construct a [`ThreadDiagnosticsService`] with an injectable millisecond clock.
+    /// Construct a [`ThreadDiagnosticsService`] with an injectable millisecond clock, building its
+    /// [`OutboundHttpClient`] through [`build_outbound_http_client`].
     #[must_use]
     pub fn with_clock(
         config: ThreadDiagnosticsConfig,
@@ -1733,12 +1756,41 @@ impl<C: ThreadCredentialStore, F: ThreadDiagnosticFetcher> ThreadDiagnosticsServ
         fetcher: Arc<F>,
         clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
     ) -> Self {
+        Self::with_http_client(
+            config,
+            border_routers,
+            credentials,
+            fetcher,
+            build_outbound_http_client(),
+            clock_ms,
+        )
+    }
+
+    /// Construct a [`ThreadDiagnosticsService`] from the outcome of the outbound HTTP client
+    /// factory ([`build_outbound_http_client`]) and an injectable millisecond clock.
+    ///
+    /// On `Err`, the service logs the error once at error level and keeps it: every probe that
+    /// needs HTTP then returns [`ThreadDiagError::HttpClientUnavailable`] carrying it, while the
+    /// rest of the service (caching, Border Router ranking) keeps working.
+    #[must_use]
+    pub fn with_http_client(
+        config: ThreadDiagnosticsConfig,
+        border_routers: BorderRouterRegistry,
+        credentials: Arc<C>,
+        fetcher: Arc<F>,
+        http_client: Result<OutboundHttpClient, OutboundHttpClientError>,
+        clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
+    ) -> Self {
+        if let Err(err) = &http_client {
+            tracing::error!(error = %err, "Thread diagnostics OTBR REST probes unavailable");
+        }
         let (batch_tx, _) = broadcast::channel(64);
         Self {
             config,
             border_routers,
             credentials,
             fetcher,
+            http_client,
             state: Arc::new(Mutex::new(ThreadDiagState {
                 cache: BTreeMap::new(),
                 rest_caps: BTreeMap::new(),
@@ -1749,6 +1801,13 @@ impl<C: ThreadCredentialStore, F: ThreadDiagnosticFetcher> ThreadDiagnosticsServ
             batch_tx,
             clock_ms,
         }
+    }
+
+    /// Return the shared [`OutboundHttpClient`], or the factory error that every probe reports.
+    fn probe_http_client(&self) -> Result<&OutboundHttpClient, ThreadDiagError> {
+        self.http_client
+            .as_ref()
+            .map_err(|err| ThreadDiagError::HttpClientUnavailable(err.clone()))
     }
 
     /// Return the configured OTBR REST probe port (default `8081`).
@@ -1840,21 +1899,33 @@ impl<C: ThreadCredentialStore, F: ThreadDiagnosticFetcher> ThreadDiagnosticsServ
         Some(Duration::from_millis(remaining_ms))
     }
 
-    /// Probe all non-link-local addresses on `br` for an OTBR REST server on `rest_probe_port`.
+    /// Probe all non-link-local addresses on `br` for an OTBR REST server on `rest_probe_port`,
+    /// through the service's shared [`OutboundHttpClient`] with a `rest_probe_timeout_ms` timeout
+    /// on each request.
+    ///
+    /// Returns `Ok(None)` when `br` has no Extended PAN ID or dialable address, the service is
+    /// stopped, or no address serves OTBR REST.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ThreadDiagError::HttpClientUnavailable`] on every call that would probe while the
+    /// outbound HTTP client factory failed at construction.
     pub async fn probe_br_for_rest(
         &self,
         br: &BorderRouterEntry,
         force: bool,
-    ) -> Option<OtbrRestCapability> {
-        let xp = br.extended_pan_id_hex.as_ref()?;
+    ) -> Result<Option<OtbrRestCapability>, ThreadDiagError> {
+        let Some(xp) = br.extended_pan_id_hex.as_ref() else {
+            return Ok(None);
+        };
         let key = xp.trim().to_ascii_lowercase();
         {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.stopped {
-                return None;
+                return Ok(None);
             }
             if !force && st.probe_attempted.contains(&key) {
-                return st.rest_caps.get(&key).cloned();
+                return Ok(st.rest_caps.get(&key).cloned());
             }
         }
 
@@ -1865,14 +1936,15 @@ impl<C: ThreadCredentialStore, F: ThreadDiagnosticFetcher> ThreadDiagnosticsServ
             .cloned()
             .collect();
         if dialable_addrs.is_empty() {
-            return None;
+            return Ok(None);
         }
 
+        let http = self.probe_http_client()?;
         let timeout = Duration::from_millis(self.config.rest_probe_timeout_ms);
         let port = self.config.rest_probe_port;
         let mut found_cap: Option<OtbrRestCapability> = None;
         for addr in dialable_addrs {
-            if let Some(cap) = probe_otbr_rest(&addr, port, timeout).await {
+            if let Some(cap) = probe_otbr_rest(http, &addr, port, timeout).await {
                 found_cap = Some(cap);
                 break;
             }
@@ -1883,7 +1955,7 @@ impl<C: ThreadCredentialStore, F: ThreadDiagnosticFetcher> ThreadDiagnosticsServ
         if let Some(ref cap) = found_cap {
             st.rest_caps.insert(key, cap.clone());
         }
-        found_cap
+        Ok(found_cap)
     }
 
     async fn maybe_bootstrap_credentials_from_rest(
@@ -1891,30 +1963,40 @@ impl<C: ThreadCredentialStore, F: ThreadDiagnosticFetcher> ThreadDiagnosticsServ
         key: &str,
         ext_pan_id: [u8; 8],
         force: bool,
-    ) {
+    ) -> Result<(), ThreadDiagError> {
         if self.credentials.get_credentials(&ext_pan_id).is_some() {
-            return;
+            return Ok(());
         }
-        let cap = {
+        let (http, cap) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !force && st.credential_bootstrap_attempted.contains(key) {
-                return;
+                return Ok(());
             }
             let Some(c) = st.rest_caps.get(key).cloned() else {
-                return;
+                return Ok(());
             };
+            let http = self.probe_http_client()?;
             st.credential_bootstrap_attempted.insert(key.to_string());
-            c
+            (http, c)
         };
 
         let timeout = Duration::from_millis(self.config.rest_probe_timeout_ms);
-        if let Ok(Some(dataset_hex)) = fetch_otbr_active_dataset(&cap.base_url, timeout).await {
+        if let Ok(Some(dataset_hex)) = fetch_otbr_active_dataset(http, &cap.base_url, timeout).await
+        {
             self.credentials
                 .register_bootstrapped_dataset(ext_pan_id, dataset_hex);
         }
+        Ok(())
     }
 
     /// Retrieve a cached completed batch or run a fresh diagnostic collection for `ext_pan_id_hex`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ThreadDiagError::InvalidHex`] for a malformed `ext_pan_id_hex`, and
+    /// [`ThreadDiagError::HttpClientUnavailable`] when the collection needs an OTBR REST probe,
+    /// dataset bootstrap, or REST diagnostics request while the outbound HTTP client factory failed
+    /// at construction.
     pub async fn get_or_fetch(
         &self,
         ext_pan_id_hex: &str,
@@ -1977,7 +2059,7 @@ impl<C: ThreadCredentialStore, F: ThreadDiagnosticFetcher> ThreadDiagnosticsServ
                 .clone()
                 .unwrap_or_else(|| self.cached_network_name(&key));
             if self.rest_capability(&key).is_none() {
-                self.probe_br_for_rest(&matching_brs[0], force).await;
+                self.probe_br_for_rest(&matching_brs[0], force).await?;
             }
             let Some(cap) = self.rest_capability(&key) else {
                 return Ok(Some(self.publish_partial(
@@ -2007,11 +2089,11 @@ impl<C: ThreadCredentialStore, F: ThreadDiagnosticFetcher> ThreadDiagnosticsServ
             .unwrap_or_else(|| self.cached_network_name(&key));
 
         if self.rest_capability(&key).is_none() {
-            self.probe_br_for_rest(primary_br, force).await;
+            self.probe_br_for_rest(primary_br, force).await?;
         }
 
         self.maybe_bootstrap_credentials_from_rest(&key, ext_pan_id_bytes, force)
-            .await;
+            .await?;
 
         let cap = self.rest_capability(&key);
         let creds = self.credentials.get_credentials(&ext_pan_id_bytes);
@@ -2088,7 +2170,8 @@ impl<C: ThreadCredentialStore, F: ThreadDiagnosticFetcher> ThreadDiagnosticsServ
         if let Some(ref cap) = rest_cap
             && cap.diagnostics_api != OtbrDiagnosticsApi::None
         {
-            match self.fetcher.fetch_otbr_rest(cap, window).await {
+            let http = self.probe_http_client()?;
+            match self.fetcher.fetch_otbr_rest(http, cap, window).await {
                 Ok(nodes) => {
                     let batch = ThreadDiagnosticsBatch {
                         ext_pan_id_hex: key.to_string(),
