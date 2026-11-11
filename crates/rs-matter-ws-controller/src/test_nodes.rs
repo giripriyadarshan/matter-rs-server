@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use rs_matter_ws_client::{INTERVIEW_VERSION, MatterNodeData, WsClientError};
 use tokio::sync::broadcast;
 
 use crate::services::{AttributesData, json_as_u64};
@@ -69,6 +70,36 @@ pub struct TestNodeData {
     pub matter_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub endpoint_parents: Option<BTreeMap<String, u16>>,
+}
+
+impl TestNodeData {
+    /// The `MatterNodeData` that `/ws` serves for this Test Node, validated by
+    /// `MatterNodeData::try_new` (ticket 41). It always carries [`INTERVIEW_VERSION`], and
+    /// `is_bridge`, `matter_version`, and `endpoint_parents` fall back to what the attributes
+    /// give. [`TestNodeCommandHandler::import_test_node`] rejects a node for which it fails, and
+    /// the WebSocket controller handler serves only what it returns.
+    pub fn into_matter_node_data(self) -> Result<MatterNodeData, WsClientError> {
+        let is_bridge = crate::codec::is_bridge_node(&self.attributes) || self.is_bridge;
+        let matter_version = self
+            .matter_version
+            .or_else(|| crate::codec::determine_matter_version(&self.attributes));
+        let endpoint_parents = self.endpoint_parents.or_else(|| {
+            let computed = crate::codec::compute_endpoint_parents(&self.attributes);
+            (!computed.is_empty()).then_some(computed)
+        });
+        MatterNodeData::try_new(MatterNodeData {
+            node_id: self.node_id,
+            date_commissioned: self.date_commissioned,
+            last_interview: self.last_interview,
+            interview_version: INTERVIEW_VERSION,
+            available: self.available,
+            is_bridge,
+            attributes: self.attributes,
+            attribute_subscriptions: Vec::new(),
+            matter_version,
+            endpoint_parents,
+        })
+    }
 }
 
 /// Write status entry returned by [`TestNodeCommandHandler::write_attribute`].
@@ -417,6 +448,10 @@ impl TestNodeCommandHandler {
     /// Parse a Home Assistant or Python Matter Server diagnostic JSON `dump`, assign sequential
     /// Node IDs starting at [`TEST_NODE_START`] (`0xffff_fffe_0000_0000`), store the nodes in memory,
     /// emit `node_added` for each, and return the assigned Node IDs.
+    ///
+    /// A node whose `MatterNodeData` ([`TestNodeData::into_matter_node_data`]) breaks an invariant
+    /// fails the whole dump with `InvalidArguments` before any node of it is stored, so `/ws` never
+    /// serves a Test Node that `MatterWsClient` rejects (ticket 41).
     pub fn import_test_node(&self, dump: &str) -> Result<Vec<u64>, TestNodeError> {
         let root: serde_json::Value = serde_json::from_str(dump).map_err(|e| {
             TestNodeError::InvalidArguments(format!("Invalid JSON diagnostic dump: {e}"))
@@ -435,7 +470,7 @@ impl TestNodeCommandHandler {
                 }
             }
 
-            for raw_node in raw_nodes {
+            for (entry, raw_node) in raw_nodes.into_iter().enumerate() {
                 let Some(obj) = raw_node.as_object() else {
                     return Err(TestNodeError::InvalidArguments(
                         "Invalid dump format: node entry must be a JSON object".to_string(),
@@ -512,9 +547,17 @@ impl TestNodeCommandHandler {
                     endpoint_parents,
                 };
 
-                guard.insert(node_id, test_node.clone());
+                if let Err(invariant) = test_node.clone().into_matter_node_data() {
+                    return Err(TestNodeError::InvalidArguments(format!(
+                        "Invalid dump format: node entry {entry} cannot be served: {invariant}"
+                    )));
+                }
                 assigned_ids.push(node_id);
                 added_events.push(test_node);
+            }
+
+            for test_node in &added_events {
+                guard.insert(test_node.node_id, test_node.clone());
             }
         }
 

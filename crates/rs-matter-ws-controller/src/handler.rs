@@ -1582,6 +1582,17 @@ impl Default for WebSocketControllerConfig {
     }
 }
 
+/// A warning that the `/ws` node builders log once per node and handler, which is once per node
+/// and process in production (ticket 41).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum NodeDataWarning {
+    /// A recorded `interview_version` above `MAX_INTERVIEW_VERSION`, served as
+    /// `UNKNOWN_INTERVIEW_VERSION`.
+    UnknownInterviewVersion,
+    /// A `MatterNodeData` that breaks an invariant, so `/ws` leaves the node out.
+    NodeLeftOut,
+}
+
 struct HandlerMutableState {
     sessions: BTreeMap<String, Arc<WebSocketSession>>,
     fabric_label_owner: Option<String>,
@@ -1592,6 +1603,8 @@ struct HandlerMutableState {
     auto_subscribed_nodes: BTreeSet<u64>,
     updating_nodes: BTreeSet<u64>,
     vendor_overrides: BTreeMap<u16, String>,
+    /// The warnings that the `/ws` node builders have logged, per node (ticket 41).
+    node_data_warnings: BTreeSet<(u64, NodeDataWarning)>,
 }
 
 struct ReinterviewNodeProcessorTask {
@@ -1690,13 +1703,21 @@ impl crate::node_availability::NodeAvailabilityHost for WebSocketControllerHandl
         &self.controller
     }
 
-    async fn node_updated(&self, node_id: u64, available: bool) -> Result<EventMessage, String> {
-        let mut node_data = self
-            .build_commissioned_node_data(node_id)
-            .await
-            .map_err(|e| e.to_string())?;
+    async fn node_updated(
+        &self,
+        node_id: u64,
+        available: bool,
+    ) -> Result<Option<EventMessage>, String> {
+        let mut node_data = match self.build_commissioned_node_data(node_id).await {
+            Ok(node_data) => node_data,
+            // Left out of `/ws`, and already logged once per node and process (ticket 41).
+            Err(_) if self.node_left_out(node_id) => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
         node_data.available = available;
-        EventMessage::node_updated(&node_data).map_err(|e| e.to_string())
+        EventMessage::node_updated(&node_data)
+            .map(Some)
+            .map_err(|e| e.to_string())
     }
 
     fn for_each_session(&self, deliver: &mut dyn FnMut(&WebSocketSession)) {
@@ -1790,6 +1811,7 @@ impl WebSocketControllerHandler {
             auto_subscribed_nodes: BTreeSet::new(),
             updating_nodes: BTreeSet::new(),
             vendor_overrides: BTreeMap::new(),
+            node_data_warnings: BTreeSet::new(),
         }));
         let reinterview_task = Arc::new(ReinterviewNodeProcessorTask {
             controller: controller.clone(),
@@ -2198,14 +2220,16 @@ impl WebSocketControllerHandler {
                     .update_test_nodes(this.test_nodes.topology_records());
                 match ev {
                     TestNodeEvent::NodeAdded(tn) => {
-                        let node_data = Self::test_node_to_matter_node_data(tn);
-                        if let Ok(msg) = EventMessage::node_added(&node_data) {
+                        if let Ok(node_data) = this.served_test_node_data(tn)
+                            && let Ok(msg) = EventMessage::node_added(&node_data)
+                        {
                             this.broadcast_event(&msg);
                         }
                     }
                     TestNodeEvent::NodeUpdated(tn) => {
-                        let node_data = Self::test_node_to_matter_node_data(tn);
-                        if let Ok(msg) = EventMessage::node_updated(&node_data) {
+                        if let Ok(node_data) = this.served_test_node_data(tn)
+                            && let Ok(msg) = EventMessage::node_updated(&node_data)
+                        {
                             this.broadcast_event(&msg);
                         }
                     }
@@ -2982,27 +3006,17 @@ impl WebSocketControllerHandler {
     // Node Data Builders & Helpers
     // ========================================================================
 
-    fn test_node_to_matter_node_data(tn: TestNodeData) -> MatterNodeData {
-        let is_bridge = is_bridge_node(&tn.attributes) || tn.is_bridge;
-        let matter_version = tn
-            .matter_version
-            .or_else(|| determine_matter_version(&tn.attributes));
-        let endpoint_parents = tn.endpoint_parents.or_else(|| {
-            let computed = compute_endpoint_parents(&tn.attributes);
-            (!computed.is_empty()).then_some(computed)
-        });
-        MatterNodeData {
-            node_id: tn.node_id,
-            date_commissioned: tn.date_commissioned,
-            last_interview: tn.last_interview,
-            interview_version: INTERVIEW_VERSION,
-            available: tn.available,
-            is_bridge,
-            attributes: tn.attributes,
-            attribute_subscriptions: Vec::new(),
-            matter_version,
-            endpoint_parents,
-        }
+    /// The `MatterNodeData` that `/ws` serves for Test Node `tn`, built and validated by
+    /// [`TestNodeData::into_matter_node_data`], which `import_test_node` applies before it stores a
+    /// node. A Test Node that breaks an invariant anyway is left out like a Commissioned Node
+    /// ([`Self::leave_node_out`], ticket 41).
+    fn served_test_node_data(
+        &self,
+        tn: TestNodeData,
+    ) -> Result<MatterNodeData, ServerCommandError> {
+        let node_id = tn.node_id;
+        tn.into_matter_node_data()
+            .map_err(|invariant| self.leave_node_out(node_id, &invariant))
     }
 
     fn require_node_id(args: &serde_json::Value) -> Result<u64, ServerCommandError> {
@@ -3280,9 +3294,11 @@ impl WebSocketControllerHandler {
         let matter_version = determine_matter_version(&attributes);
         let ep_parents = compute_endpoint_parents(&attributes);
         let endpoint_parents = (!ep_parents.is_empty()).then_some(ep_parents);
-        let interview_version = self.node_interview_version(node_id);
+        let interview_version = self.served_interview_version(node_id);
 
-        Ok(MatterNodeData {
+        // `/ws` serves only what `MatterWsClient` accepts (ticket 41). A node that breaks another
+        // invariant, which only corrupt stored data can cause, is left out of node lists and events.
+        MatterNodeData::try_new(MatterNodeData {
             node_id,
             date_commissioned,
             last_interview,
@@ -3294,6 +3310,66 @@ impl WebSocketControllerHandler {
             matter_version,
             endpoint_parents,
         })
+        .map_err(|invariant| self.leave_node_out(node_id, &invariant))
+    }
+
+    /// The `interview_version` that `/ws` serves for Commissioned Node `node_id` (ticket 41): the
+    /// recorded one ([`Self::node_interview_version`]) when `MatterNodeData` accepts it, else
+    /// `UNKNOWN_INTERVIEW_VERSION` (`0`), with one warning per node and handler that names the
+    /// recorded version. No python-matter-server release wrote a version above
+    /// `MAX_INTERVIEW_VERSION` (`7`), and the re-interview rule reads the recorded version, so the
+    /// node is still re-interviewed (`ADR-0003`).
+    fn served_interview_version(&self, node_id: u64) -> u16 {
+        let recorded = self.node_interview_version(node_id);
+        if recorded <= rs_matter_ws_client::MAX_INTERVIEW_VERSION {
+            return recorded;
+        }
+        if self.first_node_data_warning(node_id, NodeDataWarning::UnknownInterviewVersion) {
+            tracing::warn!(
+                node_id,
+                stored_interview_version = recorded,
+                "serving interview_version {} for a Commissioned Node whose stored interview_version is above {}, which no python-matter-server release wrote, until its re-interview",
+                rs_matter_ws_client::UNKNOWN_INTERVIEW_VERSION,
+                rs_matter_ws_client::MAX_INTERVIEW_VERSION,
+            );
+        }
+        rs_matter_ws_client::UNKNOWN_INTERVIEW_VERSION
+    }
+
+    /// Leave node `node_id` out of `/ws` node lists and events because its `MatterNodeData`
+    /// breaks `invariant`, which only corrupt data can cause (ticket 41): log one warning per node
+    /// and handler that names the node and the invariant, and return the error that `get_node`
+    /// answers (`SDKStackError`).
+    fn leave_node_out(&self, node_id: u64, invariant: &WsClientError) -> ServerCommandError {
+        if self.first_node_data_warning(node_id, NodeDataWarning::NodeLeftOut) {
+            tracing::warn!(
+                node_id,
+                %invariant,
+                "leaving a node out of /ws node lists and events: its MatterNodeData breaks an invariant, which only corrupt data can cause"
+            );
+        }
+        ServerCommandError::stack_error(format!("Node {node_id} cannot be served: {invariant}"))
+    }
+
+    /// Record `warning` for node `node_id` and return `true` the first time for this handler, so
+    /// that the `/ws` node builders log each warning once per node and handler, which is once per
+    /// node and process in production (ticket 41).
+    fn first_node_data_warning(&self, node_id: u64, warning: NodeDataWarning) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .node_data_warnings
+            .insert((node_id, warning))
+    }
+
+    /// Whether this handler has left node `node_id` out of `/ws`, because its `MatterNodeData`
+    /// broke an invariant (ticket 41).
+    fn node_left_out(&self, node_id: u64) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .node_data_warnings
+            .contains(&(node_id, NodeDataWarning::NodeLeftOut))
     }
 
     /// Collect all commissioned real nodes and imported Test Nodes, optionally filtered to `available == true`.
@@ -3328,7 +3404,9 @@ impl WebSocketControllerHandler {
         self.network_topology.update_controller_nodes(topo_records);
 
         for tn in self.test_nodes.get_nodes(only_available) {
-            nodes.push(Self::test_node_to_matter_node_data(tn));
+            if let Ok(nd) = self.served_test_node_data(tn) {
+                nodes.push(nd);
+            }
         }
 
         Ok(nodes)
@@ -4353,7 +4431,7 @@ impl WebSocketControllerHandler {
         let node_id = Self::require_node_id(args)?;
         let node_data = if is_test_node_id(node_id) {
             let tn = self.test_nodes.get_node(node_id)?;
-            Self::test_node_to_matter_node_data(tn)
+            self.served_test_node_data(tn)?
         } else {
             self.build_commissioned_node_data(node_id).await?
         };
@@ -4744,11 +4822,11 @@ impl WebSocketControllerHandler {
         self.network_topology
             .update_test_nodes(self.test_nodes.topology_records());
         for nid in assigned_ids {
-            if let Ok(tn) = self.test_nodes.get_node(nid) {
-                let nd = Self::test_node_to_matter_node_data(tn);
-                if let Ok(ev) = EventMessage::node_added(&nd) {
-                    self.broadcast_event(&ev);
-                }
+            if let Ok(tn) = self.test_nodes.get_node(nid)
+                && let Ok(nd) = self.served_test_node_data(tn)
+                && let Ok(ev) = EventMessage::node_added(&nd)
+            {
+                self.broadcast_event(&ev);
             }
         }
         Ok(serde_json::Value::Null)

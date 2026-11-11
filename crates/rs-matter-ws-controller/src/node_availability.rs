@@ -50,12 +50,14 @@ pub(crate) trait NodeAvailabilityHost: Send + Sync + 'static {
     fn controller(&self) -> &MatterController;
 
     /// The `node_updated` that announces `available` for `node_id`: the node's `MatterNodeData`
-    /// as it is served now, with `available` replaced.
+    /// as it is served now, with `available` replaced. `None` when `/ws` leaves the node out
+    /// because its `MatterNodeData` breaks an invariant, which the host has already logged once
+    /// per node and process (ticket 41).
     fn node_updated(
         &self,
         node_id: u64,
         available: bool,
-    ) -> impl Future<Output = Result<EventMessage, String>> + Send;
+    ) -> impl Future<Output = Result<Option<EventMessage>, String>> + Send;
 
     /// Call `deliver` with every WebSocket Session while no session can register, so that each
     /// session either receives what `deliver` gives it or registers afterwards.
@@ -290,7 +292,8 @@ impl WatchedNodes {
     /// Each session receives the node's `node_updated` with the new value. When that cannot be
     /// built (the node's stored record cannot be read), each session records the new value
     /// without a frame ([`WebSocketSession::record_node_availability`]), so no later frame carries
-    /// the old one, and a warning names the node and the error.
+    /// the old one, and a warning names the node and the error. A node that `/ws` leaves out
+    /// (ticket 41) is recorded the same way, without a warning of its own.
     async fn apply<H: NodeAvailabilityHost>(
         &self,
         host: &H,
@@ -312,10 +315,10 @@ impl WatchedNodes {
                 _ => return,
             }
             host.for_each_session(&mut |session| match &announcement {
-                Ok(node_updated) => {
+                Ok(Some(node_updated)) => {
                     session.deliver_availability_announcement(node_updated).ok();
                 }
-                Err(_) => {
+                Ok(None) | Err(_) => {
                     session.record_node_availability(node_id, next).ok();
                 }
             });

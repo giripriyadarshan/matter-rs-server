@@ -1066,3 +1066,53 @@ async fn matter_ws_client_over_tcp_rfc6455_websocket_stream() {
 
     server_task.await.unwrap();
 }
+
+/// `MatterNodeData` accepts every `interview_version` that `/ws` serves, 0 to 7, and no other
+/// (ticket 41). python-matter-server wrote 1 to 7 (`SCHEMA_VERSION` 1 at 1.0.0 up to 7 at 5.4.0
+/// and 5.4.1, then `DATA_MODEL_SCHEMA_VERSION = 6` from 5.5.0 on), and it serves 0 for a stored
+/// node entry that it cannot load (`matter_server/server/device_controller.py#L201-L217` at
+/// `home-assistant-libs/python-matter-server@8dd49d5`).
+#[test]
+fn matter_node_data_accepts_interview_versions_0_to_7() {
+    let node_json = |interview_version: u16| {
+        serde_json::json!({
+            "node_id": 5,
+            "date_commissioned": "2024-03-10T12:00:00.000000",
+            "last_interview": "2024-03-10T12:00:00.000000",
+            "interview_version": interview_version,
+            "available": false,
+            "is_bridge": false,
+            "attributes": {"0/40/1": "Open Home Foundation"},
+            "attribute_subscriptions": []
+        })
+        .to_string()
+    };
+
+    for version in 0..=7_u16 {
+        let node: MatterNodeData = serde_json::from_str(&node_json(version))
+            .unwrap_or_else(|e| panic!("interview_version {version} must deserialize: {e}"));
+        assert_eq!(node.interview_version, version);
+
+        let mut candidate = sample_node_data(5);
+        candidate.interview_version = version;
+        if let Err(e) = MatterNodeData::try_new(candidate) {
+            panic!("try_new must accept interview_version {version}: {e}");
+        }
+    }
+
+    for version in [8_u16, u16::MAX] {
+        let named = format!("interview_version {version} ");
+        let err = serde_json::from_str::<MatterNodeData>(&node_json(version))
+            .expect_err("an interview_version above 7 must not deserialize");
+        assert!(err.to_string().contains(&named), "{err}");
+
+        let mut candidate = sample_node_data(5);
+        candidate.interview_version = version;
+        match MatterNodeData::try_new(candidate) {
+            Err(WsClientError::InvalidNodeData(details)) => {
+                assert!(details.contains(&named), "{details}");
+            }
+            other => panic!("try_new must reject interview_version {version}: {other:?}"),
+        }
+    }
+}

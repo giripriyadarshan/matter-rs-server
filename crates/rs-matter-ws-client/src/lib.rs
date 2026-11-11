@@ -29,8 +29,19 @@ pub const MIN_SUPPORTED_SCHEMA_VERSION: u16 = 11;
 /// Default TCP port for the Matter Server HTTP and WebSocket listener.
 pub const DEFAULT_MATTER_SERVER_PORT: u16 = 5580;
 
-/// Current node interview schema version recorded on `MatterNodeData`.
+/// Node interview schema version that `/ws` serves on `MatterNodeData` after an interview
+/// (python-matter-server's `DATA_MODEL_SCHEMA_VERSION`).
 pub const INTERVIEW_VERSION: u16 = 6;
+
+/// Highest `interview_version` that `MatterNodeData` accepts: `7`, the highest version that
+/// python-matter-server wrote (5.4.0 and 5.4.1). A Commissioned Node migrated from the Legacy
+/// Data Store is served its stored version, `0` to `7`, until its re-interview.
+pub const MAX_INTERVIEW_VERSION: u16 = 7;
+
+/// `interview_version` of a node whose interview version is unknown: `0`, which
+/// python-matter-server serves for a stored node entry that it cannot load, until its
+/// re-interview. The Matter Server serves it for a stored version above [`MAX_INTERVIEW_VERSION`].
+pub const UNKNOWN_INTERVIEW_VERSION: u16 = 0;
 
 /// Starting Node ID for synthetic Test Nodes imported via `import_test_node`.
 pub const TEST_NODE_START: u64 = 0xffff_fffe_0000_0000;
@@ -1952,7 +1963,8 @@ pub struct MatterNodeData {
     pub date_commissioned: String,
     /// Timestamp when the node was last interviewed (`"YYYY-MM-DDTHH:MM:SS.mmm000"`).
     pub last_interview: String,
-    /// Interview schema version (`INTERVIEW_VERSION = 6`).
+    /// Interview schema version, `0..=MAX_INTERVIEW_VERSION`: [`INTERVIEW_VERSION`] after an
+    /// interview, or a migrated node's stored version until its re-interview.
     pub interview_version: u16,
     /// Whether the node is currently reachable and subscribed.
     pub available: bool,
@@ -1975,8 +1987,9 @@ impl MatterNodeData {
         Ok(candidate)
     }
 
-    /// Validates `MatterNodeData` invariants: `node_id != 0`, `interview_version == 6`,
-    /// non-empty dates, and every key in `attributes` is a valid concrete `AttributePath`.
+    /// Validates `MatterNodeData` invariants: `node_id != 0`,
+    /// `interview_version <= MAX_INTERVIEW_VERSION`, non-empty dates, and every key in
+    /// `attributes` is a valid concrete `AttributePath`.
     pub fn validate(&self) -> Result<(), WsClientError> {
         if self.node_id == 0 {
             return Err(WsClientError::InvalidNodeData(
@@ -1993,10 +2006,10 @@ impl MatterNodeData {
                 "last_interview must not be empty".to_string(),
             ));
         }
-        if self.interview_version != INTERVIEW_VERSION {
+        if self.interview_version > MAX_INTERVIEW_VERSION {
             return Err(WsClientError::InvalidNodeData(format!(
-                "interview_version {} must equal {}",
-                self.interview_version, INTERVIEW_VERSION
+                "interview_version {} must be at most {}",
+                self.interview_version, MAX_INTERVIEW_VERSION
             )));
         }
         for key in self.attributes.keys() {
