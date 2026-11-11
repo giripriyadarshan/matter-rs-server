@@ -1218,23 +1218,19 @@ fn schedule_1_wiki_lint_and_link_check() {
 
     let mut indexed_pages = BTreeSet::new();
     for line in index_content.lines() {
+        let Some(entry) = parse_wiki_index_entry(line) else {
+            continue;
+        };
         let trimmed = line.trim();
-        if trimmed.starts_with("- [") {
-            let Some((_, after_open)) = trimmed.split_once("](") else {
-                panic!("malformed link in index.md: {trimmed}");
-            };
-            let Some((link_target, summary)) = after_open.split_once(") - ") else {
-                panic!("index.md entry missing `) - ` summary separator: {trimmed}");
-            };
-            assert!(
-                !summary.trim().is_empty(),
-                "index.md entry has empty summary: {trimmed}"
-            );
-            assert!(
-                indexed_pages.insert(link_target.to_string()),
-                "duplicate wiki link in index.md: {link_target}"
-            );
-        }
+        let (link_target, summary) = entry.unwrap_or_else(|problem| panic!("{problem}: {trimmed}"));
+        assert!(
+            !summary.trim().is_empty(),
+            "index.md entry has empty summary: {trimmed}"
+        );
+        assert!(
+            indexed_pages.insert(link_target.to_string()),
+            "duplicate wiki link in index.md: {link_target}"
+        );
     }
 
     for indexed_page in &indexed_pages {
@@ -1245,15 +1241,7 @@ fn schedule_1_wiki_lint_and_link_check() {
         );
     }
 
-    let mut wiki_files = Vec::new();
-    for entry in fs::read_dir(&wiki_dir).expect("read wiki dir") {
-        let entry = entry.expect("wiki entry");
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("md") {
-            wiki_files.push(path);
-        }
-    }
-    wiki_files.sort();
+    let wiki_files = wiki_markdown_files(&wiki_dir);
 
     let mut verified_commits = BTreeSet::new();
 
@@ -1318,21 +1306,14 @@ fn schedule_1_wiki_lint_and_link_check() {
                 );
             }
 
-            let mut cited_commits_on_line = 0usize;
-            let mut rest = trimmed;
-            while let Some(pos) = rest.find("matter-rs-server@") {
-                let after = &rest[pos + "matter-rs-server@".len()..];
-                let sha: String = after
-                    .chars()
-                    .take_while(|c| c.is_ascii_hexdigit())
-                    .collect();
+            let commits_on_line = cited_commits(trimmed);
+            for &sha in &commits_on_line {
                 assert!(
                     sha.len() >= 7,
                     "{file_name}:{}: invalid commit sha after matter-rs-server@",
                     line_idx + 1
                 );
-                cited_commits_on_line += 1;
-                if !verified_commits.contains(&sha) {
+                if !verified_commits.contains(sha) {
                     let status = Command::new("git")
                         .arg("-C")
                         .arg(&root)
@@ -1346,17 +1327,1631 @@ fn schedule_1_wiki_lint_and_link_check() {
                         "{file_name}:{}: git commit `matter-rs-server@{sha}` does not exist in repo",
                         line_idx + 1
                     );
-                    verified_commits.insert(sha);
+                    verified_commits.insert(sha.to_string());
                 }
-                rest = after;
             }
             assert!(
-                cited_commits_on_line > 0,
+                !commits_on_line.is_empty(),
                 "{file_name}:{}: narrative line missing `matter-rs-server@<sha>` commit citation: {trimmed}",
                 line_idx + 1
             );
         }
     }
+}
+
+// ============================================================================
+// Wiki page byte budget and verbatim splits (ticket 46)
+// ============================================================================
+
+const WIKI_DIR: &str = ".scratch/wiki";
+const WIKI_INDEX: &str = "index.md";
+const WIKI_SCHEDULES: &str = "schedules.md";
+const WIKI_INGEST_LOG: &str = "ingest-log.md";
+const WIKI_PAGE_BUDGET_BYTES: usize = 20_000;
+const WIKI_SPLIT_AIM_BYTES: usize = 16_000;
+/// The most characters that the `index.md` entry of a page nested under its hub may take.
+const WIKI_NESTED_ENTRY_MAX_CHARS: usize = 200;
+const WIKI_SPLIT_TICKET: &str =
+    ".scratch/matter-rs-server/issues/46-wiki-page-byte-budget-and-verbatim-splits.md";
+/// What the provenance line of a page that a split creates, the first line after its title, says.
+const WIKI_SPLIT_PROVENANCE: &str = "moved verbatim from";
+/// The move claim of provenance lines and stubs, which a page holding only new entries never makes.
+const WIKI_MOVE_CLAIM: &str = "moved verbatim";
+
+/// The `.md` files directly in the wiki directory `wiki_dir`, sorted. The Schedule 1 wiki lint and
+/// the ticket 46 checks read the same list.
+fn wiki_markdown_files(wiki_dir: &Path) -> Vec<PathBuf> {
+    let mut wiki_files = Vec::new();
+    for entry in fs::read_dir(wiki_dir).expect("read wiki dir") {
+        let entry = entry.expect("wiki entry");
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("md") {
+            wiki_files.push(path);
+        }
+    }
+    wiki_files.sort();
+    wiki_files
+}
+
+/// The link target and summary of the `index.md` entry `- [<title>](<target>) - <summary>` on
+/// `line`, at any indentation: `None` when `line` is no entry, and an error that names what is
+/// malformed otherwise. The Schedule 1 wiki lint and the ticket 46 checks parse entries alike.
+fn parse_wiki_index_entry(line: &str) -> Option<Result<(&str, &str), &'static str>> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with("- [") {
+        return None;
+    }
+    let Some((_, after_open)) = trimmed.split_once("](") else {
+        return Some(Err("malformed link in index.md"));
+    };
+    Some(
+        after_open
+            .split_once(") - ")
+            .ok_or("index.md entry missing `) - ` summary separator"),
+    )
+}
+
+/// The hexadecimal run after each `matter-rs-server@` on `line`, in order and however short. The
+/// Schedule 1 wiki lint and the ticket 46 checks read commit citations alike.
+fn cited_commits(line: &str) -> Vec<&str> {
+    line.match_indices("matter-rs-server@")
+        .map(|(position, marker)| {
+            let after = &line[position + marker.len()..];
+            let length = after.bytes().take_while(u8::is_ascii_hexdigit).count();
+            &after[..length]
+        })
+        .collect()
+}
+
+/// The `.md` files directly in `wiki_dir`, as `(file name, text)` pairs sorted by name.
+fn wiki_pages(wiki_dir: &Path) -> Vec<(String, String)> {
+    wiki_markdown_files(wiki_dir)
+        .into_iter()
+        .map(|path| {
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("UTF-8 wiki file name")
+                .to_string();
+            let text = fs::read_to_string(&path)
+                .unwrap_or_else(|err| panic!("read `{}`: {err}", path.display()));
+            (name, text)
+        })
+        .collect()
+}
+
+/// The first non-blank line after the title of the page `text`: the provenance line of a page
+/// that a split creates, or the dated introduction of a page that holds new entries.
+fn wiki_provenance_line(text: &str) -> &str {
+    text.lines()
+        .skip(1)
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("")
+}
+
+/// The path part of each Markdown link target on `line`.
+fn wiki_link_paths(line: &str) -> Vec<&str> {
+    extract_markdown_link_targets(line)
+        .into_iter()
+        .map(|target| target.split('#').next().unwrap_or(target))
+        .collect()
+}
+
+/// The page that the page `text` was split from, its hub: the first link of its provenance line,
+/// if that line says that it moved verbatim from a page.
+fn wiki_split_hub(text: &str) -> Option<&str> {
+    let provenance = wiki_provenance_line(text);
+    if !provenance.contains(WIKI_SPLIT_PROVENANCE) {
+        return None;
+    }
+    wiki_link_paths(provenance).into_iter().next()
+}
+
+/// `text` without its last `count` bytes, and those bytes, when that splits it on a character
+/// boundary.
+fn split_tail(text: &str, count: usize) -> Option<(&str, &str)> {
+    let at = text.len().checked_sub(count)?;
+    text.is_char_boundary(at).then(|| text.split_at(at))
+}
+
+fn is_valid_iso_month(candidate: &str) -> bool {
+    let bytes = candidate.as_bytes();
+    bytes.len() == 7
+        && bytes[4] == b'-'
+        && bytes[..4].iter().all(u8::is_ascii_digit)
+        && parse_decimal(&candidate[5..]).is_some_and(|month| (1..=12).contains(&month))
+}
+
+/// What the file name of a wiki page says about the page, parsed once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WikiPageName<'a> {
+    /// `index.md`.
+    Index,
+    /// `<stem>-<YYYY-MM-DD>.md` or `<stem>-<YYYY-MM-DD>-<part>.md`: a date page, or a page named by
+    /// date such as `audit-2026-11-09.md`.
+    Dated {
+        stem: &'a str,
+        date: &'a str,
+        part: Option<usize>,
+    },
+    /// `<stem>-<YYYY-MM>.md` or `<stem>-<YYYY-MM>-<part>.md`: a month page.
+    Monthly {
+        stem: &'a str,
+        month: &'a str,
+        part: Option<usize>,
+    },
+    /// `schedule-<N>-<slug>.md` or `schedule-<N>-<slug>-<part>.md`: a schedule page.
+    Schedule {
+        number: usize,
+        slug: &'a str,
+        part: Option<usize>,
+    },
+    /// Any other page.
+    Other,
+}
+
+impl<'a> WikiPageName<'a> {
+    /// Parses `file_name`. A date wins over a month and a part, so `x-2026-11-12.md` is dated
+    /// 2026-11-12, never part 12 of 2026-11.
+    fn parse(file_name: &'a str) -> Self {
+        if file_name == WIKI_INDEX {
+            return Self::Index;
+        }
+        let Some(stem) = file_name.strip_suffix(".md") else {
+            return Self::Other;
+        };
+        if let Some(schedule) = Self::parse_schedule(stem) {
+            return schedule;
+        }
+        if let Some(dated) = Self::parse_dated(stem, None) {
+            return dated;
+        }
+        stem.rsplit_once('-')
+            .and_then(|(rest, part)| Self::parse_dated(rest, Some(parse_decimal(part)?)))
+            .unwrap_or(Self::Other)
+    }
+
+    /// `stem` as `<stem>-<YYYY-MM-DD>` or `<stem>-<YYYY-MM>`, of part `part`.
+    fn parse_dated(stem: &'a str, part: Option<usize>) -> Option<Self> {
+        let split = |width: usize| {
+            let (head, tail) = split_tail(stem, width)?;
+            let head = head.strip_suffix('-').filter(|head| !head.is_empty())?;
+            Some((head, tail))
+        };
+        if let Some((stem, date)) = split(10)
+            && is_valid_iso_date(date)
+        {
+            return Some(Self::Dated { stem, date, part });
+        }
+        let (stem, month) = split(7)?;
+        is_valid_iso_month(month).then_some(Self::Monthly { stem, month, part })
+    }
+
+    /// `stem` as `schedule-<N>-<slug>` or `schedule-<N>-<slug>-<part>`.
+    fn parse_schedule(stem: &'a str) -> Option<Self> {
+        let (number, slug) = stem.strip_prefix("schedule-")?.split_once('-')?;
+        let number = parse_decimal(number)?;
+        let (slug, part) = match slug.rsplit_once('-') {
+            Some((head, tail)) if parse_decimal(tail).is_some() => (head, parse_decimal(tail)),
+            _ => (slug, None),
+        };
+        (!slug.is_empty()).then_some(Self::Schedule { number, slug, part })
+    }
+
+    /// The page that a page of this name hangs from: `<stem>.md` for a page named by a date or a
+    /// month, and `schedules.md` for a schedule page.
+    fn hub(self) -> Option<String> {
+        match self {
+            Self::Dated { stem, .. } | Self::Monthly { stem, .. } => Some(format!("{stem}.md")),
+            Self::Schedule { .. } => Some(WIKI_SCHEDULES.to_string()),
+            Self::Index | Self::Other => None,
+        }
+    }
+
+    /// The ending, `(<date>)` or `(<date>, Part <N>)`, that the title of a page named by a date or
+    /// a month must carry.
+    fn title_ending(self) -> Option<String> {
+        let (period, part) = match self {
+            Self::Dated { date, part, .. } => (date, part),
+            Self::Monthly { month, part, .. } => (month, part),
+            Self::Schedule { .. } | Self::Index | Self::Other => return None,
+        };
+        Some(part.map_or_else(
+            || format!("({period})"),
+            |part| format!("({period}, Part {part})"),
+        ))
+    }
+
+    /// The series of pages that this name belongs to, `<stem>-<date or month>` or
+    /// `schedule-<N>-<slug>`, and its part in it, where an unsuffixed page is part 1.
+    fn series(self) -> Option<(String, usize)> {
+        match self {
+            Self::Dated { stem, date, part } => Some((format!("{stem}-{date}"), part.unwrap_or(1))),
+            Self::Monthly { stem, month, part } => {
+                Some((format!("{stem}-{month}"), part.unwrap_or(1)))
+            }
+            Self::Schedule { number, slug, part } => {
+                Some((format!("schedule-{number}-{slug}"), part.unwrap_or(1)))
+            }
+            Self::Index | Self::Other => None,
+        }
+    }
+
+    /// The page that continues this page once it is full: the part after the highest part of its
+    /// series among `names`, so that no page is ever renamed.
+    fn next_part(self, names: &[WikiPageName<'_>]) -> Option<String> {
+        let (series, _) = self.series()?;
+        let highest = names
+            .iter()
+            .filter_map(|name| name.series())
+            .filter(|(other, _)| *other == series)
+            .map(|(_, part)| part)
+            .max()
+            .unwrap_or(1);
+        Some(format!("{series}-{}.md", highest + 1))
+    }
+}
+
+/// The hub that the page `name` with text `text` hangs from, among the pages `existing`: the page
+/// its provenance line says it moved verbatim from, or else the existing page that its name
+/// extends, as for a page that holds only new entries.
+fn wiki_page_hub(name: &str, text: &str, existing: &BTreeSet<&str>) -> Option<String> {
+    wiki_split_hub(text).map(str::to_string).or_else(|| {
+        WikiPageName::parse(name)
+            .hub()
+            .filter(|hub| hub != name && existing.contains(hub.as_str()))
+    })
+}
+
+/// One violation for each page of `pages` (the file name and text of each `.md` file directly in
+/// `.scratch/wiki/`) that holds more than `WIKI_PAGE_BUDGET_BYTES` bytes, naming the file, its
+/// size, the excess, and the fix that ticket 46 sets for its kind: a page that hangs from a hub
+/// continues on its next part, which the message names; `index.md` keeps each entry to one line;
+/// and any other page, a hub, moves its sections whole to pages named by date (by schedule for
+/// `schedules.md`, by month for the `WaveIngest Log` of `ingest-log.md`, and to its dated peers
+/// for a page named by date), leaving a dated stub under each heading.
+fn wiki_page_budget_violations(pages: &[(String, String)]) -> Vec<String> {
+    let names: Vec<WikiPageName<'_>> = pages
+        .iter()
+        .map(|(name, _)| WikiPageName::parse(name))
+        .collect();
+    let existing: BTreeSet<&str> = pages.iter().map(|(name, _)| name.as_str()).collect();
+    let mut violations = Vec::new();
+    for ((name, text), parsed) in pages.iter().zip(&names) {
+        let size = text.len();
+        if size <= WIKI_PAGE_BUDGET_BYTES {
+            continue;
+        }
+        let fix = if *parsed == WikiPageName::Index {
+            "keep each page's entry to one line, with dated history in `ingest-log.md`".to_string()
+        } else if let Some(hub) = wiki_page_hub(name, text, &existing) {
+            let next = parsed
+                .next_part(&names)
+                .map_or_else(|| "its next part".to_string(), |next| format!("`{next}`"));
+            format!("continue this page on {next}, nested under `{hub}` in `index.md`")
+        } else {
+            let stem = name.strip_suffix(".md").unwrap_or(name);
+            let moves = if name == WIKI_SCHEDULES {
+                "move each schedule whole to its page, `schedule-<N>-<slug>.md`, with a dated stub \
+                 that names its cadence under its heading"
+                    .to_string()
+            } else if name == WIKI_INGEST_LOG {
+                "move its `WaveIngest Log` entries to month pages, `ingest-log-<YYYY-MM>.md`, with \
+                 a dated stub under the heading"
+                    .to_string()
+            } else if let WikiPageName::Dated {
+                stem, part: None, ..
+            } = *parsed
+            {
+                format!(
+                    "keep its own-date sections that fit and move the others whole to \
+                     `{stem}-<YYYY-MM-DD>.md` by section date, with a dated stub under each \
+                     heading"
+                )
+            } else {
+                format!(
+                    "move its `## ` sections whole to `{stem}-<YYYY-MM-DD>.md` by section date, \
+                     with a dated stub under each heading"
+                )
+            };
+            format!(
+                "{moves}; pages over {WIKI_SPLIT_AIM_BYTES} bytes continue on parts `-1`, `-2`, \
+                 and on, and each new page nests under `{name}` in `index.md`"
+            )
+        };
+        violations.push(format!(
+            "{name}: {size} bytes, {} over the {WIKI_PAGE_BUDGET_BYTES}-byte budget; {fix}",
+            size - WIKI_PAGE_BUDGET_BYTES
+        ));
+    }
+    violations
+}
+
+#[test]
+fn schedule_1_wiki_pages_fit_the_byte_budget() {
+    let pages = wiki_pages(&repo_root().join(WIKI_DIR));
+    assert!(
+        pages.iter().any(|(name, _)| name == WIKI_INDEX),
+        "{WIKI_DIR}/{WIKI_INDEX} must exist"
+    );
+    let violations = wiki_page_budget_violations(&pages);
+    assert!(
+        violations.is_empty(),
+        "Schedule 1 wiki page budget: each `.md` file directly in `{WIKI_DIR}/` must hold at most \
+         {WIKI_PAGE_BUDGET_BYTES} bytes, so that an agent's file viewer shows it whole, and split \
+         pages aim at {WIKI_SPLIT_AIM_BYTES}. Split history verbatim as {WIKI_SPLIT_TICKET} \
+         describes, then prove it with `schedule_1_wiki_split_is_verbatim` before committing:\n{}",
+        violations.join("\n")
+    );
+}
+
+/// The name that the schedule heading `## <N>. Schedule <N>: <name>` of `schedules_md` gives
+/// schedule `number`.
+fn wiki_schedule_heading_name(schedules_md: &str, number: usize) -> Option<&str> {
+    schedules_md
+        .lines()
+        .filter_map(|line| line.strip_prefix("## "))
+        .filter_map(parse_schedule_heading)
+        .find(|(section, schedule, _)| *section == number && *schedule == number)
+        .map(|(_, _, name)| name)
+}
+
+/// Checks how the pages of `pages` (the file name and text of each `.md` file directly in
+/// `.scratch/wiki/`) hang from their hubs, as ticket 46 sets. A page that a split creates says on
+/// its provenance line, the first line after its title, that it moved verbatim from a page, its
+/// hub, which must exist and link it. A page that holds only new entries, such as a new month or
+/// part, hangs from the hub that its name extends: its dated introduction links that hub and
+/// claims no move. A page named after another page's stem and a date or a month, and a schedule
+/// page, hang from that page and from `schedules.md`. Each hanging page's entry in `index.md` nests
+/// under its hub's entry within `WIKI_NESTED_ENTRY_MAX_CHARS` characters; the title of a page named
+/// by a date or a month ends with `(<date>)` or `(<date>, Part <N>)`; and a schedule page's title
+/// names the schedule as its heading in `schedules.md` does. Returns one violation per finding,
+/// naming the file and the fix.
+fn wiki_split_page_violations(pages: &[(String, String)]) -> Vec<String> {
+    let by_name: BTreeMap<&str, &str> = pages
+        .iter()
+        .map(|(name, text)| (name.as_str(), text.as_str()))
+        .collect();
+    let Some(index) = by_name.get(WIKI_INDEX) else {
+        return vec![format!(
+            "{WIKI_INDEX}: missing, so no split page can be nested under its hub"
+        )];
+    };
+    let mut violations = Vec::new();
+
+    // Each page listed in `index.md`, with the top-level entry it is nested under, if any.
+    let mut listed: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+    let mut parent = None;
+    for (position, line) in index.lines().enumerate() {
+        let Some(Ok((target, _))) = parse_wiki_index_entry(line) else {
+            continue;
+        };
+        let target = target.split('#').next().unwrap_or(target);
+        if line.starts_with("- [") {
+            parent = Some(target);
+            listed.insert(target, None);
+            continue;
+        }
+        listed.insert(target, parent);
+        let chars = line.chars().count();
+        if chars > WIKI_NESTED_ENTRY_MAX_CHARS {
+            violations.push(format!(
+                "{WIKI_INDEX}:{}: the entry of `{target}`, nested under its hub, takes {chars} \
+                 characters; keep it within {WIKI_NESTED_ENTRY_MAX_CHARS} with a shorter link \
+                 title or summary",
+                position + 1
+            ));
+        }
+    }
+
+    for (name, text) in pages {
+        let name = name.as_str();
+        let parsed = WikiPageName::parse(name);
+        if parsed == WikiPageName::Index {
+            continue;
+        }
+        let title = text.lines().next().unwrap_or("");
+        let introduction = wiki_provenance_line(text);
+        let split_hub = wiki_split_hub(text);
+        let named_hub = parsed
+            .hub()
+            .filter(|hub| hub != name && by_name.contains_key(hub.as_str()));
+
+        let hub = match (split_hub, named_hub.as_deref()) {
+            (Some(split), Some(named)) if split != named => {
+                violations.push(format!(
+                    "{name}: named as a page of `{named}`, but its first line after the title \
+                     says that it {WIKI_SPLIT_PROVENANCE} `{split}`"
+                ));
+                Some(split)
+            }
+            (Some(split), _) => Some(split),
+            (None, Some(named)) => {
+                if introduction.contains(WIKI_MOVE_CLAIM) {
+                    violations.push(format!(
+                        "{name}: its first line after the title claims a move but does not say \
+                         that it {WIKI_SPLIT_PROVENANCE} `{named}`; a page that holds only new \
+                         entries claims no move"
+                    ));
+                } else if !wiki_link_paths(introduction).contains(&named) {
+                    violations.push(format!(
+                        "{name}: named as a page of `{named}`, but its first line after the title \
+                         neither says that it {WIKI_SPLIT_PROVENANCE} `{named}` nor links \
+                         `{named}` as the hub that it continues"
+                    ));
+                }
+                Some(named)
+            }
+            (None, None) => None,
+        };
+
+        if let Some(ending) = parsed.title_ending()
+            && !title.ends_with(&ending)
+        {
+            violations.push(format!(
+                "{name}: title `{title}` must end with `{ending}`, as the page's name does"
+            ));
+        }
+        if let WikiPageName::Schedule { number, part, .. } = parsed {
+            let heading_name = by_name
+                .get(WIKI_SCHEDULES)
+                .and_then(|schedules_md| wiki_schedule_heading_name(schedules_md, number));
+            match heading_name {
+                Some(heading_name) => {
+                    let expected = part.map_or_else(
+                        || format!("# Schedule {number}: {heading_name}"),
+                        |part| format!("# Schedule {number}: {heading_name} (Part {part})"),
+                    );
+                    if title != expected {
+                        violations.push(format!(
+                            "{name}: title `{title}` must read `{expected}`, as the heading of \
+                             Schedule {number} in `{WIKI_SCHEDULES}` names it"
+                        ));
+                    }
+                }
+                None => violations.push(format!(
+                    "{name}: `{WIKI_SCHEDULES}` has no heading `## {number}. Schedule {number}: \
+                     <name>` for this schedule page"
+                )),
+            }
+        }
+
+        let Some(hub) = hub else {
+            continue;
+        };
+        if split_hub.is_some() {
+            match by_name.get(hub) {
+                None => violations.push(format!(
+                    "{name}: its provenance line names `{hub}`, which is no page in `{WIKI_DIR}/`"
+                )),
+                Some(hub_text) => {
+                    if !hub_text
+                        .lines()
+                        .any(|line| wiki_link_paths(line).contains(&name))
+                    {
+                        violations.push(format!(
+                            "{name}: `{hub}` does not link it; leave a dated stub that links it \
+                             under the heading of each section that moved here"
+                        ));
+                    }
+                }
+            }
+        }
+        match listed.get(name) {
+            None => violations.push(format!(
+                "{name}: `{WIKI_INDEX}` does not list it; nest its entry under the entry of `{hub}`"
+            )),
+            Some(None) => violations.push(format!(
+                "{name}: `{WIKI_INDEX}` lists it at the top level; nest its entry under the entry \
+                 of `{hub}`"
+            )),
+            Some(Some(parent)) if *parent != hub => violations.push(format!(
+                "{name}: `{WIKI_INDEX}` nests it under `{parent}`; nest it under the entry of \
+                 `{hub}`"
+            )),
+            Some(Some(_)) => {}
+        }
+    }
+    violations
+}
+
+#[test]
+fn schedule_1_wiki_split_pages_hang_from_their_hubs() {
+    let violations = wiki_split_page_violations(&wiki_pages(&repo_root().join(WIKI_DIR)));
+    assert!(
+        violations.is_empty(),
+        "Schedule 1 wiki split pages: a page that a split creates says on the first line after its \
+         title that it moved verbatim from its hub, which links it; a page that holds only new \
+         entries links there the hub it continues and claims no move; each nests under its hub's \
+         entry in `{WIKI_INDEX}` within {WIKI_NESTED_ENTRY_MAX_CHARS} characters and carries the \
+         title its name gives, as {WIKI_SPLIT_TICKET} describes. Fix each:\n{}",
+        violations.join("\n")
+    );
+}
+
+/// `line` trimmed and cut to 80 characters, for a violation message.
+fn wiki_excerpt(line: &str) -> String {
+    let line = line.trim();
+    if line.chars().count() <= 80 {
+        return line.to_string();
+    }
+    let cut: String = line.chars().take(80).collect();
+    format!("{cut}...")
+}
+
+/// Checks that the wiki pages `after` (the working tree) split the wiki pages `before` (a base
+/// commit) verbatim, as ticket 46 sets and as upstream proved its own split: inlining each new
+/// split page at its new stubs on its hub (its lines under the heading copy that matches the
+/// stub's section, or, on a schedule or month page, which copies no heading, all its lines after
+/// its provenance line) rebuilds the base hub's non-blank lines exactly and in order; every line of
+/// a new split page is its title, its provenance line, a heading copy, or an inlined line; the
+/// provenance line cites `matter-rs-server@<commit>` for a commit at which `hub_at(commit, hub)`
+/// reads the hub as the base does; no page is deleted; no other page changes; and `index.md` loses
+/// or changes no line. With `hubs`, only those hubs and their split pages are checked, apart from
+/// deletions. Returns one violation per finding, naming the file and the fix.
+fn wiki_split_violations(
+    before: &BTreeMap<String, String>,
+    after: &BTreeMap<String, String>,
+    hubs: Option<&BTreeSet<String>>,
+    hub_at: &dyn Fn(&str, &str) -> Option<String>,
+) -> Vec<String> {
+    let in_scope = |hub: &str| hubs.is_none_or(|hubs| hubs.contains(hub));
+    let non_blank = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let mut violations = Vec::new();
+
+    for name in before.keys() {
+        if !after.contains_key(name) {
+            violations.push(format!(
+                "{name}: deleted; a split keeps every page and replaces moved sections with stubs"
+            ));
+        }
+    }
+
+    let mut split_pages: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (name, text) in after {
+        if before.contains_key(name) {
+            continue;
+        }
+        match wiki_split_hub(text) {
+            Some(hub) if before.contains_key(hub) => {
+                split_pages.entry(hub).or_default().push(name);
+            }
+            Some(hub) if in_scope(hub) => violations.push(format!(
+                "{name}: split from `{hub}`, which the base does not have"
+            )),
+            Some(_) => {}
+            None if hubs.is_none() => violations.push(format!(
+                "{name}: a new page that no hub was split into, such as a page of new entries; \
+                 commit it apart from the split"
+            )),
+            None => {}
+        }
+    }
+
+    for (name, old) in before {
+        let Some(new) = after.get(name) else {
+            continue;
+        };
+        if old != new
+            && name != WIKI_INDEX
+            && !split_pages.contains_key(name.as_str())
+            && in_scope(name)
+        {
+            violations.push(format!(
+                "{name}: changed although no page was split from it; commit other wiki edits apart \
+                 from the split"
+            ));
+        }
+    }
+
+    for (&hub, pages) in &split_pages {
+        if !in_scope(hub) {
+            continue;
+        }
+        let old_lines: BTreeSet<&str> = before[hub].lines().collect();
+        let mut consumed: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
+        let mut rebuilt: Vec<String> = Vec::new();
+        let mut heading: Option<&str> = None;
+        for line in after[hub].lines() {
+            if line.starts_with("## ") {
+                heading = Some(line);
+            }
+            let linked: Vec<&str> = wiki_link_paths(line)
+                .into_iter()
+                .filter(|path| pages.contains(path))
+                .collect();
+            if let Some(heading) = heading
+                && !linked.is_empty()
+                && !old_lines.contains(line)
+            {
+                for page in linked {
+                    let page_lines: Vec<&str> = after[page].lines().collect();
+                    let used = consumed.entry(page).or_default();
+                    used.insert(0);
+                    let provenance = page_lines
+                        .iter()
+                        .skip(1)
+                        .position(|line| !line.trim().is_empty())
+                        .map_or(0, |position| position + 1);
+                    used.insert(provenance);
+                    let mut starts: Vec<usize> = page_lines
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, line)| **line == heading)
+                        .map(|(position, _)| position)
+                        .collect();
+                    if starts.is_empty() {
+                        // Only schedule and month pages hold a section without a heading copy.
+                        if matches!(WikiPageName::parse(page), WikiPageName::Dated { .. }) {
+                            violations.push(format!(
+                                "{page}: holds lines of the section `{heading}` of `{hub}` without \
+                                 a copy of its heading; a date page copies the heading above each \
+                                 section's lines"
+                            ));
+                        }
+                        starts.push(provenance);
+                    }
+                    for start in starts {
+                        used.insert(start);
+                        for (position, line) in page_lines.iter().enumerate().skip(start + 1) {
+                            if line.starts_with("## ") {
+                                break;
+                            }
+                            if !line.trim().is_empty() {
+                                rebuilt.push((*line).to_string());
+                                used.insert(position);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if !line.trim().is_empty() {
+                rebuilt.push(line.to_string());
+            }
+        }
+
+        let expected = non_blank(&before[hub]);
+        if rebuilt != expected {
+            let position = expected
+                .iter()
+                .zip(&rebuilt)
+                .position(|(expected, rebuilt)| expected != rebuilt)
+                .unwrap_or(expected.len().min(rebuilt.len()));
+            let show = |lines: &[String]| {
+                lines
+                    .get(position)
+                    .map_or_else(|| "(end of page)".to_string(), |line| wiki_excerpt(line))
+            };
+            violations.push(format!(
+                "{hub}: inlining its split pages at their stubs gives `{}` where the base has `{}` \
+                 (non-blank line {}); move lines verbatim and in order, each under its section's \
+                 heading copy",
+                show(&rebuilt),
+                show(&expected),
+                position + 1
+            ));
+        }
+
+        for &page in pages {
+            let page_lines: Vec<&str> = after[page].lines().collect();
+            let used = consumed.get(page);
+            let unused: Vec<usize> = page_lines
+                .iter()
+                .enumerate()
+                .filter(|(position, line)| {
+                    !line.trim().is_empty() && used.is_none_or(|used| !used.contains(position))
+                })
+                .map(|(position, _)| position)
+                .collect();
+            if let Some(&first) = unused.first() {
+                violations.push(format!(
+                    "{page}:{}: {} lines that no stub on `{hub}` inlines, from `{}`; a split page \
+                     holds only its title, provenance line, heading copies, and moved lines",
+                    first + 1,
+                    unused.len(),
+                    wiki_excerpt(page_lines[first])
+                ));
+            }
+            let cites_base = cited_commits(wiki_provenance_line(&after[page]))
+                .into_iter()
+                .filter(|commit| commit.len() >= 7)
+                .any(|commit| hub_at(commit, hub).as_deref() == Some(before[hub].as_str()));
+            if !cites_base {
+                violations.push(format!(
+                    "{page}: its provenance line must cite `matter-rs-server@<commit>` for the \
+                     commit the split was made over, at which `{hub}` reads as at the base"
+                ));
+            }
+        }
+    }
+
+    if hubs.is_none()
+        && let (Some(old), Some(new)) = (before.get(WIKI_INDEX), after.get(WIKI_INDEX))
+    {
+        let new_lines = non_blank(new);
+        let mut next = 0;
+        for line in non_blank(old) {
+            match new_lines[next..]
+                .iter()
+                .position(|new_line| *new_line == line)
+            {
+                Some(position) => next += position + 1,
+                None => {
+                    violations.push(format!(
+                        "{WIKI_INDEX}: the base line `{}` changed or was removed; a split only \
+                         adds entries, nested under their hubs",
+                        wiki_excerpt(&line)
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+#[ignore = "run before committing a wiki split: WIKI_SPLIT_BASE names the base (default HEAD), \
+            and WIKI_SPLIT_HUBS=<hub>,... limits the check to those hubs"]
+fn schedule_1_wiki_split_is_verbatim() {
+    let root = repo_root();
+    let git = |args: &[&str]| -> Option<String> {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(args)
+            .output()
+            .expect("run git");
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8(output.stdout).expect("git prints UTF-8"))
+    };
+    let base_name = std::env::var("WIKI_SPLIT_BASE").unwrap_or_else(|_| "HEAD".to_string());
+    let base = git(&["rev-parse", "--verify", &format!("{base_name}^{{commit}}")])
+        .unwrap_or_else(|| panic!("WIKI_SPLIT_BASE `{base_name}` names no commit"))
+        .trim()
+        .to_string();
+    let listing = git(&["ls-tree", "--name-only", &format!("{base}:{WIKI_DIR}")])
+        .expect("list the wiki pages at the base");
+    let before: BTreeMap<String, String> = listing
+        .lines()
+        .filter(|name| name.ends_with(".md"))
+        .map(|name| {
+            let text = git(&["show", &format!("{base}:{WIKI_DIR}/{name}")])
+                .unwrap_or_else(|| panic!("read `{WIKI_DIR}/{name}` at {base}"));
+            (name.to_string(), text)
+        })
+        .collect();
+    let after: BTreeMap<String, String> = wiki_pages(&root.join(WIKI_DIR)).into_iter().collect();
+    let hubs: Option<BTreeSet<String>> = std::env::var("WIKI_SPLIT_HUBS").ok().map(|hubs| {
+        hubs.split(',')
+            .map(str::trim)
+            .filter(|hub| !hub.is_empty())
+            .map(str::to_string)
+            .collect()
+    });
+    let hub_at = |commit: &str, hub: &str| git(&["show", &format!("{commit}:{WIKI_DIR}/{hub}")]);
+
+    for (name, text) in &after {
+        if !before.contains_key(name)
+            && let Some(hub) = wiki_split_hub(text)
+        {
+            println!("{hub} -> {name} ({} bytes)", text.len());
+        }
+    }
+    let violations = wiki_split_violations(&before, &after, hubs.as_ref(), &hub_at);
+    assert!(
+        violations.is_empty(),
+        "Schedule 1 wiki split check against {base_name} ({base}) failed: inlining each new split \
+         page at its stubs must rebuild every hub verbatim, and nothing else may change, as \
+         {WIKI_SPLIT_TICKET} describes. Fix each:\n{}",
+        violations.join("\n")
+    );
+}
+
+/// A page of `size` bytes: `title`, then lines of `x`.
+fn synthetic_wiki_page(title: &str, size: usize) -> String {
+    let mut text = format!("{title}\n");
+    while text.len() < size {
+        let line = "x".repeat((size - text.len()).min(100));
+        text.push_str(&line);
+        if text.len() < size {
+            text.push('\n');
+        }
+    }
+    text
+}
+
+#[test]
+fn bite_schedule_1_wiki_page_budget_names_each_page_over_the_budget_and_its_fix() {
+    let split = |hub: &str, title: &str| {
+        let mut text = format!(
+            "# {title}\n\nOn 2026-11-11, as of `matter-rs-server@ac9937e`, this section moved \
+             verbatim from [Hub]({hub}) to keep each wiki page under the 20 KB single-read limit.\n"
+        );
+        text.push_str(&"x".repeat(20_001 - text.len()));
+        text
+    };
+    // A page that holds only new entries names the hub it continues and claims no move.
+    let continued = |hub: &str, title: &str| {
+        let mut text = format!(
+            "# {title}\n\nOn 2026-12-01, at `matter-rs-server@ac9937e`, this page continues the \
+             `WaveIngest Log` of [Wiki Ingest Log]({hub}).\n"
+        );
+        text.push_str(&"x".repeat(20_001 - text.len()));
+        text
+    };
+    let pages = vec![
+        (
+            "architecture-baseline-2026-11-10-1.md".to_string(),
+            split(
+                "architecture-baseline.md",
+                "Architecture Baseline (2026-11-10, Part 1)",
+            ),
+        ),
+        (
+            "architecture-baseline-2026-11-10-2.md".to_string(),
+            synthetic_wiki_page("# Architecture Baseline (2026-11-10, Part 2)", 300),
+        ),
+        (
+            "architecture-baseline.md".to_string(),
+            synthetic_wiki_page("# Architecture Baseline", 20_001),
+        ),
+        (
+            "audit-2026-11-09.md".to_string(),
+            synthetic_wiki_page("# Codebase Audit (2026-11-09)", 20_001),
+        ),
+        (
+            "fleet-lessons.md".to_string(),
+            format!("# Fleet Lessons\n{}", "\u{e9}".repeat(9_993)),
+        ),
+        (
+            "index.md".to_string(),
+            synthetic_wiki_page("# Index", 25_000),
+        ),
+        (
+            "ingest-log-2026-12.md".to_string(),
+            continued("ingest-log.md", "Wiki Ingest Log (2026-12)"),
+        ),
+        (
+            "ingest-log.md".to_string(),
+            synthetic_wiki_page("# Wiki Ingest Log", 20_001),
+        ),
+        (
+            "schedule-6-upstream-drift.md".to_string(),
+            split(
+                "schedules.md",
+                "Schedule 6: Upstream Drift and Coordination Watch",
+            ),
+        ),
+        (
+            "schedules.md".to_string(),
+            synthetic_wiki_page("# Chief-of-Staff Schedules", 20_001),
+        ),
+        (
+            "user-preferences.md".to_string(),
+            synthetic_wiki_page("# User Preferences", 20_000),
+        ),
+    ];
+    // Bytes, not characters: 16 bytes of title line and 9,993 two-byte characters.
+    assert_eq!(pages[4].1.len(), 20_002);
+    assert_eq!(pages[10].1.len(), 20_000);
+
+    let parts = "pages over 16000 bytes continue on parts `-1`, `-2`, and on";
+    assert_eq!(
+        wiki_page_budget_violations(&pages),
+        [
+            "architecture-baseline-2026-11-10-1.md: 20001 bytes, 1 over the 20000-byte budget; \
+             continue this page on `architecture-baseline-2026-11-10-3.md`, nested under \
+             `architecture-baseline.md` in `index.md`"
+                .to_string(),
+            format!(
+                "architecture-baseline.md: 20001 bytes, 1 over the 20000-byte budget; move its \
+                 `## ` sections whole to `architecture-baseline-<YYYY-MM-DD>.md` by section date, \
+                 with a dated stub under each heading; {parts}, and each new page nests under \
+                 `architecture-baseline.md` in `index.md`"
+            ),
+            format!(
+                "audit-2026-11-09.md: 20001 bytes, 1 over the 20000-byte budget; keep its \
+                 own-date sections that fit and move the others whole to `audit-<YYYY-MM-DD>.md` \
+                 by section date, with a dated stub under each heading; {parts}, and each new page \
+                 nests under `audit-2026-11-09.md` in `index.md`"
+            ),
+            format!(
+                "fleet-lessons.md: 20002 bytes, 2 over the 20000-byte budget; move its `## ` \
+                 sections whole to `fleet-lessons-<YYYY-MM-DD>.md` by section date, with a dated \
+                 stub under each heading; {parts}, and each new page nests under \
+                 `fleet-lessons.md` in `index.md`"
+            ),
+            "index.md: 25000 bytes, 5000 over the 20000-byte budget; keep each page's entry to one \
+             line, with dated history in `ingest-log.md`"
+                .to_string(),
+            "ingest-log-2026-12.md: 20001 bytes, 1 over the 20000-byte budget; continue this page \
+             on `ingest-log-2026-12-2.md`, nested under `ingest-log.md` in `index.md`"
+                .to_string(),
+            format!(
+                "ingest-log.md: 20001 bytes, 1 over the 20000-byte budget; move its `WaveIngest \
+                 Log` entries to month pages, `ingest-log-<YYYY-MM>.md`, with a dated stub under \
+                 the heading; {parts}, and each new page nests under `ingest-log.md` in `index.md`"
+            ),
+            "schedule-6-upstream-drift.md: 20001 bytes, 1 over the 20000-byte budget; continue \
+             this page on `schedule-6-upstream-drift-2.md`, nested under `schedules.md` in \
+             `index.md`"
+                .to_string(),
+            format!(
+                "schedules.md: 20001 bytes, 1 over the 20000-byte budget; move each schedule whole \
+                 to its page, `schedule-<N>-<slug>.md`, with a dated stub that names its cadence \
+                 under its heading; {parts}, and each new page nests under `schedules.md` in \
+                 `index.md`"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn bite_schedule_1_wiki_page_budget_accepts_pages_within_the_budget() {
+    let pages = vec![
+        (
+            "index.md".to_string(),
+            synthetic_wiki_page("# Index", WIKI_PAGE_BUDGET_BYTES),
+        ),
+        (
+            "schedules.md".to_string(),
+            synthetic_wiki_page("# Chief-of-Staff Schedules", 7_398),
+        ),
+        (
+            "user-preferences.md".to_string(),
+            format!("# User Preferences\n{}", "\u{e9}".repeat(9_990)),
+        ),
+    ];
+    assert_eq!(pages[2].1.len(), 19_999);
+    assert_eq!(wiki_page_budget_violations(&pages), Vec::<String>::new());
+}
+
+/// A small wiki at a base commit, `aaaaaaa`, before a split: an index, a page of two dated
+/// sections, a page split into dated parts, and one schedule, as ticket 46 splits them.
+fn synthetic_wiki_split_base() -> BTreeMap<String, String> {
+    [
+        (
+            "index.md",
+            "# Wiki Index\n\n## Pages\n\n\
+             - [Lessons](lessons.md) - On 2026-11-10, established at `matter-rs-server@aaaaaaa`.\n\
+             - [Chief-of-Staff Schedules](schedules.md) - On 2026-11-10, established at \
+             `matter-rs-server@aaaaaaa`.\n\
+             - [Kept](kept.md) - On 2026-11-10, established at `matter-rs-server@aaaaaaa`.\n",
+        ),
+        (
+            "kept.md",
+            "# Kept\n\nOn 2026-11-10, at `matter-rs-server@aaaaaaa`, this page stays whole.\n",
+        ),
+        (
+            "lessons.md",
+            "# Lessons\n\nOn 2026-11-09, at `matter-rs-server@aaaaaaa`, this page began.\n\n\
+             ## Setup\n\n\
+             - On 2026-11-09, setup one at `matter-rs-server@aaaaaaa`.\n\
+             - On 2026-11-09, setup two at `matter-rs-server@aaaaaaa`.\n\n\
+             ## Setup Review\n\n\
+             - On 2026-11-09, review at `matter-rs-server@aaaaaaa`.\n\n\
+             ## Wave 2\n\n\
+             - On 2026-11-10, wave one at `matter-rs-server@aaaaaaa`.\n\
+             \x20 - On 2026-11-10, wave two at `matter-rs-server@aaaaaaa`.\n",
+        ),
+        (
+            "schedules.md",
+            "# Chief-of-Staff Schedules\n\nOn 2026-11-09, at `matter-rs-server@aaaaaaa`, schedules \
+             began.\n\n\
+             ## 1. Schedule 1: Wiki Lint & Link Check\n\n\
+             - **Cadence**: On 2026-11-09, established at `matter-rs-server@aaaaaaa` to run \
+             weekly.\n\
+             - **Scope**: On 2026-11-09, established at `matter-rs-server@aaaaaaa`:\n\
+             \x20 - On 2026-11-10, run one at `matter-rs-server@aaaaaaa`.\n",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, text)| (name.to_string(), text.to_string()))
+    .collect()
+}
+
+/// The wiki of `synthetic_wiki_split_base` after a verbatim split over `aaaaaaa`: `lessons.md`
+/// keeps stubs for a 2026-11-09 page with two sections and a 2026-11-10 section across two parts,
+/// and `schedules.md` keeps a stub for the schedule's page.
+fn synthetic_wiki_split_after() -> BTreeMap<String, String> {
+    let provenance = |sections: &str, hub_title: &str, hub: &str| {
+        format!(
+            "On 2026-11-11, as of `matter-rs-server@aaaaaaa`, {sections} moved verbatim from \
+             [{hub_title}]({hub}) to keep each wiki page under the 20 KB single-read limit."
+        )
+    };
+    [
+        (
+            "index.md".to_string(),
+            "# Wiki Index\n\n## Pages\n\n\
+             - [Lessons](lessons.md) - On 2026-11-10, established at `matter-rs-server@aaaaaaa`.\n\
+             \x20 - [Lessons (2026-11-09)](lessons-2026-11-09.md) - On 2026-11-11, split out over \
+             base `matter-rs-server@aaaaaaa` to hold the setup.\n\
+             \x20 - [Lessons (2026-11-10, Part 1)](lessons-2026-11-10-1.md) - On 2026-11-11, split \
+             out over base `matter-rs-server@aaaaaaa` to hold wave one.\n\
+             \x20 - [Lessons (2026-11-10, Part 2)](lessons-2026-11-10-2.md) - On 2026-11-11, split \
+             out over base `matter-rs-server@aaaaaaa` to hold wave two.\n\
+             - [Chief-of-Staff Schedules](schedules.md) - On 2026-11-10, established at \
+             `matter-rs-server@aaaaaaa`.\n\
+             \x20 - [Schedule 1: Wiki Lint & Link Check](schedule-1-wiki-lint.md) - On 2026-11-11, \
+             split out over base `matter-rs-server@aaaaaaa` to hold its run log.\n\
+             - [Kept](kept.md) - On 2026-11-10, established at `matter-rs-server@aaaaaaa`.\n"
+                .to_string(),
+        ),
+        (
+            "kept.md".to_string(),
+            "# Kept\n\nOn 2026-11-10, at `matter-rs-server@aaaaaaa`, this page stays whole.\n"
+                .to_string(),
+        ),
+        (
+            "lessons.md".to_string(),
+            "# Lessons\n\nOn 2026-11-09, at `matter-rs-server@aaaaaaa`, this page began.\n\n\
+             ## Setup\n\n\
+             On 2026-11-11, as of `matter-rs-server@aaaaaaa`, this section moved verbatim to \
+             [Lessons (2026-11-09)](lessons-2026-11-09.md).\n\n\
+             ## Setup Review\n\n\
+             On 2026-11-11, as of `matter-rs-server@aaaaaaa`, this section moved verbatim to \
+             [Lessons (2026-11-09)](lessons-2026-11-09.md).\n\n\
+             ## Wave 2\n\n\
+             On 2026-11-11, as of `matter-rs-server@aaaaaaa`, this section moved verbatim, in \
+             order, to [Lessons (2026-11-10, Part 1)](lessons-2026-11-10-1.md) and [Lessons \
+             (2026-11-10, Part 2)](lessons-2026-11-10-2.md).\n"
+                .to_string(),
+        ),
+        (
+            "lessons-2026-11-09.md".to_string(),
+            format!(
+                "# Lessons (2026-11-09)\n\n{}\n\n\
+                 ## Setup\n\n\
+                 - On 2026-11-09, setup one at `matter-rs-server@aaaaaaa`.\n\
+                 - On 2026-11-09, setup two at `matter-rs-server@aaaaaaa`.\n\n\
+                 ## Setup Review\n\n\
+                 - On 2026-11-09, review at `matter-rs-server@aaaaaaa`.\n",
+                provenance("these sections", "Lessons", "lessons.md")
+            ),
+        ),
+        (
+            "lessons-2026-11-10-1.md".to_string(),
+            format!(
+                "# Lessons (2026-11-10, Part 1)\n\n{}\n\n\
+                 ## Wave 2\n\n\
+                 - On 2026-11-10, wave one at `matter-rs-server@aaaaaaa`.\n",
+                provenance("this section", "Lessons", "lessons.md")
+            ),
+        ),
+        (
+            "lessons-2026-11-10-2.md".to_string(),
+            format!(
+                "# Lessons (2026-11-10, Part 2)\n\n{}\n\n\
+                 ## Wave 2\n\n\
+                 \x20 - On 2026-11-10, wave two at `matter-rs-server@aaaaaaa`.\n",
+                provenance("this section", "Lessons", "lessons.md")
+            ),
+        ),
+        (
+            "schedule-1-wiki-lint.md".to_string(),
+            format!(
+                "# Schedule 1: Wiki Lint & Link Check\n\n{}\n\n\
+                 - **Cadence**: On 2026-11-09, established at `matter-rs-server@aaaaaaa` to run \
+                 weekly.\n\
+                 - **Scope**: On 2026-11-09, established at `matter-rs-server@aaaaaaa`:\n\
+                 \x20 - On 2026-11-10, run one at `matter-rs-server@aaaaaaa`.\n",
+                provenance(
+                    "this section",
+                    "Chief-of-Staff Schedules",
+                    "schedules.md"
+                )
+            ),
+        ),
+        (
+            "schedules.md".to_string(),
+            "# Chief-of-Staff Schedules\n\nOn 2026-11-09, at `matter-rs-server@aaaaaaa`, schedules \
+             began.\n\n\
+             ## 1. Schedule 1: Wiki Lint & Link Check\n\n\
+             On 2026-11-11, as of `matter-rs-server@aaaaaaa`, this schedule (cadence: weekly) \
+             moved verbatim, with its amendments and run log, to [Schedule 1: Wiki Lint & Link \
+             Check](schedule-1-wiki-lint.md).\n"
+                .to_string(),
+        ),
+    ]
+    .into_iter()
+    .collect()
+}
+
+/// `hub` as `synthetic_wiki_split_base` has it at `aaaaaaa`, and as a different page at `bbbbbbb`.
+fn synthetic_wiki_hub_at(commit: &str, hub: &str) -> Option<String> {
+    match commit {
+        "aaaaaaa" => synthetic_wiki_split_base().remove(hub),
+        "bbbbbbb" => Some(format!("# {hub} before the base\n")),
+        _ => None,
+    }
+}
+
+#[test]
+fn bite_schedule_1_wiki_split_check_accepts_a_verbatim_split() {
+    let before = synthetic_wiki_split_base();
+    let after = synthetic_wiki_split_after();
+    assert_eq!(
+        wiki_split_violations(&before, &after, None, &synthetic_wiki_hub_at),
+        Vec::<String>::new()
+    );
+    // Unchanged pages pass, and so do pages left for later when the check names its hubs.
+    assert_eq!(
+        wiki_split_violations(&before, &before, None, &synthetic_wiki_hub_at),
+        Vec::<String>::new()
+    );
+    let mut later = after.clone();
+    later.insert(
+        "lessons.md".to_string(),
+        after["lessons.md"].replace("this page began", "this page started"),
+    );
+    let schedules_only = BTreeSet::from(["schedules.md".to_string()]);
+    assert_eq!(
+        wiki_split_violations(
+            &before,
+            &later,
+            Some(&schedules_only),
+            &synthetic_wiki_hub_at
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn bite_schedule_1_wiki_split_check_names_edits_losses_and_inventions() {
+    let before = synthetic_wiki_split_base();
+    let check = |edit: &dyn Fn(&mut BTreeMap<String, String>)| {
+        let mut after = synthetic_wiki_split_after();
+        edit(&mut after);
+        wiki_split_violations(&before, &after, None, &synthetic_wiki_hub_at)
+    };
+    let replace = |page: &str, from: &str, to: &str| {
+        let (page, from, to) = (page.to_string(), from.to_string(), to.to_string());
+        move |after: &mut BTreeMap<String, String>| {
+            let text = after[&page].replacen(&from, &to, 1);
+            assert_ne!(text, after[&page], "`{from}` must occur in {page}");
+            after.insert(page.clone(), text);
+        }
+    };
+    let lessons_differ = |found: &str, expected: &str, line: usize| {
+        format!(
+            "lessons.md: inlining its split pages at their stubs gives `{found}` where the base \
+             has `{expected}` (non-blank line {line}); move lines verbatim and in order, each \
+             under its section's heading copy"
+        )
+    };
+    let setup_one = "- On 2026-11-09, setup one at `matter-rs-server@aaaaaaa`.";
+    let setup_two = "- On 2026-11-09, setup two at `matter-rs-server@aaaaaaa`.";
+
+    // A changed character.
+    assert_eq!(
+        check(&replace("lessons-2026-11-09.md", "setup one", "setup 1")),
+        [lessons_differ(
+            "- On 2026-11-09, setup 1 at `matter-rs-server@aaaaaaa`.",
+            setup_one,
+            4
+        )]
+    );
+    // A dropped line, a duplicated line, and two reordered lines.
+    let line = |text: &str| format!("{text}\n");
+    assert_eq!(
+        check(&replace("lessons-2026-11-09.md", &line(setup_two), "")),
+        [lessons_differ("## Setup Review", setup_two, 5)]
+    );
+    assert_eq!(
+        check(&replace(
+            "lessons-2026-11-09.md",
+            &line(setup_two),
+            &format!("{setup_two}\n{setup_two}\n")
+        )),
+        [lessons_differ(setup_two, "## Setup Review", 6)]
+    );
+    assert_eq!(
+        check(&replace(
+            "lessons-2026-11-09.md",
+            &format!("{setup_one}\n{setup_two}"),
+            &format!("{setup_two}\n{setup_one}")
+        )),
+        [lessons_differ(setup_two, setup_one, 4)]
+    );
+    // A line under the wrong heading copy, and a missing heading copy.
+    assert_eq!(
+        check(&replace(
+            "lessons-2026-11-09.md",
+            &format!("{setup_two}\n\n## Setup Review\n\n"),
+            &format!("\n## Setup Review\n\n{setup_two}\n")
+        )),
+        [lessons_differ("## Setup Review", setup_two, 5)]
+    );
+    assert_eq!(
+        check(&replace("lessons-2026-11-10-2.md", "## Wave 2\n\n", "")),
+        [
+            "lessons-2026-11-10-2.md: holds lines of the section `## Wave 2` of `lessons.md` \
+             without a copy of its heading; a date page copies the heading above each section's \
+             lines"
+        ]
+    );
+    // An edited hub line, an invented line, and a removed stub.
+    assert_eq!(
+        check(&replace(
+            "lessons.md",
+            "this page began",
+            "this page started"
+        )),
+        [lessons_differ(
+            "On 2026-11-09, at `matter-rs-server@aaaaaaa`, this page started.",
+            "On 2026-11-09, at `matter-rs-server@aaaaaaa`, this page began.",
+            2
+        )]
+    );
+    assert_eq!(
+        check(&replace(
+            "schedule-1-wiki-lint.md",
+            "run one",
+            "run one at `matter-rs-server@aaaaaaa`.\n  - On 2026-11-10, run two"
+        )),
+        [
+            "schedules.md: inlining its split pages at their stubs gives `- On 2026-11-10, run \
+             two at `matter-rs-server@aaaaaaa`.` where the base has `(end of page)` (non-blank \
+             line 7); move lines verbatim and in order, each under its section's heading copy"
+        ]
+    );
+    let stub = "On 2026-11-11, as of `matter-rs-server@aaaaaaa`, this section moved verbatim to \
+                [Lessons (2026-11-09)](lessons-2026-11-09.md).\n\n## Setup Review";
+    assert_eq!(
+        check(&replace("lessons.md", stub, "## Setup Review")),
+        [
+            lessons_differ("## Setup Review", setup_one, 4),
+            "lessons-2026-11-09.md:5: 3 lines that no stub on `lessons.md` inlines, from \
+             `## Setup`; a split page holds only its title, provenance line, heading copies, and \
+             moved lines"
+                .to_string(),
+        ]
+    );
+    // A changed index line, a deleted page, a provenance line that cites another commit, an edit
+    // to a page that was not split, and a new page that no hub was split into.
+    assert_eq!(
+        check(&replace("index.md", "## Pages", "## All Pages")),
+        [
+            "index.md: the base line `## Pages` changed or was removed; a split only adds \
+             entries, nested under their hubs"
+        ]
+    );
+    assert_eq!(
+        check(&|after| {
+            after.remove("kept.md");
+        }),
+        ["kept.md: deleted; a split keeps every page and replaces moved sections with stubs"]
+    );
+    assert_eq!(
+        check(&replace(
+            "lessons-2026-11-10-1.md",
+            "as of `matter-rs-server@aaaaaaa`",
+            "as of `matter-rs-server@bbbbbbb`"
+        )),
+        [
+            "lessons-2026-11-10-1.md: its provenance line must cite `matter-rs-server@<commit>` \
+             for the commit the split was made over, at which `lessons.md` reads as at the base"
+        ]
+    );
+    assert_eq!(
+        check(&replace("kept.md", "stays whole", "stays")),
+        [
+            "kept.md: changed although no page was split from it; commit other wiki edits apart \
+             from the split"
+        ]
+    );
+    assert_eq!(
+        check(&|after| {
+            after.insert(
+                "extra.md".to_string(),
+                "# Extra\n\nOn 2026-11-11, at `matter-rs-server@aaaaaaa`, a new page.\n"
+                    .to_string(),
+            );
+        }),
+        [
+            "extra.md: a new page that no hub was split into, such as a page of new entries; \
+             commit it apart from the split"
+        ]
+    );
+    assert_eq!(
+        check(&|after| {
+            after.insert(
+                "gone-2026-11-10.md".to_string(),
+                "# Gone (2026-11-10)\n\nOn 2026-11-11, as of `matter-rs-server@aaaaaaa`, this \
+                 section moved verbatim from [Gone](gone.md) to keep each wiki page under the 20 \
+                 KB single-read limit.\n"
+                    .to_string(),
+            );
+        }),
+        ["gone-2026-11-10.md: split from `gone.md`, which the base does not have"]
+    );
+}
+
+#[test]
+fn bite_schedule_1_wiki_split_page_check_accepts_split_pages_of_each_kind() {
+    let mut pages: Vec<(String, String)> = synthetic_wiki_split_after().into_iter().collect();
+    // An audit page keeps its own-date sections; its overflow and later dates go to its peers.
+    let audit_split = |title: &str| {
+        format!(
+            "# {title}\n\nOn 2026-11-11, as of `matter-rs-server@aaaaaaa`, this section moved \
+             verbatim from [Codebase Audit (2026-11-09)](audit-2026-11-09.md) to keep each wiki \
+             page under the 20 KB single-read limit.\n"
+        )
+    };
+    pages.extend([
+        (
+            "audit-2026-11-09.md".to_string(),
+            "# Codebase Audit (2026-11-09)\n\nOn 2026-11-09, at `matter-rs-server@aaaaaaa`, an \
+             audit ran; see [Part 2](audit-2026-11-09-2.md) and [2026-11-10, Part \
+             1](audit-2026-11-10-1.md).\n"
+                .to_string(),
+        ),
+        (
+            "audit-2026-11-09-2.md".to_string(),
+            audit_split("Codebase Audit (2026-11-09, Part 2)"),
+        ),
+        (
+            "audit-2026-11-10-1.md".to_string(),
+            audit_split("Codebase Audit (2026-11-10, Part 1)"),
+        ),
+        (
+            "ingest-log.md".to_string(),
+            "# Wiki Ingest Log\n\nOn 2026-11-09, at `matter-rs-server@aaaaaaa`, the log began: \
+             [Wiki Ingest Log (2026-11, Part 1)](ingest-log-2026-11-1.md).\n"
+                .to_string(),
+        ),
+        (
+            "ingest-log-2026-11-1.md".to_string(),
+            "# Wiki Ingest Log (2026-11, Part 1)\n\nOn 2026-11-11, as of \
+             `matter-rs-server@aaaaaaa`, these `WaveIngest Log` entries moved verbatim from [Wiki \
+             Ingest Log](ingest-log.md) to keep each wiki page under the 20 KB single-read limit.\n"
+                .to_string(),
+        ),
+    ]);
+    let index = pages
+        .iter_mut()
+        .find(|(name, _)| name == WIKI_INDEX)
+        .expect("the bite wiki has an index");
+    index.1.push_str(
+        "- [Codebase Audit (2026-11-09)](audit-2026-11-09.md) - On 2026-11-09, at \
+         `matter-rs-server@aaaaaaa`.\n\
+         \x20 - [Codebase Audit (2026-11-09, Part 2)](audit-2026-11-09-2.md) - On 2026-11-11, at \
+         `matter-rs-server@aaaaaaa`.\n\
+         \x20 - [Codebase Audit (2026-11-10, Part 1)](audit-2026-11-10-1.md) - On 2026-11-11, at \
+         `matter-rs-server@aaaaaaa`.\n\
+         - [Wiki Ingest Log](ingest-log.md) - On 2026-11-09, at `matter-rs-server@aaaaaaa`.\n\
+         \x20 - [Wiki Ingest Log (2026-11, Part 1)](ingest-log-2026-11-1.md) - On 2026-11-11, at \
+         `matter-rs-server@aaaaaaa`.\n",
+    );
+    pages.sort();
+    assert_eq!(wiki_split_page_violations(&pages), Vec::<String>::new());
+}
+
+#[test]
+fn bite_schedule_1_wiki_split_page_check_names_unhung_and_misnamed_split_pages() {
+    let mut pages = synthetic_wiki_split_after();
+    let edit = |pages: &mut BTreeMap<String, String>, page: &str, from: &str, to: &str| {
+        let text = pages[page].replacen(from, to, 1);
+        assert_ne!(text, pages[page], "`{from}` must occur in {page}");
+        pages.insert(page.to_string(), text);
+    };
+    // The hub links only the first part of its 2026-11-10 section.
+    edit(
+        &mut pages,
+        "lessons.md",
+        " and [Lessons (2026-11-10, Part 2)](lessons-2026-11-10-2.md)",
+        "",
+    );
+    // A title that does not match the name, and a schedule page that names its schedule wrong.
+    edit(
+        &mut pages,
+        "lessons-2026-11-10-1.md",
+        "# Lessons (2026-11-10, Part 1)",
+        "# Lessons (2026-11-10)",
+    );
+    edit(
+        &mut pages,
+        "schedule-1-wiki-lint.md",
+        "# Schedule 1: Wiki Lint & Link Check",
+        "# Schedule 1: Wiki Lint",
+    );
+    // Index entries at the top level, under the wrong hub, and missing.
+    edit(
+        &mut pages,
+        "index.md",
+        "  - [Lessons (2026-11-10, Part 2)]",
+        "- [Lessons (2026-11-10, Part 2)]",
+    );
+    edit(
+        &mut pages,
+        "index.md",
+        "  - [Schedule 1: Wiki Lint & Link Check](schedule-1-wiki-lint.md) - On 2026-11-11, split \
+         out over base `matter-rs-server@aaaaaaa` to hold its run log.\n",
+        "",
+    );
+    let index = format!(
+        "{}  - [Schedule 1: Wiki Lint & Link Check](schedule-1-wiki-lint.md) - On 2026-11-11, at \
+         `matter-rs-server@aaaaaaa`.\n",
+        pages["index.md"]
+    );
+    pages.insert("index.md".to_string(), index);
+    // A page split from a hub that does not exist; pages named after `lessons.md` that neither
+    // link it as the hub they continue nor say that they moved verbatim from it, one claiming a
+    // move without saying from where and one naming another hub; and a schedule page for a
+    // schedule that `schedules.md` does not have.
+    pages.insert(
+        "gone-2026-11-10.md".to_string(),
+        "# Gone (2026-11-10)\n\nOn 2026-11-11, as of `matter-rs-server@aaaaaaa`, this section \
+         moved verbatim from [Gone](gone.md) to keep each wiki page under the 20 KB single-read \
+         limit.\n"
+            .to_string(),
+    );
+    pages.insert(
+        "lessons-2026-11-12.md".to_string(),
+        "# Lessons (2026-11-12)\n\nOn 2026-11-12, at `matter-rs-server@aaaaaaa`, a new day.\n"
+            .to_string(),
+    );
+    pages.insert(
+        "lessons-2026-11-13.md".to_string(),
+        "# Lessons (2026-11-13)\n\nOn 2026-11-13, at `matter-rs-server@aaaaaaa`, these entries \
+         moved verbatim to keep the page small.\n"
+            .to_string(),
+    );
+    pages.insert(
+        "lessons-2026-11-14.md".to_string(),
+        "# Lessons (2026-11-14)\n\nOn 2026-11-14, as of `matter-rs-server@aaaaaaa`, this section \
+         moved verbatim from [Kept](kept.md) to keep each wiki page under the 20 KB single-read \
+         limit.\n"
+            .to_string(),
+    );
+    pages.insert(
+        "schedule-7-extra.md".to_string(),
+        "# Schedule 7: Extra\n\nOn 2026-11-11, as of `matter-rs-server@aaaaaaa`, this section \
+         moved verbatim from [Chief-of-Staff Schedules](schedules.md) to keep each wiki page \
+         under the 20 KB single-read limit.\n"
+            .to_string(),
+    );
+
+    let pages: Vec<(String, String)> = pages.into_iter().collect();
+    assert_eq!(
+        wiki_split_page_violations(&pages),
+        [
+            "gone-2026-11-10.md: its provenance line names `gone.md`, which is no page in \
+             `.scratch/wiki/`",
+            "gone-2026-11-10.md: `index.md` does not list it; nest its entry under the entry of \
+             `gone.md`",
+            "lessons-2026-11-10-1.md: title `# Lessons (2026-11-10)` must end with `(2026-11-10, \
+             Part 1)`, as the page's name does",
+            "lessons-2026-11-10-2.md: `lessons.md` does not link it; leave a dated stub that links \
+             it under the heading of each section that moved here",
+            "lessons-2026-11-10-2.md: `index.md` lists it at the top level; nest its entry under \
+             the entry of `lessons.md`",
+            "lessons-2026-11-12.md: named as a page of `lessons.md`, but its first line after the \
+             title neither says that it moved verbatim from `lessons.md` nor links `lessons.md` as \
+             the hub that it continues",
+            "lessons-2026-11-12.md: `index.md` does not list it; nest its entry under the entry of \
+             `lessons.md`",
+            "lessons-2026-11-13.md: its first line after the title claims a move but does not say \
+             that it moved verbatim from `lessons.md`; a page that holds only new entries claims \
+             no move",
+            "lessons-2026-11-13.md: `index.md` does not list it; nest its entry under the entry of \
+             `lessons.md`",
+            "lessons-2026-11-14.md: named as a page of `lessons.md`, but its first line after the \
+             title says that it moved verbatim from `kept.md`",
+            "lessons-2026-11-14.md: `kept.md` does not link it; leave a dated stub that links it \
+             under the heading of each section that moved here",
+            "lessons-2026-11-14.md: `index.md` does not list it; nest its entry under the entry of \
+             `kept.md`",
+            "schedule-1-wiki-lint.md: title `# Schedule 1: Wiki Lint` must read `# Schedule 1: \
+             Wiki Lint & Link Check`, as the heading of Schedule 1 in `schedules.md` names it",
+            "schedule-1-wiki-lint.md: `index.md` nests it under `kept.md`; nest it under the entry \
+             of `schedules.md`",
+            "schedule-7-extra.md: `schedules.md` has no heading `## 7. Schedule 7: <name>` for \
+             this schedule page",
+            "schedule-7-extra.md: `schedules.md` does not link it; leave a dated stub that links \
+             it under the heading of each section that moved here",
+            "schedule-7-extra.md: `index.md` does not list it; nest its entry under the entry of \
+             `schedules.md`",
+        ]
+    );
+}
+
+#[test]
+fn bite_schedule_1_wiki_split_page_check_accepts_pages_that_continue_their_hub() {
+    let mut pages = synthetic_wiki_split_after();
+    // A new month and a new part hold only new entries: each dated introduction links the hub that
+    // the page's name extends and claims no move, and the hub need not link the page.
+    pages.insert(
+        "ingest-log.md".to_string(),
+        "# Wiki Ingest Log\n\nOn 2026-11-09, at `matter-rs-server@aaaaaaa`, the log began.\n"
+            .to_string(),
+    );
+    pages.insert(
+        "ingest-log-2026-12.md".to_string(),
+        "# Wiki Ingest Log (2026-12)\n\nOn 2026-12-01, at `matter-rs-server@aaaaaaa`, this page \
+         continues the `WaveIngest Log` of [Wiki Ingest Log](ingest-log.md) with the entries of \
+         2026-12.\n\nOn 2026-12-01, at `matter-rs-server@aaaaaaa`, a wave landed.\n"
+            .to_string(),
+    );
+    pages.insert(
+        "schedule-1-wiki-lint-2.md".to_string(),
+        "# Schedule 1: Wiki Lint & Link Check (Part 2)\n\nOn 2026-12-01, at \
+         `matter-rs-server@aaaaaaa`, this page continues Schedule 1 of [Chief-of-Staff \
+         Schedules](schedules.md) after [Part 1](schedule-1-wiki-lint.md).\n\n- On 2026-12-01, \
+         run two at `matter-rs-server@aaaaaaa`.\n"
+            .to_string(),
+    );
+    let index = pages["index.md"].replacen(
+        "- [Kept](kept.md)",
+        "  - [Schedule 1: Wiki Lint & Link Check (Part 2)](schedule-1-wiki-lint-2.md) - On \
+         2026-12-01, at `matter-rs-server@aaaaaaa`, for later runs.\n- [Kept](kept.md)",
+        1,
+    ) + "- [Wiki Ingest Log](ingest-log.md) - On 2026-11-09, at `matter-rs-server@aaaaaaa`.\n\
+         \x20 - [Wiki Ingest Log (2026-12)](ingest-log-2026-12.md) - On 2026-12-01, at \
+         `matter-rs-server@aaaaaaa`.\n";
+    pages.insert("index.md".to_string(), index);
+
+    let pages: Vec<(String, String)> = pages.into_iter().collect();
+    assert_eq!(wiki_split_page_violations(&pages), Vec::<String>::new());
+}
+
+#[test]
+fn bite_schedule_1_wiki_split_page_check_limits_nested_index_entries_to_200_characters() {
+    let mut pages = synthetic_wiki_split_after();
+    let entry = |title: &str, target: &str, length: usize| {
+        let head = format!(
+            "  - [{title}]({target}) - On 2026-11-11, at `matter-rs-server@aaaaaaa`, to hold "
+        );
+        format!("{head}{}.", "x".repeat(length - head.len() - 1))
+    };
+    let mut index = String::new();
+    for line in pages["index.md"].lines() {
+        let line = if line.contains("(lessons-2026-11-09.md)") {
+            entry("Lessons (2026-11-09)", "lessons-2026-11-09.md", 200)
+        } else if line.contains("(lessons-2026-11-10-1.md)") {
+            entry(
+                "Lessons (2026-11-10, Part 1)",
+                "lessons-2026-11-10-1.md",
+                201,
+            )
+        } else {
+            line.to_string()
+        };
+        index.push_str(&line);
+        index.push('\n');
+    }
+    pages.insert("index.md".to_string(), index);
+
+    let pages: Vec<(String, String)> = pages.into_iter().collect();
+    assert_eq!(
+        wiki_split_page_violations(&pages),
+        [
+            "index.md:7: the entry of `lessons-2026-11-10-1.md`, nested under its hub, takes 201 \
+             characters; keep it within 200 with a shorter link title or summary"
+        ]
+    );
+}
+
+#[test]
+fn bite_schedule_1_wiki_split_page_check_fails_loudly_without_an_index() {
+    let pages: Vec<(String, String)> = synthetic_wiki_split_after()
+        .into_iter()
+        .filter(|(name, _)| name != WIKI_INDEX)
+        .collect();
+    assert_eq!(
+        wiki_split_page_violations(&pages),
+        ["index.md: missing, so no split page can be nested under its hub"]
+    );
 }
 
 /// The Markdown files that the repository-wide link check reads, picked from `relative_files`
