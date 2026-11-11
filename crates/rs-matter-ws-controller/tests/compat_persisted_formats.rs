@@ -11,12 +11,13 @@
 //! File inputs live in scoped directories under the git-ignored workspace `target/test-scratch/`
 //! and are removed on drop, so the suite writes nothing into the repository.
 
+mod support;
+
 use std::error::Error;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::Notify;
 
@@ -37,39 +38,18 @@ type TestResult = Result<(), Box<dyn Error>>;
 // Shared Helpers
 // ============================================================================
 
-static SCRATCH_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-/// Scoped scratch directory under the git-ignored workspace `target/test-scratch/`, removed on drop.
-struct ScopedScratchDir {
-    path: PathBuf,
-}
+/// Scoped scratch directory under the git-ignored workspace `target/test-scratch/`, removed on
+/// drop: `support::ScopedScratchDir` behind the `io::Result` that this suite's tests take with `?`.
+/// It is always `Ok`, since the harness panics with the path when it cannot make the directory.
+struct ScopedScratchDir(support::ScopedScratchDir);
 
 impl ScopedScratchDir {
     fn new(prefix: &str) -> io::Result<Self> {
-        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(Path::parent)
-            .ok_or_else(|| io::Error::other("no workspace root above CARGO_MANIFEST_DIR"))?;
-        let id = SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = workspace_root
-            .join("target")
-            .join("test-scratch")
-            .join(format!("{prefix}-{}-{id}", std::process::id()));
-        if path.exists() {
-            fs::remove_dir_all(&path)?;
-        }
-        fs::create_dir_all(&path)?;
-        Ok(Self { path })
+        Ok(Self(support::ScopedScratchDir::new(prefix)))
     }
 
     fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for ScopedScratchDir {
-    fn drop(&mut self) {
-        drop(fs::remove_dir_all(&self.path));
+        self.0.path()
     }
 }
 

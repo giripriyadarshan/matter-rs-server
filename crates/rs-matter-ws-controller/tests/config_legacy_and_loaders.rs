@@ -1,9 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod support;
+
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -42,42 +42,7 @@ use rs_matter_ws_controller::loaders::{
 };
 use rs_matter_ws_controller::ota_upload::{OtaUploadConfig, OtaUploadRegistry};
 
-static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-struct ScopedProjectTempDir {
-    path: PathBuf,
-}
-
-impl ScopedProjectTempDir {
-    fn new(prefix: &str) -> Self {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let workspace_root = manifest_dir
-            .parent()
-            .and_then(Path::parent)
-            .expect("workspace root");
-        let id = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let path = workspace_root
-            .join("target")
-            .join("test-workspaces")
-            .join(format!("{prefix}-{pid}-{id}"));
-        if path.exists() {
-            fs::remove_dir_all(&path).ok();
-        }
-        fs::create_dir_all(&path).expect("create project-local test workspace");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for ScopedProjectTempDir {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.path).ok();
-    }
-}
+use support::ScopedScratchDir as ScopedProjectTempDir;
 
 fn encode_sec1_der_keypair(secret_32: &[u8; 32], pub_65: &[u8; 65]) -> Vec<u8> {
     // RFC 5915 ECPrivateKey:

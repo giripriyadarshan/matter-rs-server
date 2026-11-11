@@ -1,10 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod support;
+
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use rs_matter_controller::authority::{
     AuthorityTopology, CertValidity, SelfManagedAuthorityConfig,
@@ -30,33 +31,7 @@ use rs_matter_ws_controller::{
     compute_outbox_capacity,
 };
 
-struct TempTestDir {
-    path: PathBuf,
-}
-
-impl TempTestDir {
-    fn new(prefix: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(1);
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let pid = std::process::id();
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("test-scratch")
-            .join(format!("{prefix}-{pid}-{nanos}-{seq}"));
-        std::fs::create_dir_all(&dir).expect("create test scratch directory");
-        Self { path: dir }
-    }
-}
-
-impl Drop for TempTestDir {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.path).ok();
-    }
-}
+use support::ScopedScratchDir as TempTestDir;
 
 fn sample_server_info() -> ServerInfoMessage {
     ServerInfoMessage {
@@ -127,9 +102,9 @@ async fn build_test_controller_and_handler(
         .expect("build MatterController");
 
     let config_storage =
-        ConfigStorage::open_with_seal(&temp_dir.path, "server-1-fff1", seal).expect("open config");
+        ConfigStorage::open_with_seal(temp_dir.path(), "server-1-fff1", seal).expect("open config");
     let ota_uploads = OtaUploadRegistry::new(
-        &temp_dir.path,
+        temp_dir.path(),
         OtaUploadConfig::default().with_ota_enabled(cfg.ota_enabled),
     );
 

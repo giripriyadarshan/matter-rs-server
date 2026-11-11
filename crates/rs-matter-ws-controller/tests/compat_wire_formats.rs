@@ -9,11 +9,12 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod support;
+
 use std::fmt::Write as _;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::json;
@@ -42,6 +43,8 @@ use rs_matter_ws_controller::codec::{
 use rs_matter_ws_controller::custom_clusters::UNIT_TESTING_CLUSTER_ID;
 use rs_matter_ws_controller::services::{BoxServiceFuture, tlv_bytes_to_tag_json};
 
+use support::{ScopedScratchDir, workspace_root};
+
 // ============================================================================
 // Shared helpers
 // ============================================================================
@@ -56,49 +59,13 @@ const ATTR_LIST_LONG_OCTET_STRING: u32 = 0x002a;
 const OTA_FIXTURE_IMAGE: &str = "synthetic-fff1-8000-v2.ota";
 const OTA_FIXTURE_EXPECTED_DIGESTS: &str = "expected-digests.json";
 
-static NEXT_SCRATCH_ID: AtomicU64 = AtomicU64::new(1);
-
+/// The workspace root, under the name that the ignored fixture generator calls.
 fn repo_root() -> PathBuf {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir
-        .parent()
-        .and_then(Path::parent)
-        .expect("crate must live under <repo>/crates/rs-matter-ws-controller")
-        .to_path_buf()
+    workspace_root()
 }
 
 fn ota_fixture_dir() -> PathBuf {
     repo_root().join("fixtures").join("compat").join("ota")
-}
-
-struct ScopedScratchDir {
-    path: PathBuf,
-}
-
-impl ScopedScratchDir {
-    fn new(prefix: &str) -> Self {
-        let id = NEXT_SCRATCH_ID.fetch_add(1, Ordering::SeqCst);
-        let pid = std::process::id();
-        let path = repo_root()
-            .join("target")
-            .join("test-scratch")
-            .join(format!("{prefix}-{pid}-{id}"));
-        if path.exists() {
-            fs::remove_dir_all(&path).ok();
-        }
-        fs::create_dir_all(&path).expect("create scratch dir under target/");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for ScopedScratchDir {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.path).ok();
-    }
 }
 
 fn lower_hex(bytes: &[u8]) -> String {

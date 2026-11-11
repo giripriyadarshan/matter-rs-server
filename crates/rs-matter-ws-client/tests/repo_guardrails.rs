@@ -2201,64 +2201,163 @@ fn bite_float_bit_pattern_guardrail_accepts_codec_float_module_and_comment_lines
 }
 
 // ============================================================================
-// Shared test harness of the `matter-rs-server` suites (ticket 36)
+// Shared test harnesses of the `matter-rs-server` and `rs-matter-ws-controller` suites
+// (tickets 36 and 44)
 // ============================================================================
 
 /// The shared harness that the suites in `crates/matter-rs-server/tests/` include with
 /// `mod support;` instead of re-implementing its helpers.
 const MATTER_SERVER_TEST_SUPPORT: &str = "crates/matter-rs-server/tests/support/mod.rs";
 
+/// The server-free harness that the suites in `crates/rs-matter-ws-controller/tests/` include with
+/// `mod support;`. They cannot include [`MATTER_SERVER_TEST_SUPPORT`]: its crate depends on theirs.
+const WS_CONTROLLER_TEST_SUPPORT: &str = "crates/rs-matter-ws-controller/tests/support/mod.rs";
+
+/// A helper of a shared test harness that a suite must not re-implement, recognized by what an
+/// item's code does, not by its name ([`reimplements`]). Each variant documents its rule. Test
+/// functions are checked only for the socket file names of [`SupportHelper::UnixSocketDirectory`],
+/// since a test may build inline what it tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SupportHelper {
+    /// A `Drop` impl that removes a directory, the `test-scratch` directory, or a workspace root
+    /// derived from `CARGO_MANIFEST_DIR`.
+    ScratchDirLifecycle,
+    /// A `read_dir` call and a `copy` call in one item.
+    RecursiveCopy,
+    /// The path of the golden set or the name of its seal key files or node file.
+    GoldenStoragePreparation,
+    /// `CliOptions` with the `--listen-address` `127.0.0.1` arguments.
+    LocalOptions,
+    /// A `new_with_valid_attestation` call, since `support::CommissionableDeviceBuilder` takes any
+    /// change to the device or its Onboarding Payload.
+    CommissionableDeviceSetup,
+    /// An `impl` of `tracing`'s `Visit`, or of a `Layer` with an `on_event` method.
+    LogCapture,
+    /// An `ApiCommand::ReadAttribute` command.
+    AttributeRead,
+    /// Outside test functions, an `env::temp_dir(` call (as in `std::env::temp_dir()`) or a string
+    /// literal that starts with `/tmp`; in any item, test functions included, a string literal
+    /// ending in `.sock` passed to `.join(` (`.join("<name>.sock")`), a socket path whose length
+    /// grows with the path it is joined onto and can exceed `SUN_LEN` (ticket 39).
+    UnixSocketDirectory,
+}
+
+impl std::fmt::Display for SupportHelper {
+    /// The helper's name in violation messages.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ScratchDirLifecycle => "scratch-dir lifecycle",
+            Self::RecursiveCopy => "recursive copy",
+            Self::GoldenStoragePreparation => "golden storage preparation",
+            Self::LocalOptions => "local options",
+            Self::CommissionableDeviceSetup => "commissionable-device setup",
+            Self::LogCapture => "log capture",
+            Self::AttributeRead => "attribute read",
+            Self::UnixSocketDirectory => "Unix socket directory",
+        })
+    }
+}
+
 /// Each helper of [`MATTER_SERVER_TEST_SUPPORT`] that a suite must not re-implement, with the
 /// `support` items that provide it.
-const SUPPORT_HELPERS: [(&str, &str); 7] = [
+const MATTER_SERVER_SUPPORT_HELPERS: [(SupportHelper, &str); 8] = [
     (
-        "scratch-dir lifecycle",
-        "`support::ScopedScratchDir` (`new` or `new_in`) and `support::workspace_root`",
+        SupportHelper::ScratchDirLifecycle,
+        "`support::ScopedScratchDir` (`new` or `new_in`) and `support::workspace_root`, or \
+         `support::ShortSocketDir` for Unix domain sockets",
     ),
-    ("recursive copy", "`support::copy_dir_recursive`"),
     (
-        "golden storage preparation",
+        SupportHelper::RecursiveCopy,
+        "`support::copy_dir_recursive`",
+    ),
+    (
+        SupportHelper::GoldenStoragePreparation,
         "`support::prepare_scratch_storage`, `support::edit_node_file`, and the `support` \
          constants",
     ),
     (
-        "local options",
+        SupportHelper::LocalOptions,
         "`support::local_options` or `support::local_options_with`",
     ),
     (
-        "commissionable-device setup",
+        SupportHelper::CommissionableDeviceSetup,
         "`support::add_commissionable_device` or `support::CommissionableDeviceBuilder`",
     ),
     (
-        "log capture",
+        SupportHelper::LogCapture,
         "`support::EventCapture` and `support::CapturedEvent`",
     ),
     (
-        "attribute read",
+        SupportHelper::AttributeRead,
         "`support::read_attribute_value` or `support::served_value_mismatches`",
+    ),
+    (
+        SupportHelper::UnixSocketDirectory,
+        "`support::ShortSocketDir` (`new` and `socket_path`)",
     ),
 ];
 
-/// The suites that [`support_helper_reimplementations`] checks: the `.rs` files directly in
-/// `crates/matter-rs-server/tests/`, so neither the shared harness under `tests/support/` nor a
-/// file in any other directory, sorted.
-fn matter_rs_server_suites(relative_files: &[PathBuf]) -> Vec<PathBuf> {
-    use std::path::Component;
+/// Each helper of [`WS_CONTROLLER_TEST_SUPPORT`] that a suite must not re-implement, with the
+/// `support` items that provide it. No suite of the crate binds a Unix domain socket, and its only
+/// log capture (`ErrorEventRecorder` in `services_thread_testnodes_and_camera.rs`) stays in its
+/// suite until a second suite needs one.
+const WS_CONTROLLER_SUPPORT_HELPERS: [(SupportHelper, &str); 1] = [(
+    SupportHelper::ScratchDirLifecycle,
+    "`support::ScopedScratchDir` (`new` or `new_in`) and `support::workspace_root`",
+)];
 
+/// A crate whose suites share one harness: the repository-relative directory whose `.rs` files are
+/// the suites, the harness that they include with `mod support;`, and the helpers of that harness
+/// that a suite must not re-implement, each with the `support` items that provide it.
+struct TestHarness {
+    suites_dir: &'static str,
+    support: &'static str,
+    helpers: &'static [(SupportHelper, &'static str)],
+}
+
+impl TestHarness {
+    /// The `support` items that this harness gives for `helper`. Panics when it provides no such
+    /// helper.
+    fn use_instead(&self, helper: SupportHelper) -> &'static str {
+        self.helpers
+            .iter()
+            .find(|&&(provided, _)| provided == helper)
+            .map(|&(_, use_instead)| use_instead)
+            .unwrap_or_else(|| panic!("`{}` provides no {helper} helper", self.support))
+    }
+}
+
+/// One entry per harness. [`support_helper_reimplementations`] checks a suite only for the helpers
+/// of the entry whose `suites_dir` holds it.
+const TEST_HARNESSES: [TestHarness; 2] = [
+    TestHarness {
+        suites_dir: "crates/matter-rs-server/tests",
+        support: MATTER_SERVER_TEST_SUPPORT,
+        helpers: &MATTER_SERVER_SUPPORT_HELPERS,
+    },
+    TestHarness {
+        suites_dir: "crates/rs-matter-ws-controller/tests",
+        support: WS_CONTROLLER_TEST_SUPPORT,
+        helpers: &WS_CONTROLLER_SUPPORT_HELPERS,
+    },
+];
+
+const MATTER_SERVER_HARNESS: &TestHarness = &TEST_HARNESSES[0];
+const WS_CONTROLLER_HARNESS: &TestHarness = &TEST_HARNESSES[1];
+
+/// Whether `file`, a repository-relative path, is a suite of `harness`: a `.rs` file directly in
+/// its `suites_dir`, so neither the harness under `tests/support/` nor a file in any other
+/// directory.
+fn is_harness_suite(harness: &TestHarness, file: &Path) -> bool {
+    file.parent() == Some(Path::new(harness.suites_dir))
+        && file.extension().is_some_and(|extension| extension == "rs")
+}
+
+/// The suites of `harness` among `relative_files`, sorted.
+fn harness_suites(harness: &TestHarness, relative_files: &[PathBuf]) -> Vec<PathBuf> {
     let mut suites: Vec<PathBuf> = relative_files
         .iter()
-        .filter(|file| {
-            let components: Vec<Component<'_>> = file.components().collect();
-            matches!(
-                components.as_slice(),
-                [
-                    Component::Normal(crates),
-                    Component::Normal(package),
-                    Component::Normal(tests),
-                    Component::Normal(_),
-                ] if *crates == "crates" && *package == "matter-rs-server" && *tests == "tests"
-            ) && file.extension().is_some_and(|extension| extension == "rs")
-        })
+        .filter(|file| is_harness_suite(harness, file))
         .cloned()
         .collect();
     suites.sort();
@@ -2372,103 +2471,119 @@ fn calls(code: &str, name: &str) -> bool {
         })
 }
 
-/// The entries of [`SUPPORT_HELPERS`] that `item`, a top-level item that is not a test, re-implements:
-/// - scratch-dir lifecycle: a `Drop` impl that removes a directory, the `test-scratch` directory,
-///   or a workspace root derived from `CARGO_MANIFEST_DIR`;
-/// - recursive copy: a `read_dir` call and a `copy` call in one item;
-/// - golden storage preparation: the path of the golden set or the name of its seal key files or
-///   node file;
-/// - local options: `CliOptions` with the `--listen-address` `127.0.0.1` arguments;
-/// - commissionable-device setup: a `new_with_valid_attestation` call, since
-///   `support::CommissionableDeviceBuilder` takes any change to the device or its Onboarding
-///   Payload;
-/// - log capture: an `impl` of `tracing`'s `Visit`, or of a `Layer` with an `on_event` method;
-/// - attribute read: an `ApiCommand::ReadAttribute` command.
-fn reimplemented_support_helpers(item: &SuiteItem) -> Vec<(&'static str, &'static str)> {
+/// Whether `item`, a top-level item of a suite, re-implements `helper` by the rule that the variant
+/// documents. The match has no catch-all arm, so a new helper does not compile without its rule.
+fn reimplements(helper: SupportHelper, item: &SuiteItem) -> bool {
     let code = item.code.as_str();
-    let mut helpers = Vec::new();
-    if (item.label.starts_with("impl Drop for") && code.contains("remove_dir_all"))
-        || code.contains("\"test-scratch\"")
-        || code.contains("/test-scratch")
-        || code.contains("CARGO_MANIFEST_DIR")
-    {
-        helpers.push(SUPPORT_HELPERS[0]);
+    let outside_tests = !item.is_test;
+    match helper {
+        SupportHelper::ScratchDirLifecycle => {
+            outside_tests
+                && ((item.label.starts_with("impl Drop for") && code.contains("remove_dir_all"))
+                    || code.contains("\"test-scratch\"")
+                    || code.contains("/test-scratch")
+                    || code.contains("CARGO_MANIFEST_DIR"))
+        }
+        SupportHelper::RecursiveCopy => {
+            outside_tests && calls(code, "read_dir") && calls(code, "copy")
+        }
+        SupportHelper::GoldenStoragePreparation => {
+            outside_tests
+                && [
+                    "\"golden-storage\"",
+                    "compat/golden-storage",
+                    "seal-master.key.bin",
+                    "seal-master.key.hex",
+                    "4558762474457838398",
+                ]
+                .iter()
+                .any(|marker| code.contains(marker))
+        }
+        SupportHelper::LocalOptions => {
+            outside_tests
+                && code.contains("CliOptions")
+                && code.contains("\"--listen-address\"")
+                && code.contains("\"127.0.0.1\"")
+        }
+        SupportHelper::CommissionableDeviceSetup => {
+            outside_tests && calls(code, "new_with_valid_attestation")
+        }
+        SupportHelper::LogCapture => {
+            outside_tests
+                && item.label.starts_with("impl")
+                && (item.label.contains("Visit for ")
+                    || (item.label.contains("Layer<") && calls(code, "on_event")))
+        }
+        SupportHelper::AttributeRead => outside_tests && code.contains("ApiCommand::ReadAttribute"),
+        SupportHelper::UnixSocketDirectory => {
+            joins_socket_file_name(code)
+                || (outside_tests && (code.contains("env::temp_dir(") || code.contains("\"/tmp")))
+        }
     }
-    if calls(code, "read_dir") && calls(code, "copy") {
-        helpers.push(SUPPORT_HELPERS[1]);
-    }
-    if [
-        "\"golden-storage\"",
-        "compat/golden-storage",
-        "seal-master.key.bin",
-        "seal-master.key.hex",
-        "4558762474457838398",
-    ]
-    .iter()
-    .any(|marker| code.contains(marker))
-    {
-        helpers.push(SUPPORT_HELPERS[2]);
-    }
-    if code.contains("CliOptions")
-        && code.contains("\"--listen-address\"")
-        && code.contains("\"127.0.0.1\"")
-    {
-        helpers.push(SUPPORT_HELPERS[3]);
-    }
-    if calls(code, "new_with_valid_attestation") {
-        helpers.push(SUPPORT_HELPERS[4]);
-    }
-    if item.label.starts_with("impl")
-        && (item.label.contains("Visit for ")
-            || (item.label.contains("Layer<") && calls(code, "on_event")))
-    {
-        helpers.push(SUPPORT_HELPERS[5]);
-    }
-    if code.contains("ApiCommand::ReadAttribute") {
-        helpers.push(SUPPORT_HELPERS[6]);
-    }
-    helpers
 }
 
-/// Checks `suites`, each the repository-relative path of a suite in `crates/matter-rs-server/tests/`
-/// and its text, and returns one violation for each helper of [`MATTER_SERVER_TEST_SUPPORT`] that a
-/// top-level item re-implements, naming the file, the line, the item, the helper, and the `support`
-/// items to use instead. Test functions and comments are not checked, since a test may build inline
-/// what it tests. An item that only calls `support`, such as a thin same-named wrapper, contains
-/// none of the markers of [`reimplemented_support_helpers`] and passes.
+/// Whether `code` joins a Unix domain socket file name onto a path: `.join("<name>.sock")`, with
+/// any whitespace around the literal.
+fn joins_socket_file_name(code: &str) -> bool {
+    code.match_indices(".join(").any(|(position, call)| {
+        code[position + call.len()..]
+            .trim_start()
+            .strip_prefix('"')
+            .and_then(|literal| literal.split_once('"'))
+            .is_some_and(|(name, rest)| {
+                name.ends_with(".sock") && rest.trim_start().starts_with(')')
+            })
+    })
+}
+
+/// Checks `suites`, each the repository-relative path of a suite and its text, and returns one
+/// violation for each helper of the suite's harness that an item re-implements, naming the file,
+/// the line, the item, the helper, the harness, and the `support` items to use instead. A suite is
+/// checked only for the helpers of the entry of [`TEST_HARNESSES`] whose `suites_dir` holds it, and
+/// comments are not checked. An item that only calls `support`, such as a thin same-named wrapper,
+/// contains none of the markers of [`reimplements`] and passes. Panics on a path that is no suite
+/// of any entry.
 fn support_helper_reimplementations(suites: &[(PathBuf, String)]) -> Vec<String> {
     let mut violations = Vec::new();
     for (path, text) in suites {
+        let harness = TEST_HARNESSES
+            .iter()
+            .find(|harness| is_harness_suite(harness, path))
+            .unwrap_or_else(|| {
+                panic!(
+                    "{} is a suite of no entry of TEST_HARNESSES",
+                    path.display()
+                )
+            });
         for item in suite_items(text) {
-            if item.is_test {
-                continue;
-            }
-            for (helper, use_instead) in reimplemented_support_helpers(&item) {
-                violations.push(format!(
-                    "{}:{}: `{}` re-implements the {helper} of `{MATTER_SERVER_TEST_SUPPORT}`; use \
-                     {use_instead}, directly or through a wrapper that delegates to it",
-                    path.display(),
-                    item.line,
-                    item.label
-                ));
+            for &(helper, use_instead) in harness.helpers {
+                if reimplements(helper, &item) {
+                    violations.push(format!(
+                        "{}:{}: `{}` re-implements the {helper} of `{}`; use {use_instead}, \
+                         directly or through a wrapper that delegates to it",
+                        path.display(),
+                        item.line,
+                        item.label,
+                        harness.support
+                    ));
+                }
             }
         }
     }
     violations
 }
 
-#[test]
-fn matter_rs_server_suites_reuse_the_shared_test_support_helpers() {
+/// Runs [`support_helper_reimplementations`] on the suites of `harness` in the working tree, after
+/// checking that the harness exists and that its suites hold a test function.
+fn live_support_helper_reimplementations(harness: &TestHarness) -> Vec<String> {
     let root = repo_root();
     assert!(
-        root.join(MATTER_SERVER_TEST_SUPPORT).is_file(),
-        "`{MATTER_SERVER_TEST_SUPPORT}` must exist: it provides the helpers this check protects"
+        root.join(harness.support).is_file(),
+        "`{}` must exist: it provides the helpers this check protects",
+        harness.support
     );
     let mut files = Vec::new();
-    collect_files(
-        &root.join("crates").join("matter-rs-server").join("tests"),
-        &mut files,
-    );
+    collect_files(&root.join(harness.suites_dir), &mut files);
     let relative: Vec<PathBuf> = files
         .iter()
         .map(|file| {
@@ -2477,10 +2592,10 @@ fn matter_rs_server_suites_reuse_the_shared_test_support_helpers() {
                 .to_path_buf()
         })
         .collect();
-    let suites: Vec<(PathBuf, String)> = matter_rs_server_suites(&relative)
+    let suites: Vec<(PathBuf, String)> = harness_suites(harness, &relative)
         .into_iter()
         .map(|path| {
-            let text = fs::read_to_string(root.join(&path)).expect("read matter-rs-server suite");
+            let text = fs::read_to_string(root.join(&path)).expect("read suite");
             (path, text)
         })
         .collect();
@@ -2488,14 +2603,29 @@ fn matter_rs_server_suites_reuse_the_shared_test_support_helpers() {
         suites
             .iter()
             .any(|(_, text)| suite_items(text).iter().any(|item| item.is_test)),
-        "no test function found in the suites of crates/matter-rs-server/tests/: {:?}",
+        "no test function found in the suites of {}/: {:?}",
+        harness.suites_dir,
         suites.iter().map(|(path, _)| path).collect::<Vec<_>>()
     );
+    support_helper_reimplementations(&suites)
+}
 
-    let violations = support_helper_reimplementations(&suites);
+#[test]
+fn matter_rs_server_suites_reuse_the_shared_test_support_helpers() {
+    let violations = live_support_helper_reimplementations(MATTER_SERVER_HARNESS);
     assert!(
         violations.is_empty(),
         "suites re-implement helpers of `{MATTER_SERVER_TEST_SUPPORT}`:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn rs_matter_ws_controller_suites_reuse_the_shared_test_support_helpers() {
+    let violations = live_support_helper_reimplementations(WS_CONTROLLER_HARNESS);
+    assert!(
+        violations.is_empty(),
+        "suites re-implement helpers of `{WS_CONTROLLER_TEST_SUPPORT}`:\n{}",
         violations.join("\n")
     );
 }
@@ -2586,16 +2716,17 @@ fn add_device(vnet: &VirtualFabricNetwork) -> String {
     };
     let violations = support_helper_reimplementations(&[(PathBuf::from(path), suite.to_string())]);
     let expected = [
-        ("fn workspace_dir", SUPPORT_HELPERS[0]),
-        ("impl TempDir", SUPPORT_HELPERS[0]),
-        ("impl Drop for TempDir", SUPPORT_HELPERS[0]),
-        ("fn copy_tree", SUPPORT_HELPERS[1]),
-        ("fn golden_copy", SUPPORT_HELPERS[2]),
-        ("fn options", SUPPORT_HELPERS[3]),
-        ("fn add_device", SUPPORT_HELPERS[4]),
+        ("fn workspace_dir", SupportHelper::ScratchDirLifecycle),
+        ("impl TempDir", SupportHelper::ScratchDirLifecycle),
+        ("impl Drop for TempDir", SupportHelper::ScratchDirLifecycle),
+        ("fn copy_tree", SupportHelper::RecursiveCopy),
+        ("fn golden_copy", SupportHelper::GoldenStoragePreparation),
+        ("fn options", SupportHelper::LocalOptions),
+        ("fn add_device", SupportHelper::CommissionableDeviceSetup),
     ];
     assert_eq!(violations.len(), expected.len(), "{violations:#?}");
-    for (violation, (item, (helper, use_instead))) in violations.iter().zip(expected) {
+    for (violation, (item, helper)) in violations.iter().zip(expected) {
+        let use_instead = MATTER_SERVER_HARNESS.use_instead(helper);
         assert!(
             violation.starts_with(&format!("{path}:{}: `{item}` ", line_of(item))),
             "{violation}"
@@ -2673,16 +2804,20 @@ impl Visit for FieldText {
     };
     let violations = support_helper_reimplementations(&[(PathBuf::from(path), suite.to_string())]);
     let expected = [
-        ("fn add_root_endpoint_only_device", SUPPORT_HELPERS[4]),
-        ("async fn read_value", SUPPORT_HELPERS[6]),
+        (
+            "fn add_root_endpoint_only_device",
+            SupportHelper::CommissionableDeviceSetup,
+        ),
+        ("async fn read_value", SupportHelper::AttributeRead),
         (
             "impl<S: Subscriber> Layer<S> for WarningLog",
-            SUPPORT_HELPERS[5],
+            SupportHelper::LogCapture,
         ),
-        ("impl Visit for FieldText", SUPPORT_HELPERS[5]),
+        ("impl Visit for FieldText", SupportHelper::LogCapture),
     ];
     assert_eq!(violations.len(), expected.len(), "{violations:#?}");
-    for (violation, (item, (helper, use_instead))) in violations.iter().zip(expected) {
+    for (violation, (item, helper)) in violations.iter().zip(expected) {
+        let use_instead = MATTER_SERVER_HARNESS.use_instead(helper);
         assert!(
             violation.starts_with(&format!("{path}:{}: `{item}` ", line_of(item))),
             "{violation}"
@@ -2806,6 +2941,379 @@ async fn generate_fixture_set_inline() {
 }
 
 #[test]
+fn bite_support_helper_guardrail_names_ws_controller_scratch_dirs_with_their_own_harness() {
+    // Renamed copies of the scratch directories that the `rs-matter-ws-controller` suites defined
+    // before ticket 44, and a test that builds its own inline.
+    let suite = r##"use std::fs;
+use std::io;
+
+static NEXT_DIR_ID: AtomicU64 = AtomicU64::new(1);
+
+const SCRATCH_ROOT: &str = "target/test-scratch";
+
+fn workspace_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+struct StagingDir {
+    path: PathBuf,
+}
+
+impl StagingDir {
+    fn new(prefix: &str) -> io::Result<Self> {
+        let id = NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed);
+        let path = workspace_dir()
+            .join("target")
+            .join("test-scratch")
+            .join(format!("{prefix}-{}-{id}", std::process::id()));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.path).ok();
+    }
+}
+
+fn crate_scratch_dir(prefix: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(prefix)
+}
+
+#[test]
+fn a_test_may_build_its_scratch_dir_inline() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("test-scratch");
+    fs::create_dir_all(&dir).unwrap();
+    drop(fs::remove_dir_all(&dir));
+}
+"##;
+    let line_of = |declaration: &str| {
+        suite
+            .lines()
+            .position(|line| line.starts_with(declaration))
+            .map(|index| index + 1)
+            .expect("declaration in the synthetic suite")
+    };
+    let items = [
+        "const SCRATCH_ROOT",
+        "fn workspace_dir",
+        "impl StagingDir",
+        "impl Drop for StagingDir",
+        "fn crate_scratch_dir",
+    ];
+    // The same items in a suite of either crate name that crate's harness and its advice, and
+    // only the `matter-rs-server` harness has a short socket directory to point to.
+    let helper = SupportHelper::ScratchDirLifecycle;
+    for (path, harness, other_harness) in [
+        (
+            "crates/rs-matter-ws-controller/tests/synthetic_suite.rs",
+            WS_CONTROLLER_HARNESS,
+            MATTER_SERVER_HARNESS,
+        ),
+        (
+            "crates/matter-rs-server/tests/synthetic_e2e.rs",
+            MATTER_SERVER_HARNESS,
+            WS_CONTROLLER_HARNESS,
+        ),
+    ] {
+        let (support, use_instead) = (harness.support, harness.use_instead(helper));
+        let violations =
+            support_helper_reimplementations(&[(PathBuf::from(path), suite.to_string())]);
+        assert_eq!(violations.len(), items.len(), "{violations:#?}");
+        for (violation, item) in violations.iter().zip(items) {
+            assert!(
+                violation.starts_with(&format!("{path}:{}: `{item}` ", line_of(item))),
+                "{violation}"
+            );
+            assert!(
+                violation.contains(&format!(
+                    "re-implements the {helper} of `{support}`; use {use_instead}, directly"
+                )),
+                "{violation}"
+            );
+            assert!(!violation.contains(other_harness.support), "{violation}");
+            assert_eq!(
+                violation.contains("`support::ShortSocketDir`"),
+                support == MATTER_SERVER_TEST_SUPPORT,
+                "{violation}"
+            );
+        }
+    }
+}
+
+#[test]
+fn bite_support_helper_guardrail_names_unix_socket_dirs_and_socket_paths_joined_in_tests() {
+    // A socket directory under the system temporary directory, and socket file names joined onto
+    // scratch paths, in a helper and in a test, as ticket 39 removed them.
+    let suite = r##"#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use support::ScopedScratchDir;
+
+const SOCKET_ROOT: &str = "/tmp/matter-rs-server";
+
+fn socket_dir(prefix: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("mrs-{prefix}-{}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create socket dir");
+    dir
+}
+
+struct SocketScratch {
+    dir: PathBuf,
+}
+
+impl Drop for SocketScratch {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.dir));
+    }
+}
+
+fn listen_socket_path(scratch: &ScopedScratchDir) -> PathBuf {
+    scratch.path().join("matter.sock")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_graceful_shutdown_unlinks_its_unix_socket() {
+    let scratch = ScopedScratchDir::new_in("e2e", "s6");
+    let sock_path = scratch.path().join(
+        "shutdown.sock"
+    );
+    assert!(!sock_path.exists());
+}
+"##;
+    let path = "crates/matter-rs-server/tests/synthetic_e2e.rs";
+    let line_of = |declaration: &str| {
+        suite
+            .lines()
+            .position(|line| line.starts_with(declaration))
+            .map(|index| index + 1)
+            .expect("declaration in the synthetic suite")
+    };
+    let violations = support_helper_reimplementations(&[(PathBuf::from(path), suite.to_string())]);
+    let expected = [
+        ("const SOCKET_ROOT", SupportHelper::UnixSocketDirectory),
+        ("fn socket_dir", SupportHelper::UnixSocketDirectory),
+        (
+            "impl Drop for SocketScratch",
+            SupportHelper::ScratchDirLifecycle,
+        ),
+        ("fn listen_socket_path", SupportHelper::UnixSocketDirectory),
+        (
+            "async fn e2e_graceful_shutdown_unlinks_its_unix_socket",
+            SupportHelper::UnixSocketDirectory,
+        ),
+    ];
+    assert_eq!(violations.len(), expected.len(), "{violations:#?}");
+    for (violation, (item, helper)) in violations.iter().zip(expected) {
+        let use_instead = MATTER_SERVER_HARNESS.use_instead(helper);
+        assert!(
+            violation.starts_with(&format!("{path}:{}: `{item}` ", line_of(item))),
+            "{violation}"
+        );
+        assert!(
+            violation.contains(&format!(
+                "re-implements the {helper} of `{MATTER_SERVER_TEST_SUPPORT}`; use {use_instead}, \
+                 directly"
+            )),
+            "{violation}"
+        );
+        assert!(
+            violation.contains("`support::ShortSocketDir`"),
+            "{violation}"
+        );
+    }
+}
+
+#[test]
+fn bite_support_helper_guardrail_accepts_short_socket_dirs_and_cli_socket_strings() {
+    // Socket paths from `support::ShortSocketDir::socket_path`, socket paths that are CLI or peer
+    // strings and never joined onto a path, as in `cli_dashboard_and_logging.rs`, and a method
+    // named `temp_dir`.
+    let suite = r##"#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use support::{ScopedScratchDir, ShortSocketDir};
+
+/// A Unix domain socket path as `--listen-address` takes it.
+const UNIX_LISTEN_ADDRESS: &str = "/run/matter.sock";
+
+fn unix_bind_target() -> ResolvedBindTarget {
+    ResolvedBindTarget::Unix(PathBuf::from("/var/run/matter.sock"))
+}
+
+fn shutdown_socket_path(socket_dir: &ShortSocketDir) -> PathBuf {
+    socket_dir.socket_path("shutdown.sock")
+}
+
+fn staging_dir(registry: &OtaUploadRegistry) -> PathBuf {
+    registry.temp_dir().join("uploads")
+}
+
+#[test]
+fn listen_address_env_lists_tcp_and_unix_targets() {
+    let options = options_from_env(&[("LISTEN_ADDRESS", "127.0.0.1, ::1 , /run/matter.sock")]);
+    assert_eq!(options.listen_address[2], "/run/matter.sock".to_string());
+    assert_eq!(normalize_peer_ip("unix:/var/run/matter.sock"), "loopback");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_listens_on_a_short_unix_socket_path() {
+    let scratch = ScopedScratchDir::new_in("e2e", "s1");
+    let socket_dir = ShortSocketDir::new("s1");
+    let sock_path = socket_dir.socket_path("matter.sock");
+    let log_file = scratch.path().join("matter-server.log");
+}
+"##;
+    let violations = support_helper_reimplementations(&[(
+        PathBuf::from("crates/matter-rs-server/tests/synthetic_e2e.rs"),
+        suite.to_string(),
+    )]);
+    assert_eq!(violations, Vec::<String>::new());
+}
+
+#[test]
+fn bite_support_helper_guardrail_accepts_ws_controller_wrappers_and_log_capture() {
+    // Today's adapters over `support` in the `rs-matter-ws-controller` suites (aliases, the
+    // `io::Result` wrapper, and `repo_root`), a wrapper that keeps a directory of its own through
+    // `new_in`, the crate's only log capture, and the ignored fixture generator, which builds its
+    // output directory inline.
+    let suite = r##"#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use support::ScopedScratchDir as ScopedProjectTempDir;
+use support::ScopedScratchDir as ScopedTestDir;
+use support::ScopedScratchDir as TempTestDir;
+use support::{ScopedScratchDir, workspace_root};
+
+/// A scratch directory under `target/test-staging/`, removed on drop.
+struct StagingDir(ScopedScratchDir);
+
+impl StagingDir {
+    fn new(prefix: &str) -> Self {
+        Self(ScopedScratchDir::new_in("test-staging", prefix))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+/// `support::ScopedScratchDir` with the `io::Result` that this suite's tests take with `?`.
+struct ScratchDir(support::ScopedScratchDir);
+
+impl ScratchDir {
+    fn new(prefix: &str) -> io::Result<Self> {
+        Ok(Self(support::ScopedScratchDir::new(prefix)))
+    }
+}
+
+/// The workspace root, under the name that the ignored fixture generator calls.
+fn repo_root() -> PathBuf {
+    workspace_root()
+}
+
+fn ota_fixture_dir() -> PathBuf {
+    repo_root().join("fixtures").join("compat").join("ota")
+}
+
+fn open_config(temp_dir: &TempTestDir, seal: Arc<dyn SecretSeal>) -> ConfigStorage {
+    ConfigStorage::open_with_seal(temp_dir.path(), "server-1-fff1", seal).expect("open config")
+}
+
+/// Records the fields of every `ERROR` event dispatched while it is the default subscriber.
+#[derive(Clone, Default)]
+struct ErrorEventRecorder {
+    events: Arc<Mutex<Vec<String>>>,
+}
+
+struct EventFieldText(String);
+
+impl tracing::field::Visit for EventFieldText {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push_str(&format!("{}={value:?} ", field.name()));
+    }
+}
+
+impl tracing::Subscriber for ErrorEventRecorder {
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut text = EventFieldText(String::new());
+        event.record(&mut text);
+        self.events.lock().unwrap_or_else(|e| e.into_inner()).push(text.0);
+    }
+}
+
+#[test]
+#[ignore = "fixture generator: run manually; writes only under target/test-scratch/"]
+fn generate_synthetic_ota_fixture_image_into_scratch_dir() {
+    let out_dir = repo_root().join("target").join("test-scratch").join("compat-ota-generator");
+    fs::create_dir_all(&out_dir).expect("create generator output dir");
+}
+"##;
+    let violations = support_helper_reimplementations(&[(
+        PathBuf::from("crates/rs-matter-ws-controller/tests/synthetic_suite.rs"),
+        suite.to_string(),
+    )]);
+    assert_eq!(violations, Vec::<String>::new());
+
+    // The same text in a `matter-rs-server` suite re-implements that harness's log capture.
+    let path = "crates/matter-rs-server/tests/synthetic_e2e.rs";
+    let item = "impl tracing::field::Visit for EventFieldText";
+    let line = suite
+        .lines()
+        .position(|line| line.starts_with(item))
+        .map(|index| index + 1)
+        .expect("declaration in the synthetic suite");
+    let helper = SupportHelper::LogCapture;
+    let use_instead = MATTER_SERVER_HARNESS.use_instead(helper);
+    let violations = support_helper_reimplementations(&[(PathBuf::from(path), suite.to_string())]);
+    assert_eq!(violations.len(), 1, "{violations:#?}");
+    assert!(
+        violations[0].starts_with(&format!("{path}:{line}: `{item}` ")),
+        "{violations:#?}"
+    );
+    assert!(
+        violations[0].contains(&format!(
+            "re-implements the {helper} of `{MATTER_SERVER_TEST_SUPPORT}`; use {use_instead}, \
+             directly"
+        )),
+        "{violations:#?}"
+    );
+}
+
+#[test]
+fn bite_support_helper_guardrail_checks_only_the_suites_directly_in_ws_controller_tests() {
+    let files = [
+        "crates/rs-matter-ws-controller/tests/ws_session_and_controller_handler.rs",
+        "crates/rs-matter-ws-controller/tests/support/mod.rs",
+        "crates/rs-matter-ws-controller/tests/README.md",
+        "crates/rs-matter-ws-controller/src/session.rs",
+        "crates/matter-rs-server/tests/e2e_matter_server.rs",
+        "crates/rs-matter-ws-client/tests/repo_guardrails.rs",
+        "crates/rs-matter-ws-controller/tests/compat_wire_formats.rs",
+    ]
+    .map(PathBuf::from);
+    assert_eq!(
+        harness_suites(WS_CONTROLLER_HARNESS, &files),
+        vec![
+            PathBuf::from("crates/rs-matter-ws-controller/tests/compat_wire_formats.rs"),
+            PathBuf::from(
+                "crates/rs-matter-ws-controller/tests/ws_session_and_controller_handler.rs"
+            ),
+        ]
+    );
+}
+
+#[test]
 fn bite_support_helper_guardrail_checks_only_the_suites_directly_in_matter_rs_server_tests() {
     let files = [
         "crates/matter-rs-server/tests/e2e_matter_server.rs",
@@ -2818,7 +3326,7 @@ fn bite_support_helper_guardrail_checks_only_the_suites_directly_in_matter_rs_se
     ]
     .map(PathBuf::from);
     assert_eq!(
-        matter_rs_server_suites(&files),
+        harness_suites(MATTER_SERVER_HARNESS, &files),
         vec![
             PathBuf::from("crates/matter-rs-server/tests/compat_wire_e2e.rs"),
             PathBuf::from("crates/matter-rs-server/tests/e2e_matter_server.rs"),

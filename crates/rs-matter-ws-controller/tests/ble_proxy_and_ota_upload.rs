@@ -1,9 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod support;
+
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -39,42 +39,7 @@ use rs_matter_ws_controller::ota_upload::{
     OtaUploadRegistry, OtaUploadRegistrySnapshot, OtaUploadTicket, normalize_peer_ip,
 };
 
-static NEXT_TEST_DIR_ID: AtomicU64 = AtomicU64::new(1);
-
-struct ScopedTestDir {
-    path: PathBuf,
-}
-
-impl ScopedTestDir {
-    fn new(prefix: &str) -> Self {
-        let id = NEXT_TEST_DIR_ID.fetch_add(1, Ordering::SeqCst);
-        let pid = std::process::id();
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let workspace_root = manifest_dir
-            .parent()
-            .and_then(Path::parent)
-            .expect("workspace root");
-        let path = workspace_root
-            .join("target")
-            .join("test-ota-upload-staging")
-            .join(format!("{prefix}-{pid}-{id}"));
-        if path.exists() {
-            fs::remove_dir_all(&path).ok();
-        }
-        fs::create_dir_all(&path).expect("create test staging dir");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for ScopedTestDir {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.path).ok();
-    }
-}
+use support::ScopedScratchDir as ScopedTestDir;
 
 fn build_valid_ota_image(
     vendor_id: u16,
