@@ -1,0 +1,8 @@
+# Dependency Policy and Upgrades (2026-11-09)
+
+On 2026-11-11, as of `matter-rs-server@ac9937e`, this section moved verbatim from [Dependency Policy and Upgrades](dependency-policy.md) to keep each wiki page under the 20 KB single-read limit.
+
+## Baseline (`matter-rs-server@2de8e5d`)
+
+- On 2026-11-09, at `matter-rs-server@2de8e5d`, the first Schedule 5 dependency review, logged in the Schedule 5 Drift Log of [Toolchain, Edition, and MSRV](toolchain-and-edition.md), found 10 crates behind their latest releases: `base64` 0.22.1, `chacha20poly1305` 0.10.1, `generic-array` 0.14.7, `getrandom` 0.2.17, `hkdf` 0.12.4, `hmac` 0.12.1, `p256` 0.13.2, `rand_core` 0.6.4, `reqwest` 0.12.28, and `sha2` 0.10.9. For nine of them the latest release sat on a semver-incompatible line that resolver 3 would not select on its own, `generic-array` was held back for a reason left unverified, and the review recorded that their major upgrades belonged in a coordinated upstream-first change rather than a downstream-only bump.
+- On 2026-11-10, the Problem Statement of the spec at `matter-rs-server@1cd4f82` weighed the cost of staying behind (missed fixes, a bigger eventual jump, and duplicate release lines already compiled into the server, with `base64` 0.22 and 0.23 side by side) against five reasons the upgrade was not a mechanical bump: the crates sat under persisted and wire formats that had no committed known-answer vector, nine of the 10 were also direct dependencies of `rs-matter-controller`, half of our declarations were dead weight, `reqwest` 0.13 changed its TLS defaults in a way that could break deployments, and every member manifest declared its own versions.
