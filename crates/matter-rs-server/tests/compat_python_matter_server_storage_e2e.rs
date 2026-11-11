@@ -87,18 +87,13 @@ const TIMESTAMPS: &str = "ticket 31 item B (closed): ADR-0002 Guardrail 1 render
      YYYY-MM-DDTHH:MM:SS.mmm000 with the milliseconds truncated; python-matter-server serves \
      orjson's microseconds, and no fraction when it is zero";
 
-/// Why the subject of the migrated RCAC and ICAC differs.
-const CERTIFICATE_SUBJECT: &str = "ticket 28 (open), decision 3: migration re-mints the RCAC and \
-     ICAC with a Fabric ID in their subject; it is to keep the subject of the certificate it \
-     replaces, which has none";
-
 /// Why the serial and validity of the migrated RCAC and ICAC differ.
-const CERTIFICATE_SERIAL_AND_VALIDITY: &str = "ticket 28 (open), decision 4: the re-minted RCAC \
+const CERTIFICATE_SERIAL_AND_VALIDITY: &str = "ticket 28 (closed), decision 4: the re-minted RCAC \
      and ICAC keep the serial and validity that rs-matter-controller mints (2022-03-07 to \
      2042-03-07), not the CHIP SDK's (serial 1, 2021-01-01 to 2030-12-30)";
 
 /// Why the key identifiers of the migrated RCAC and ICAC differ.
-const CERTIFICATE_KEY_IDENTIFIERS: &str = "ticket 28 (open), blocked upstream: \
+const CERTIFICATE_KEY_IDENTIFIERS: &str = "ticket 28 (closed), blocked upstream: \
      rs-matter-controller derives key identifiers from a truncated SHA-256 where the CHIP SDK \
      uses SHA-1, and CertBuilder::build takes no key identifier";
 
@@ -151,8 +146,6 @@ const PENDING: &[Pending] = &[
     node_field(STORAGE_MULTI_FABRIC, 5, "available", AVAILABILITY),
     node_field(STORAGE_MULTI_FABRIC, 5, "date_commissioned", TIMESTAMPS),
     node_field(STORAGE_MULTI_FABRIC, 5, "last_interview", TIMESTAMPS),
-    certificate_field("rcac", "subject", CERTIFICATE_SUBJECT),
-    certificate_field("icac", "subject", CERTIFICATE_SUBJECT),
     certificate_field("rcac", "serial", CERTIFICATE_SERIAL_AND_VALIDITY),
     certificate_field("icac", "serial", CERTIFICATE_SERIAL_AND_VALIDITY),
     certificate_field(
@@ -447,8 +440,8 @@ fn compare_certificates(
 /// `storage-ha`, migrated with `--vendorid 4939 --fabricid 2` as the Home Assistant add-on runs
 /// python-matter-server, serves the expected Server Info, and every node field and attribute
 /// through `start_listening` and `read_attribute`, except the [`PENDING`] ones, which still differ.
-/// A newly commissioned device receives an RCAC and an ICAC with the python-matter-server CA keys;
-/// their other fields are pending (ticket 28).
+/// A newly commissioned device receives an RCAC and an ICAC with the python-matter-server CA keys
+/// and subjects; their serial, validity, and key identifiers are pending (ticket 28).
 #[tokio::test]
 async fn python_matter_server_ha_storage_serves_what_python_matter_server_served() {
     let fixture_bytes_before = snapshot_tree(&python_matter_server_set_dir());

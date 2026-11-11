@@ -23,7 +23,7 @@ use rs_matter_controller::rs_matter::cert::{
 };
 use rs_matter_controller::rs_matter::crypto::{
     CanonPkcPublicKey, CanonPkcPublicKeyRef, CanonPkcSecretKey, PKC_PRIVKEY_LEN, PKC_PUBKEY_LEN,
-    PKC_SIGNATURE_LEN, compute_key_identifier, derive_compressed_fabric_id, public_key_from_secret,
+    PKC_SIGNATURE_LEN, derive_compressed_fabric_id, public_key_from_secret,
 };
 use rs_matter_controller::rs_matter::onboard::{cac::Cac, noc::Noc};
 use rs_matter_controller::rs_matter::tlv::TlvValue;
@@ -242,7 +242,7 @@ impl ChipConfigData {
             raw_path.to_path_buf()
         };
         let bytes = fs::read(&file_path).map_err(|e| LegacyMigrationError::Io(e.to_string()))?;
-        Self::from_json_bytes(&bytes)
+        Self::from_json_bytes(&bytes).map_err(|e| with_certificate_context(e, file_path.display()))
     }
 
     /// Parse `ChipConfigData` from raw UTF-8 JSON bytes.
@@ -323,15 +323,15 @@ impl ChipConfigData {
 
                 match sub_key {
                     "n" => {
-                        let cert_tlv = parse_matter_or_der_cert(&raw)?;
+                        let cert_tlv = parse_chip_json_cert(key, &raw)?;
                         fabric_entry.noc_tlv = Some(cert_tlv);
                     }
                     "i" => {
-                        let cert_tlv = parse_matter_or_der_cert(&raw)?;
+                        let cert_tlv = parse_chip_json_cert(key, &raw)?;
                         fabric_entry.icac_tlv = Some(cert_tlv);
                     }
                     "r" => {
-                        let cert_tlv = parse_matter_or_der_cert(&raw)?;
+                        let cert_tlv = parse_chip_json_cert(key, &raw)?;
                         fabric_entry.rcac_tlv = Some(cert_tlv);
                     }
                     "m" => {
@@ -388,7 +388,7 @@ impl ChipConfigData {
             if let Some(idx_str) = key.strip_prefix("ExampleCARootCert")
                 && let Ok(set_idx) = idx_str.parse::<u32>()
             {
-                let cert_tlv = parse_matter_or_der_cert(&raw)?;
+                let cert_tlv = parse_chip_json_cert(key, &raw)?;
                 let decoded = DecodedMatterCert::decode_tlv(&cert_tlv).map_err(|e| {
                     LegacyMigrationError::Certificate(format!(
                         "failed to decode RCAC TLV in `{key}`: {e}"
@@ -445,7 +445,7 @@ impl ChipConfigData {
                 .or_else(|| key.strip_prefix("ExampleICACert"))
                 && let Ok(set_idx) = idx_str.parse::<u32>()
             {
-                let cert_tlv = parse_matter_or_der_cert(&raw)?;
+                let cert_tlv = parse_chip_json_cert(key, &raw)?;
                 let decoded = DecodedMatterCert::decode_tlv(&cert_tlv).map_err(|e| {
                     LegacyMigrationError::Certificate(format!(
                         "failed to decode ICAC TLV in `{key}`: {e}"
@@ -1281,6 +1281,11 @@ fn read_asn1_element<'a>(
 /// - Matter TLV (`0x15 ...`, either `rs-matter` canonical TLV or CHIP SDK Matter Spec 6.5.2 TLV), or
 /// - ASN.1 DER (`0x30 ...`, either `rs-matter` X.509 DER wrapper or standard X.509 DER),
 ///   returning normalized canonical `DecodedMatterCert` TLV bytes (`<= MAX_CERT_TLV_LEN`).
+///
+/// A CHIP SDK certificate keeps the fields it holds, its key identifiers among them. One that
+/// lacks a field that `DecodedMatterCert` keeps is rejected with
+/// [`LegacyMigrationError::Certificate`] naming the field, never completed with a derived or
+/// default value.
 pub fn parse_matter_or_der_cert(cert_bytes: &[u8]) -> Result<Vec<u8>, LegacyMigrationError> {
     let first = *cert_bytes.first().ok_or_else(|| {
         LegacyMigrationError::Certificate("certificate buffer must not be empty".to_string())
@@ -1312,300 +1317,627 @@ pub fn parse_matter_or_der_cert(cert_bytes: &[u8]) -> Result<Vec<u8>, LegacyMigr
     )))
 }
 
+/// [`parse_matter_or_der_cert`] for the `sdk-config` entry `key` of `chip.json`: a rejected
+/// certificate's error names the key.
+fn parse_chip_json_cert(key: &str, raw: &[u8]) -> Result<Vec<u8>, LegacyMigrationError> {
+    parse_matter_or_der_cert(raw).map_err(|e| with_certificate_context(e, format_args!("`{key}`")))
+}
+
+/// The two forms of a certificate in `chip.json`; every certificate error message starts with one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CertificateForm {
+    /// The Matter certificate TLV format of `f/<idx>/r`, `f/<idx>/i`, and `f/<idx>/n`.
+    MatterTlv,
+    /// X.509 DER, the form of `ExampleCARootCert<N>` and `ExampleCAIntermediateCert<N>`.
+    X509,
+}
+
+impl std::fmt::Display for CertificateForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::MatterTlv => "Matter TLV",
+            Self::X509 => "X.509",
+        })
+    }
+}
+
+/// A certificate error whose message reads `<form> certificate <detail>`.
+fn certificate_error(
+    form: CertificateForm,
+    detail: impl std::fmt::Display,
+) -> LegacyMigrationError {
+    LegacyMigrationError::Certificate(format!("{form} certificate {detail}"))
+}
+
+/// The error for a certificate in `form` without `field`.
+fn missing_certificate_field(form: CertificateForm, field: &str) -> LegacyMigrationError {
+    certificate_error(form, format_args!("has no {field}"))
+}
+
+/// Decode a certificate in the Matter certificate TLV format that the CHIP SDK writes to
+/// `f/<idx>/r`, `f/<idx>/i`, and `f/<idx>/n` (Matter Core Specification Section 6.5.2, with the
+/// tags of CHIP SDK `src/credentials/CHIPCert.h:68-86` at `v1.4.2.0`), keeping each field as the
+/// certificate holds it. A not-after of 0 means no well-defined expiration and stays 0. A
+/// certificate without a field that `DecodedMatterCert` keeps is rejected, never completed with a
+/// derived or default value; the CHIP SDK itself refuses a certificate without both key
+/// identifiers (`src/credentials/CHIPCert.cpp:141-144` at `v1.4.2.0`).
 fn decode_chip_spec_tlv_cert(bytes: &[u8]) -> Result<DecodedMatterCert, LegacyMigrationError> {
-    let root = decode_matter_tlv_any(bytes)?;
+    let form = CertificateForm::MatterTlv;
+    let root = decode_matter_tlv_any(bytes).map_err(|e| match e {
+        LegacyMigrationError::Tlv(message) => {
+            certificate_error(form, format_args!("is not valid TLV: {message}"))
+        }
+        other => other,
+    })?;
     let TlvValue::Struct(fields) = root else {
-        return Err(LegacyMigrationError::Certificate(
-            "Matter TLV certificate root must be a Struct".to_string(),
-        ));
+        return Err(certificate_error(form, "root is not a TLV structure"));
     };
 
-    let mut serial_num = vec![1u8];
-    let mut issuer_rcac_id = None;
-    let mut issuer_icac_id = None;
-    let mut not_before = 700_000_000u32;
-    let mut not_after = 1_331_152_000u32;
-    let mut subj_node_id = None;
-    let mut subj_icac_id = None;
-    let mut subj_rcac_id = None;
-    let mut subj_fabric_id = None;
-    let mut subj_cat_ids = Vec::new();
+    let mut serial_num = None;
+    let mut issuer = None;
+    let mut not_before = None;
+    let mut not_after = None;
+    let mut subject = None;
     let mut pubkey = None;
     let mut subject_key_id = None;
     let mut authority_key_id = None;
-    let mut signature = [0u8; PKC_SIGNATURE_LEN];
-
-    for (tag, val) in fields {
-        match (tag, val) {
-            (1, TlvValue::Octets(s)) => serial_num = s,
-            (3, TlvValue::List(dn)) => {
-                for (dn_tag, dn_val) in dn {
-                    match (dn_tag.unwrap_or(0), dn_val) {
-                        (19, TlvValue::Unsigned(u)) => issuer_icac_id = Some(u),
-                        (20, TlvValue::Unsigned(u)) => issuer_rcac_id = Some(u),
-                        _ => {}
-                    }
-                }
+    let mut signature = None;
+    for (tag, value) in fields {
+        match (tag, value) {
+            (1, TlvValue::Octets(serial)) if !serial.is_empty() => serial_num = Some(serial),
+            (3, dn) => issuer = Some(matter_dn_from_tlv(dn)?),
+            (4, TlvValue::Unsigned(seconds)) => {
+                not_before = Some(tlv_certificate_time(seconds, "not-before")?);
             }
-            (3, TlvValue::Struct(dn)) => {
-                for (dn_tag, dn_val) in dn {
-                    match (dn_tag, dn_val) {
-                        (19, TlvValue::Unsigned(u)) => issuer_icac_id = Some(u),
-                        (20, TlvValue::Unsigned(u)) => issuer_rcac_id = Some(u),
-                        _ => {}
-                    }
-                }
+            (5, TlvValue::Unsigned(seconds)) => {
+                not_after = Some(tlv_certificate_time(seconds, "not-after")?);
             }
-            (4, TlvValue::Unsigned(u)) => not_before = u32::try_from(u).unwrap_or(700_000_000),
-            (5, TlvValue::Unsigned(u)) => {
-                not_after = if u == 0 {
-                    1_331_152_000
-                } else {
-                    u32::try_from(u).unwrap_or(1_331_152_000)
-                };
-            }
-            (6, TlvValue::List(dn)) => {
-                for (dn_tag, dn_val) in dn {
-                    match (dn_tag.unwrap_or(0), dn_val) {
-                        (17, TlvValue::Unsigned(u)) => subj_node_id = Some(u),
-                        (19, TlvValue::Unsigned(u)) => subj_icac_id = Some(u),
-                        (20, TlvValue::Unsigned(u)) => subj_rcac_id = Some(u),
-                        (21, TlvValue::Unsigned(u)) => subj_fabric_id = Some(u),
-                        (22, TlvValue::Unsigned(u)) => {
-                            if let Ok(c) = u32::try_from(u) {
-                                subj_cat_ids.push(c);
-                            }
+            (6, dn) => subject = Some(matter_dn_from_tlv(dn)?),
+            (9, TlvValue::Octets(key)) => pubkey = Some(p256_public_key(form, &key)?),
+            // Extensions: 1 basic constraints, 2 key usage, 3 extended key usage, 4 subject key
+            // identifier, 5 authority key identifier, 6 future extension.
+            (10, extensions) => {
+                let extensions = tlv_tagged_elements(extensions)
+                    .ok_or_else(|| certificate_error(form, "extensions are not a list"))?;
+                for (extension_tag, extension) in extensions {
+                    let TlvValue::Octets(id) = extension else {
+                        continue;
+                    };
+                    match extension_tag {
+                        4 => {
+                            subject_key_id =
+                                Some(key_identifier(form, "subject key identifier", &id)?);
+                        }
+                        5 => {
+                            authority_key_id =
+                                Some(key_identifier(form, "authority key identifier", &id)?);
                         }
                         _ => {}
                     }
                 }
             }
-            (6, TlvValue::Struct(dn)) => {
-                for (dn_tag, dn_val) in dn {
-                    match (dn_tag, dn_val) {
-                        (17, TlvValue::Unsigned(u)) => subj_node_id = Some(u),
-                        (19, TlvValue::Unsigned(u)) => subj_icac_id = Some(u),
-                        (20, TlvValue::Unsigned(u)) => subj_rcac_id = Some(u),
-                        (21, TlvValue::Unsigned(u)) => subj_fabric_id = Some(u),
-                        (22, TlvValue::Unsigned(u)) => {
-                            if let Ok(c) = u32::try_from(u) {
-                                subj_cat_ids.push(c);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            (9, TlvValue::Octets(pk)) => {
-                pubkey = <[u8; PKC_PUBKEY_LEN]>::try_from(pk.as_slice()).ok();
-            }
-            (10, TlvValue::List(exts)) => {
-                for (ext_tag, ext_val) in exts {
-                    match (ext_tag.unwrap_or(0), ext_val) {
-                        (2, TlvValue::Octets(skid)) => {
-                            subject_key_id = <[u8; 20]>::try_from(skid.as_slice()).ok();
-                        }
-                        (3, TlvValue::Struct(akid_fields)) => {
-                            for (atag, aval) in akid_fields {
-                                if atag == 1
-                                    && let TlvValue::Octets(akid) = aval
-                                {
-                                    authority_key_id = <[u8; 20]>::try_from(akid.as_slice()).ok();
-                                }
-                            }
-                        }
-                        (3, TlvValue::Octets(akid)) => {
-                            authority_key_id = <[u8; 20]>::try_from(akid.as_slice()).ok();
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            (10, TlvValue::Struct(exts)) => {
-                for (ext_tag, ext_val) in exts {
-                    match (ext_tag, ext_val) {
-                        (2, TlvValue::Octets(skid)) => {
-                            subject_key_id = <[u8; 20]>::try_from(skid.as_slice()).ok();
-                        }
-                        (3, TlvValue::Struct(akid_fields)) => {
-                            for (atag, aval) in akid_fields {
-                                if atag == 1
-                                    && let TlvValue::Octets(akid) = aval
-                                {
-                                    authority_key_id = <[u8; 20]>::try_from(akid.as_slice()).ok();
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            (11, TlvValue::Octets(sig)) => {
-                if let Ok(arr) = <[u8; PKC_SIGNATURE_LEN]>::try_from(sig.as_slice()) {
-                    signature = arr;
-                }
+            (11, TlvValue::Octets(raw)) => {
+                signature = Some(<[u8; PKC_SIGNATURE_LEN]>::try_from(raw.as_slice()).map_err(
+                    |_| {
+                        certificate_error(
+                            form,
+                            format_args!(
+                                "signature is {} bytes, not {PKC_SIGNATURE_LEN}",
+                                raw.len()
+                            ),
+                        )
+                    },
+                )?);
             }
             _ => {}
         }
     }
 
-    let pubkey = pubkey.ok_or_else(|| {
-        LegacyMigrationError::Certificate(
-            "Matter TLV certificate missing 65-byte pubkey".to_string(),
-        )
-    })?;
-    if not_after <= not_before {
-        not_after = not_before.saturating_add(631_152_000);
+    let missing = |field: &str| missing_certificate_field(form, field);
+    let issuer = issuer.ok_or_else(|| missing("issuer (tag 3)"))?;
+    Ok(DecodedMatterCert {
+        serial_num: serial_num.ok_or_else(|| missing("serial number (tag 1)"))?,
+        issuer_rcac_id: issuer.rcac_id,
+        issuer_icac_id: issuer.icac_id,
+        not_before: not_before.ok_or_else(|| missing("not-before time (tag 4)"))?,
+        not_after: not_after.ok_or_else(|| missing("not-after time (tag 5)"))?,
+        subject: subject
+            .ok_or_else(|| missing("subject (tag 6)"))?
+            .into_subject(form)?,
+        pubkey: pubkey.ok_or_else(|| missing("public key (tag 9)"))?,
+        subject_key_id: subject_key_id
+            .ok_or_else(|| missing("subject key identifier (extension tag 4)"))?,
+        authority_key_id: authority_key_id
+            .ok_or_else(|| missing("authority key identifier (extension tag 5)"))?,
+        signature: signature.ok_or_else(|| missing("signature (tag 11)"))?,
+    })
+}
+
+/// Decode an X.509 DER certificate that the CHIP SDK issued and python-matter-server keeps as
+/// `ExampleCARootCert<N>` or `ExampleCAIntermediateCert<N>` (RFC 5280 Section 4.1), reading every
+/// field that `DecodedMatterCert` keeps from the certificate: the serial, the Matter attributes of
+/// issuer and subject, the validity, the P-256 public key, the subject and authority key
+/// identifiers, and the signature as raw `r || s`. A certificate without one of them is rejected,
+/// as [`decode_chip_spec_tlv_cert`] rejects it.
+fn decode_asn1_der_matter_cert(der: &[u8]) -> Result<DecodedMatterCert, LegacyMigrationError> {
+    let form = CertificateForm::X509;
+    let mut encoded = DerReader::new(der);
+    let mut certificate = encoded.enter(0x30, "certificate SEQUENCE")?;
+    encoded.finish("certificate")?;
+    let mut tbs = certificate.enter(0x30, "tbsCertificate")?;
+    certificate.next(0x30, "signature algorithm")?;
+    let signature = certificate.next(0x03, "signature")?;
+    certificate.finish("certificate SEQUENCE")?;
+
+    // tbsCertificate: [0] version, serialNumber, signature, issuer, validity, subject,
+    // subjectPublicKeyInfo, then [1] and [2] unique IDs and [3] extensions.
+    if tbs.peek_tag() == Some(0xA0) {
+        tbs.next(0xA0, "version")?;
+    }
+    let serial_num = tbs.next(0x02, "serial number")?.to_vec();
+    if serial_num.is_empty() {
+        return Err(missing_certificate_field(form, "serial number"));
+    }
+    tbs.next(0x30, "signature algorithm")?;
+    let issuer = x509_matter_dn(tbs.enter(0x30, "issuer")?)?;
+    let mut validity = tbs.enter(0x30, "validity")?;
+    let subject = x509_matter_dn(tbs.enter(0x30, "subject")?)?.into_subject(form)?;
+    let mut public_key_info = tbs.enter(0x30, "subject public key info")?;
+
+    let not_before = x509_time_to_matter_epoch(&mut validity, "not-before")?;
+    let not_after = x509_time_to_matter_epoch(&mut validity, "not-after")?;
+
+    public_key_info.next(0x30, "public key algorithm")?;
+    let public_key = public_key_info.next(0x03, "public key")?;
+    let pubkey = p256_public_key(form, bit_string_bytes(public_key, "public key")?)?;
+
+    let mut subject_key_id = None;
+    let mut authority_key_id = None;
+    while !tbs.is_done() {
+        let (field_tag, field) = tbs.next_any()?;
+        if field_tag != 0xA3 {
+            continue;
+        }
+        let mut extensions = DerReader::new(field).enter(0x30, "extensions")?;
+        while !extensions.is_done() {
+            // Extension ::= SEQUENCE { extnID, critical BOOLEAN DEFAULT FALSE, extnValue }
+            let mut extension = extensions.enter(0x30, "extension")?;
+            let oid = extension.next(0x06, "extension ID")?;
+            if extension.peek_tag() == Some(0x01) {
+                extension.next(0x01, "extension criticality")?;
+            }
+            let mut value = extension.enter(0x04, "extension value")?;
+            match oid {
+                // 2.5.29.14: SubjectKeyIdentifier ::= KeyIdentifier (OCTET STRING)
+                [0x55, 0x1D, 0x0E] => {
+                    let id = value.next(0x04, "subject key identifier")?;
+                    subject_key_id = Some(key_identifier(form, "subject key identifier", id)?);
+                }
+                // 2.5.29.35: AuthorityKeyIdentifier ::= SEQUENCE { keyIdentifier [0] .. }
+                [0x55, 0x1D, 0x23] => {
+                    let mut fields = value.enter(0x30, "authority key identifier")?;
+                    while !fields.is_done() {
+                        let (tag, body) = fields.next_any()?;
+                        if tag == 0x80 {
+                            authority_key_id =
+                                Some(key_identifier(form, "authority key identifier", body)?);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
-    let subject = if let Some(node_id) = subj_node_id {
-        MatterCertSubject::Noc {
-            node_id,
-            fabric_id: subj_fabric_id.unwrap_or(1),
-            cat_ids: subj_cat_ids,
-        }
-    } else if let Some(icac_id) = subj_icac_id {
-        MatterCertSubject::Icac {
-            icac_id,
-            fabric_id: subj_fabric_id,
-        }
-    } else {
-        MatterCertSubject::Rcac {
-            rcac_id: subj_rcac_id.unwrap_or(1),
-            fabric_id: subj_fabric_id,
-        }
-    };
-
-    let skid = subject_key_id.unwrap_or_else(|| compute_key_identifier(&pubkey));
-    let akid = authority_key_id.unwrap_or(skid);
-
+    let missing = |field: &str| missing_certificate_field(form, field);
     Ok(DecodedMatterCert {
         serial_num,
-        issuer_rcac_id: issuer_rcac_id.or(subj_rcac_id),
-        issuer_icac_id,
+        issuer_rcac_id: issuer.rcac_id,
+        issuer_icac_id: issuer.icac_id,
         not_before,
         not_after,
         subject,
         pubkey,
-        subject_key_id: skid,
-        authority_key_id: akid,
-        signature,
+        subject_key_id: subject_key_id
+            .ok_or_else(|| missing("subject key identifier (extension 2.5.29.14)"))?,
+        authority_key_id: authority_key_id
+            .ok_or_else(|| missing("authority key identifier (extension 2.5.29.35)"))?,
+        signature: ecdsa_signature_to_raw(bit_string_bytes(signature, "signature")?)?,
     })
 }
 
-fn decode_asn1_der_matter_cert(der: &[u8]) -> Result<DecodedMatterCert, LegacyMigrationError> {
-    let mut pos = 0usize;
-    let (outer_tag, outer_body) = read_asn1_element(der, &mut pos)?;
-    if outer_tag != 0x30 {
-        return Err(LegacyMigrationError::Certificate(
-            "X.509 DER certificate must start with SEQUENCE (0x30)".to_string(),
-        ));
+/// A cursor over the DER elements of one encoded value, such as an X.509 certificate or the body
+/// of one of its SEQUENCEs. Its errors read as those of an X.509 certificate.
+struct DerReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> DerReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
     }
 
-    // Search for uncompressed P-256 public key bit string: `03 42 00 04 <64 bytes>`
-    let pubkey = find_uncompressed_p256_pubkey_in_der(outer_body).ok_or_else(|| {
-        LegacyMigrationError::Certificate(
-            "X.509 DER certificate missing uncompressed P-256 public key".to_string(),
+    /// Whether every element has been read.
+    fn is_done(&self) -> bool {
+        self.pos >= self.bytes.len()
+    }
+
+    /// The tag of the next element, if there is one.
+    fn peek_tag(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    /// The tag and body of the next element, whatever its tag.
+    fn next_any(&mut self) -> Result<(u8, &'a [u8]), LegacyMigrationError> {
+        read_asn1_element(self.bytes, &mut self.pos).map_err(|e| match e {
+            LegacyMigrationError::Certificate(message) => certificate_error(
+                CertificateForm::X509,
+                format_args!("is not valid DER: {message}"),
+            ),
+            other => other,
+        })
+    }
+
+    /// The body of the next element, which must carry `tag`; `what` names it in the error.
+    fn next(&mut self, tag: u8, what: &str) -> Result<&'a [u8], LegacyMigrationError> {
+        if self.is_done() {
+            return Err(missing_certificate_field(CertificateForm::X509, what));
+        }
+        let (found, body) = self.next_any()?;
+        if found != tag {
+            return Err(certificate_error(
+                CertificateForm::X509,
+                format_args!("{what} has DER tag 0x{found:02x}, expected 0x{tag:02x}"),
+            ));
+        }
+        Ok(body)
+    }
+
+    /// A reader over the body of the next element, which must carry `tag`.
+    fn enter(&mut self, tag: u8, what: &str) -> Result<Self, LegacyMigrationError> {
+        self.next(tag, what).map(Self::new)
+    }
+
+    /// Fail unless every element of `what` has been read.
+    fn finish(&self, what: &str) -> Result<(), LegacyMigrationError> {
+        if self.is_done() {
+            Ok(())
+        } else {
+            Err(certificate_error(
+                CertificateForm::X509,
+                format_args!("{what} has bytes after its last element"),
+            ))
+        }
+    }
+}
+
+/// The Matter attributes of a certificate's subject or issuer that `DecodedMatterCert` keeps: node,
+/// ICAC, RCAC, and Fabric IDs and CASE Authenticated Tags. Other attributes are not kept.
+#[derive(Debug, Default)]
+struct MatterDnIds {
+    node_id: Option<u64>,
+    icac_id: Option<u64>,
+    rcac_id: Option<u64>,
+    fabric_id: Option<u64>,
+    cat_ids: Vec<u32>,
+}
+
+impl MatterDnIds {
+    /// Keep the Matter attribute with the certificate TLV context `tag` (CHIP SDK
+    /// `src/lib/asn1/gen_asn1oid.py:137-148` at `v1.4.2.0`: 17 node ID, 19 ICAC ID, 20 RCAC ID, 21
+    /// Fabric ID, 22 CASE Authenticated Tag). Other attributes, such as the firmware signing ID
+    /// (18), are not kept.
+    fn keep(
+        &mut self,
+        form: CertificateForm,
+        tag: u8,
+        value: u64,
+    ) -> Result<(), LegacyMigrationError> {
+        match tag {
+            17 => self.node_id = Some(value),
+            19 => self.icac_id = Some(value),
+            20 => self.rcac_id = Some(value),
+            21 => self.fabric_id = Some(value),
+            22 => self.cat_ids.push(u32::try_from(value).map_err(|_| {
+                certificate_error(
+                    form,
+                    format_args!("CASE Authenticated Tag 0x{value:x} does not fit 32 bits"),
+                )
+            })?),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The subject that these attributes name: a NOC (node and Fabric ID), an ICAC, or an RCAC.
+    fn into_subject(
+        self,
+        form: CertificateForm,
+    ) -> Result<MatterCertSubject, LegacyMigrationError> {
+        if let Some(node_id) = self.node_id {
+            let fabric_id = self.fabric_id.ok_or_else(|| {
+                missing_certificate_field(form, "NOC subject Fabric ID (matter-fabric-id)")
+            })?;
+            return Ok(MatterCertSubject::Noc {
+                node_id,
+                fabric_id,
+                cat_ids: self.cat_ids,
+            });
+        }
+        if let Some(icac_id) = self.icac_id {
+            return Ok(MatterCertSubject::Icac {
+                icac_id,
+                fabric_id: self.fabric_id,
+            });
+        }
+        if let Some(rcac_id) = self.rcac_id {
+            return Ok(MatterCertSubject::Rcac {
+                rcac_id,
+                fabric_id: self.fabric_id,
+            });
+        }
+        Err(missing_certificate_field(
+            form,
+            "subject node, ICAC, or RCAC ID (matter-node-id, matter-icac-id, or matter-rcac-id)",
+        ))
+    }
+}
+
+/// Prefix the message of a certificate or TLV error with `context`, the `chip.json` file or the
+/// `sdk-config` key it came from, so that a rejected certificate names where it is.
+fn with_certificate_context(
+    error: LegacyMigrationError,
+    context: impl std::fmt::Display,
+) -> LegacyMigrationError {
+    match error {
+        LegacyMigrationError::Certificate(message) => {
+            LegacyMigrationError::Certificate(format!("{context}: {message}"))
+        }
+        LegacyMigrationError::Tlv(message) => {
+            LegacyMigrationError::Tlv(format!("{context}: {message}"))
+        }
+        other => other,
+    }
+}
+
+/// The elements of a TLV list or structure under their context tags. Anonymous elements, which
+/// the distinguished names and extensions of a certificate do not use, read as tag 0.
+fn tlv_tagged_elements(value: TlvValue) -> Option<Vec<(u8, TlvValue)>> {
+    match value {
+        TlvValue::List(items) => Some(
+            items
+                .into_iter()
+                .map(|(tag, item)| (tag.unwrap_or(0), item))
+                .collect(),
+        ),
+        TlvValue::Struct(fields) => Some(fields),
+        _ => None,
+    }
+}
+
+/// The Matter attributes of a distinguished name in the Matter certificate TLV format: a list of
+/// attributes under their context tags, a Matter attribute being an unsigned integer.
+fn matter_dn_from_tlv(dn: TlvValue) -> Result<MatterDnIds, LegacyMigrationError> {
+    let form = CertificateForm::MatterTlv;
+    let attributes = tlv_tagged_elements(dn)
+        .ok_or_else(|| certificate_error(form, "distinguished name is not a list"))?;
+    let mut ids = MatterDnIds::default();
+    for (tag, value) in attributes {
+        if let TlvValue::Unsigned(id) = value {
+            ids.keep(form, tag, id)?;
+        }
+    }
+    Ok(ids)
+}
+
+/// A certificate time of the Matter certificate TLV format: 32-bit Matter epoch seconds.
+fn tlv_certificate_time(seconds: u64, field: &str) -> Result<u32, LegacyMigrationError> {
+    u32::try_from(seconds).map_err(|_| {
+        certificate_error(
+            CertificateForm::MatterTlv,
+            format_args!("{field} time {seconds} does not fit 32 bits"),
         )
-    })?;
-
-    // Extract Matter OIDs if present: `2B 06 01 04 01 82 A2 7C 01 <01..06>`
-    // 1 = node-id, 3 = icac-id, 4 = rcac-id, 5 = fabric-id
-    let mut rcac_id = None;
-    let mut icac_id = None;
-    let mut node_id = None;
-    let mut fabric_id = None;
-
-    let matter_oid_prefix: [u8; 9] = [0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0xA2, 0x7C, 0x01];
-    for idx in 0..outer_body.len().saturating_sub(matter_oid_prefix.len() + 3) {
-        if outer_body[idx..idx + matter_oid_prefix.len()] == matter_oid_prefix {
-            let attr_type = outer_body[idx + matter_oid_prefix.len()];
-            let val_pos = idx + matter_oid_prefix.len() + 1;
-            let mut cursor = val_pos;
-            if let Ok((_vtag, vbody)) = read_asn1_element(outer_body, &mut cursor)
-                && let Some(parsed_u64) = parse_asn1_oid_value_u64(vbody)
-            {
-                match attr_type {
-                    1 => node_id = Some(parsed_u64),
-                    3 => icac_id = Some(parsed_u64),
-                    4 => {
-                        if rcac_id.is_none() {
-                            rcac_id = Some(parsed_u64);
-                        }
-                    }
-                    5 => fabric_id = Some(parsed_u64),
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    let subject = if let Some(nid) = node_id {
-        MatterCertSubject::Noc {
-            node_id: nid,
-            fabric_id: fabric_id.unwrap_or(1),
-            cat_ids: Vec::new(),
-        }
-    } else if let Some(iid) = icac_id {
-        MatterCertSubject::Icac {
-            icac_id: iid,
-            fabric_id,
-        }
-    } else {
-        MatterCertSubject::Rcac {
-            rcac_id: rcac_id.unwrap_or(1),
-            fabric_id,
-        }
-    };
-
-    let skid = compute_key_identifier(&pubkey);
-
-    Ok(DecodedMatterCert {
-        serial_num: vec![1],
-        issuer_rcac_id: Some(rcac_id.unwrap_or(1)),
-        issuer_icac_id: None,
-        not_before: 700_000_000,
-        not_after: 1_331_152_000,
-        subject,
-        pubkey,
-        subject_key_id: skid,
-        authority_key_id: skid,
-        signature: [0u8; PKC_SIGNATURE_LEN],
     })
 }
 
-fn find_uncompressed_p256_pubkey_in_der(der: &[u8]) -> Option<[u8; PKC_PUBKEY_LEN]> {
-    for i in 0..der.len().saturating_sub(3 + PKC_PUBKEY_LEN) {
-        if der[i] == 0x03 && der[i + 1] == 0x42 && der[i + 2] == 0x00 && der[i + 3] == 0x04 {
-            let slice = &der[i + 3..i + 3 + PKC_PUBKEY_LEN];
-            if CanonPkcPublicKeyRef::try_from_slice(slice).is_ok()
-                && let Ok(arr) = <[u8; PKC_PUBKEY_LEN]>::try_from(slice)
-            {
-                return Some(arr);
-            }
-        }
-    }
-    None
+/// A P-256 public key as the uncompressed 65-byte point that `DecodedMatterCert` keeps.
+fn p256_public_key(
+    form: CertificateForm,
+    key: &[u8],
+) -> Result<[u8; PKC_PUBKEY_LEN], LegacyMigrationError> {
+    CanonPkcPublicKeyRef::try_from_slice(key)
+        .map(|key| *key.as_bytes())
+        .map_err(|e| {
+            certificate_error(
+                form,
+                format_args!("public key is not an uncompressed P-256 point: {e}"),
+            )
+        })
 }
 
-fn parse_asn1_oid_value_u64(vbody: &[u8]) -> Option<u64> {
-    if let Ok(s) = std::str::from_utf8(vbody) {
-        let trimmed = s.trim();
-        if let Ok(v) = u64::from_str_radix(trimmed, 16) {
-            return Some(v);
-        }
-        if let Ok(v) = trimmed.parse::<u64>() {
-            return Some(v);
+/// A key identifier of the 20 bytes that the Matter certificate profile requires.
+fn key_identifier(
+    form: CertificateForm,
+    field: &str,
+    id: &[u8],
+) -> Result<[u8; 20], LegacyMigrationError> {
+    <[u8; 20]>::try_from(id)
+        .map_err(|_| certificate_error(form, format_args!("{field} is {} bytes, not 20", id.len())))
+}
+
+/// The bytes of a DER BIT STRING without unused bits.
+fn bit_string_bytes<'a>(bits: &'a [u8], what: &str) -> Result<&'a [u8], LegacyMigrationError> {
+    match bits {
+        [0, bytes @ ..] => Ok(bytes),
+        _ => Err(certificate_error(
+            CertificateForm::X509,
+            format_args!("{what} is not a whole number of bytes"),
+        )),
+    }
+}
+
+/// The Matter attributes of an X.509 `Name` (RFC 5280 Section 4.1.2.4). A Matter attribute has the
+/// type `1.3.6.1.4.1.37244.1.<n>` and a UTF8String value of hex digits, 8 for a CASE Authenticated
+/// Tag (`<n>` 6) and 16 for an ID (CHIP SDK `src/credentials/CHIPCert.cpp:956-990` and
+/// `src/credentials/CHIPCert.h:49-50` at `v1.4.2.0`); its TLV context tag is `16 + <n>`.
+fn x509_matter_dn(mut name: DerReader<'_>) -> Result<MatterDnIds, LegacyMigrationError> {
+    const MATTER_DN_OID_PREFIX: [u8; 9] = [0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0xA2, 0x7C, 0x01];
+    let form = CertificateForm::X509;
+    let mut ids = MatterDnIds::default();
+    while !name.is_done() {
+        let mut attribute_set = name.enter(0x31, "name attribute set")?;
+        while !attribute_set.is_done() {
+            let mut attribute = attribute_set.enter(0x30, "name attribute")?;
+            let oid = attribute.next(0x06, "name attribute type")?;
+            let (value_tag, value) = attribute.next_any()?;
+            let Some(&[arc @ 1..=6]) = oid.strip_prefix(&MATTER_DN_OID_PREFIX[..]) else {
+                continue;
+            };
+            let digits = if arc == 6 { 8 } else { 16 };
+            let id = std::str::from_utf8(value)
+                .ok()
+                .filter(|hex_digits| {
+                    value_tag == 0x0C
+                        && hex_digits.len() == digits
+                        && hex_digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+                .and_then(|hex_digits| u64::from_str_radix(hex_digits, 16).ok())
+                .ok_or_else(|| {
+                    certificate_error(
+                        form,
+                        format_args!(
+                            "Matter attribute 1.3.6.1.4.1.37244.1.{arc} is not a UTF8String of \
+                             {digits} hex digits"
+                        ),
+                    )
+                })?;
+            ids.keep(form, 16 + arc, id)?;
         }
     }
-    if vbody.len() <= 8 && !vbody.is_empty() {
-        let mut acc = 0u64;
-        for &b in vbody {
-            acc = (acc << 8) | u64::from(b);
-        }
-        return Some(acc);
+    Ok(ids)
+}
+
+/// The Matter epoch seconds of the next X.509 `Time` of `validity` (RFC 5280 Section 4.1.2.5):
+/// UTCTime `YYMMDDHHMMSSZ` (1950 to 2049) or GeneralizedTime `YYYYMMDDHHMMSSZ`. The time
+/// `99991231235959Z`, no well-defined expiration, is 0, as the CHIP SDK converts it
+/// (`src/credentials/CHIPCert.cpp:1038-1062` at `v1.4.2.0`). A time before 2000-01-01 or past the
+/// 32-bit Matter epoch is rejected.
+fn x509_time_to_matter_epoch(
+    validity: &mut DerReader<'_>,
+    field: &str,
+) -> Result<u32, LegacyMigrationError> {
+    const MATTER_EPOCH_UNIX_S: u64 = 946_684_800;
+    let form = CertificateForm::X509;
+    if validity.is_done() {
+        return Err(missing_certificate_field(form, &format!("{field} time")));
     }
-    None
+    let (tag, value) = validity.next_any()?;
+    let invalid = |reason: &str| {
+        certificate_error(
+            form,
+            format_args!("{field} time `{}` {reason}", String::from_utf8_lossy(value)),
+        )
+    };
+    if tag == 0x18 && value == b"99991231235959Z" {
+        return Ok(0);
+    }
+    let digits = match value.split_last() {
+        Some((b'Z', digits)) if digits.iter().all(u8::is_ascii_digit) => digits,
+        _ => return Err(invalid("is not a time in UTC")),
+    };
+    let number = |start: usize, len: usize| {
+        digits[start..start + len]
+            .iter()
+            .fold(0u64, |acc, digit| acc * 10 + u64::from(digit - b'0'))
+    };
+    let (year, rest) = match (tag, digits.len()) {
+        (0x17, 12) => {
+            let year = number(0, 2);
+            (if year < 50 { 2000 + year } else { 1900 + year }, 2)
+        }
+        (0x18, 14) => (number(0, 4), 4),
+        _ => return Err(invalid("is not a UTCTime or GeneralizedTime")),
+    };
+    let (month, day) = (number(rest, 2), number(rest + 2, 2));
+    let (hour, minute, second) = (
+        number(rest + 4, 2),
+        number(rest + 6, 2),
+        number(rest + 8, 2),
+    );
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => 0,
+    };
+    if day == 0 || day > days_in_month || hour > 23 || minute > 59 || second > 59 {
+        return Err(invalid("is not a valid date and time"));
+    }
+    (days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second)
+        .checked_sub(MATTER_EPOCH_UNIX_S)
+        .and_then(|seconds| u32::try_from(seconds).ok())
+        .ok_or_else(|| invalid("is outside the 32-bit Matter epoch (2000-01-01 to 2136-02-07)"))
+}
+
+/// The raw `r || s` form of a DER `ECDSA-Sig-Value` (RFC 3279 Section 2.2.3) of a P-256 signature,
+/// the form that the Matter certificate TLV holds (tag 11).
+fn ecdsa_signature_to_raw(der: &[u8]) -> Result<[u8; PKC_SIGNATURE_LEN], LegacyMigrationError> {
+    let invalid = || {
+        certificate_error(
+            CertificateForm::X509,
+            "signature is not a P-256 ECDSA-Sig-Value",
+        )
+    };
+    let mut encoded = DerReader::new(der);
+    let mut sequence = encoded.enter(0x30, "signature")?;
+    encoded.finish("signature")?;
+    let mut raw = [0u8; PKC_SIGNATURE_LEN];
+    for half in raw.as_chunks_mut::<{ PKC_SIGNATURE_LEN / 2 }>().0 {
+        let integer = sequence.next(0x02, "signature")?;
+        // A positive INTEGER whose magnitude, without leading zero bytes, fits in 32 bytes.
+        if integer.first().is_none_or(|first| first & 0x80 != 0) {
+            return Err(invalid());
+        }
+        let start = integer
+            .iter()
+            .position(|byte| *byte != 0)
+            .unwrap_or(integer.len());
+        let magnitude = &integer[start..];
+        let offset = half
+            .len()
+            .checked_sub(magnitude.len())
+            .ok_or_else(invalid)?;
+        half[offset..].copy_from_slice(magnitude);
+    }
+    sequence.finish("signature")?;
+    Ok(raw)
+}
+
+/// The subject key identifier of an RCAC in the Matter TLV form that `ChipConfigData` and
+/// `FabricMetadataRecord` hold, or `None` when it does not decode.
+fn rcac_subject_key_id(rcac_tlv: &[u8]) -> Option<[u8; 20]> {
+    DecodedMatterCert::decode_tlv(rcac_tlv)
+        .ok()
+        .map(|rcac| rcac.subject_key_id)
+}
+
+/// The Fabric ID in the subject of the Legacy Data Store's RCAC or ICAC, held as Matter TLV by
+/// `ResolvedChipFabricConfig`. A python-matter-server certificate carries none.
+fn legacy_subject_fabric_id(
+    certificate_tlv: &[u8],
+    what: &str,
+) -> Result<Option<u64>, LegacyMigrationError> {
+    let decoded = DecodedMatterCert::decode_tlv(certificate_tlv).map_err(|e| {
+        LegacyMigrationError::Certificate(format!("invalid Legacy Data Store {what}: {e}"))
+    })?;
+    Ok(match decoded.subject {
+        MatterCertSubject::Rcac { fabric_id, .. } | MatterCertSubject::Icac { fabric_id, .. } => {
+            fabric_id
+        }
+        MatterCertSubject::Noc { .. } => None,
+    })
 }
 
 // ============================================================================
@@ -1831,6 +2163,15 @@ pub struct LegacyMigrationReport {
     pub node_interview_versions: BTreeMap<u64, u32>,
     pub imported_endpoint_count: usize,
     pub imported_attribute_count: usize,
+    /// The subject key identifier of the Legacy Data Store's RCAC (`f/<idx>/r` in `chip.json`), the
+    /// one that the Commissioned Nodes it commissioned hold, or `None` when no `chip.json` was
+    /// migrated.
+    pub legacy_rcac_subject_key_id: Option<[u8; 20]>,
+    /// The subject key identifier of the RCAC that migration re-minted with the same key, or `None`
+    /// when no `chip.json` was migrated. It differs from `legacy_rcac_subject_key_id` while
+    /// `rs-matter-controller` cannot issue CHIP SDK key identifiers, and migration then logs a
+    /// warning (ticket 28).
+    pub migrated_rcac_subject_key_id: Option<[u8; 20]>,
 }
 
 /// Injects migrated `ChipConfigData` credentials and `LegacyServerFile` nodes into `ControllerStore`
@@ -1892,19 +2233,30 @@ impl LegacyDataInjector {
     }
     /// Rotate the Controller's ephemeral P-256 Operational Certificate (NOC) under the migrated
     /// RCAC/ICAC chain, seal all keys with `SecretSeal`, and persist `FabricMetadataRecord` to `store`.
+    ///
+    /// The RCAC and ICAC are re-minted with the Legacy Data Store's CA keys and keep the subject
+    /// of the certificates they replace, which for python-matter-server carries no Fabric ID, so
+    /// their distinguished names stay the ones that Commissioned Nodes hold. Their key
+    /// identifiers, serials, validity, and signatures are those that `rs-matter-controller` mints,
+    /// because it cannot yet issue CHIP SDK key identifiers or sign the X.509 form (ticket 28).
     pub async fn inject_fabric_credentials(
         store: &dyn ControllerStore,
         seal: &dyn SecretSeal,
         fabric_cfg: &ResolvedChipFabricConfig,
     ) -> Result<(SelfManagedAuthority, FabricMetadataRecord, Noc), LegacyMigrationError> {
         let validity = CertValidity::default_operational();
+        let rcac_fabric_id = legacy_subject_fabric_id(&fabric_cfg.rcac_tlv, "RCAC")?;
+        let icac_fabric_id = match fabric_cfg.icac_tlv.as_deref() {
+            Some(icac_tlv) => legacy_subject_fabric_id(icac_tlv, "ICAC")?,
+            None => None,
+        };
 
         // Construct `Cac` from the migrated root secret key so `SelfManagedAuthority::from_metadata`
-        // verifies `rcac_ref.verify_signed_by(&rcac_ref)` while preserving the exact RCAC public key
-        // and `compressed_fabric_id`.
+        // verifies `rcac_ref.verify_signed_by(&rcac_ref)` while preserving the exact RCAC public key,
+        // its subject, and `compressed_fabric_id`.
         let cac = Cac::from_secret_key(
             fabric_cfg.rcac_id,
-            Some(fabric_cfg.fabric_id),
+            rcac_fabric_id,
             fabric_cfg.root_ca_key.secret_key.clone(),
             validity.not_before,
             validity.not_after,
@@ -1937,7 +2289,7 @@ impl LegacyDataInjector {
                     &icac_id.to_be_bytes(),
                     MatterCertType::Icac {
                         icac_id,
-                        fabric_id: Some(fabric_cfg.fabric_id),
+                        fabric_id: icac_fabric_id,
                     },
                     Some(fabric_cfg.rcac_id),
                     None,
@@ -2810,6 +3162,23 @@ impl LegacyDataLoader {
             let (authority, mut meta, _noc) =
                 LegacyDataInjector::inject_fabric_credentials(store, seal, &fabric_cfg).await?;
             let auth_snap = authority.snapshot()?;
+            let legacy_rcac_subject_key_id = rcac_subject_key_id(&fabric_cfg.rcac_tlv);
+            let migrated_rcac_subject_key_id = rcac_subject_key_id(&meta.rcac_tlv);
+            if let (Some(legacy), Some(migrated)) =
+                (legacy_rcac_subject_key_id, migrated_rcac_subject_key_id)
+                && legacy != migrated
+            {
+                tracing::warn!(
+                    fabric_id = fabric_cfg.fabric_id,
+                    compressed_fabric_id = fabric_cfg.compressed_fabric_id,
+                    legacy_rcac_subject_key_id = %hex::encode(legacy),
+                    migrated_rcac_subject_key_id = %hex::encode(migrated),
+                    "the re-minted RCAC has a different subject key identifier from the Legacy Data \
+                     Store's RCAC, so Commissioned Nodes that python-matter-server commissioned \
+                     cannot validate this Controller's NOC chain until rs-matter-controller issues \
+                     CHIP SDK key identifiers and X.509 signatures (ticket 28)"
+                );
+            }
 
             let mut loaded_from_main = false;
             let mut loaded_from_backup = false;
@@ -2881,6 +3250,8 @@ impl LegacyDataLoader {
                 node_interview_versions,
                 imported_endpoint_count,
                 imported_attribute_count,
+                legacy_rcac_subject_key_id,
+                migrated_rcac_subject_key_id,
             });
         }
 
@@ -2925,6 +3296,8 @@ impl LegacyDataLoader {
                 node_interview_versions,
                 imported_endpoint_count,
                 imported_attribute_count,
+                legacy_rcac_subject_key_id: None,
+                migrated_rcac_subject_key_id: None,
             });
         }
 
