@@ -768,6 +768,81 @@ fn bite_toolchain_guardrail_fails_loudly_without_resolve_graph() {
     }
 }
 
+/// The compound forbidden `GLOSSARY.md` synonyms that `CODING_STANDARDS.md` Section 1 lists in
+/// snake_case. No production identifier may contain one, and the docs citation check admits their
+/// citations, which name what must not exist.
+const FORBIDDEN_GLOSSARY_SYNONYMS: [&str; 69] = [
+    "commissioner_ca",
+    "pki_provider",
+    "root_signer",
+    "device_certificate",
+    "client_cert",
+    "operational_credential",
+    "unpaired_device",
+    "candidate_node",
+    "pairing_string",
+    "setup_code",
+    "pairing_flow",
+    "onboarding_job",
+    "ble_serial",
+    "gatt_stream",
+    "certificate_store",
+    "device_database",
+    "firmware_server",
+    "device_tree",
+    "object_model",
+    "thread_gateway",
+    "mesh_router",
+    "sleepy_node",
+    "low_power_device",
+    "event_loop",
+    "io_thread",
+    "protocol_runner",
+    "polling_job",
+    "attribute_watcher",
+    "state_store",
+    "property_map",
+    "network_map",
+    "mesh_view",
+    "gateway_daemon",
+    "bridge_service",
+    "coordinator_server",
+    "socket_client",
+    "peer_channel",
+    "subscriber_connection",
+    "handshake_banner",
+    "hello_packet",
+    "server_metadata",
+    "rpc_call",
+    "action_request",
+    "push_webhook",
+    "callback_message",
+    "property_key",
+    "attribute_uri",
+    "cluster_key",
+    "tlv_mapper",
+    "json_converter",
+    "attribute_serializer",
+    "remote_hci_tunnel",
+    "bluetooth_relay",
+    "gatt_forwarder",
+    "upload_token",
+    "firmware_session",
+    "staging_handle",
+    "old_database",
+    "v1_config",
+    "python_state_file",
+    "vendor_scraper",
+    "attribute_timer",
+    "fallback_reader",
+    "mock_device",
+    "dummy_node",
+    "fake_accessory",
+    "video_pipeline",
+    "rtsp_stream",
+    "media_channel",
+];
+
 #[test]
 fn zero_forbidden_glossary_synonyms_in_production_identifiers() {
     let root = repo_root();
@@ -775,78 +850,6 @@ fn zero_forbidden_glossary_synonyms_in_production_identifiers() {
     let mut files = Vec::new();
     collect_files(&crates_dir, &mut files);
     files.sort();
-
-    let forbidden_compound_identifiers = [
-        "commissioner_ca",
-        "pki_provider",
-        "root_signer",
-        "device_certificate",
-        "client_cert",
-        "operational_credential",
-        "unpaired_device",
-        "candidate_node",
-        "pairing_string",
-        "setup_code",
-        "pairing_flow",
-        "onboarding_job",
-        "ble_serial",
-        "gatt_stream",
-        "certificate_store",
-        "device_database",
-        "firmware_server",
-        "device_tree",
-        "object_model",
-        "thread_gateway",
-        "mesh_router",
-        "sleepy_node",
-        "low_power_device",
-        "event_loop",
-        "io_thread",
-        "protocol_runner",
-        "polling_job",
-        "attribute_watcher",
-        "state_store",
-        "property_map",
-        "network_map",
-        "mesh_view",
-        "gateway_daemon",
-        "bridge_service",
-        "coordinator_server",
-        "socket_client",
-        "peer_channel",
-        "subscriber_connection",
-        "handshake_banner",
-        "hello_packet",
-        "server_metadata",
-        "rpc_call",
-        "action_request",
-        "push_webhook",
-        "callback_message",
-        "property_key",
-        "attribute_uri",
-        "cluster_key",
-        "tlv_mapper",
-        "json_converter",
-        "attribute_serializer",
-        "remote_hci_tunnel",
-        "bluetooth_relay",
-        "gatt_forwarder",
-        "upload_token",
-        "firmware_session",
-        "staging_handle",
-        "old_database",
-        "v1_config",
-        "python_state_file",
-        "vendor_scraper",
-        "attribute_timer",
-        "fallback_reader",
-        "mock_device",
-        "dummy_node",
-        "fake_accessory",
-        "video_pipeline",
-        "rtsp_stream",
-        "media_channel",
-    ];
 
     let mut violations = Vec::new();
     for file in files {
@@ -862,7 +865,7 @@ fn zero_forbidden_glossary_synonyms_in_production_identifiers() {
                 break;
             }
             let lower_line = code_line.to_ascii_lowercase();
-            for compound in forbidden_compound_identifiers {
+            for compound in FORBIDDEN_GLOSSARY_SYNONYMS {
                 if lower_line.contains(compound) {
                     violations.push(format!(
                         "{}:{}: forbidden GLOSSARY synonym `{compound}`",
@@ -3331,5 +3334,2480 @@ fn bite_support_helper_guardrail_checks_only_the_suites_directly_in_matter_rs_se
             PathBuf::from("crates/matter-rs-server/tests/compat_wire_e2e.rs"),
             PathBuf::from("crates/matter-rs-server/tests/e2e_matter_server.rs"),
         ]
+    );
+}
+
+// ============================================================================
+// Docs cite only existing Rust items (Schedule 1, ticket 45)
+// ============================================================================
+
+/// The guides whose backticked Rust names must resolve, besides every `docs/adr/*.md`.
+const DOCS_CITING_RUST_ITEMS: [&str; 2] = ["AGENTS.md", "CODING_STANDARDS.md"];
+
+/// This guardrail's path, which the fix hints and the `NON_ITEM_NAMES` violations name.
+const DOCS_CITE_GUARDRAIL_PATH: &str = "crates/rs-matter-ws-client/tests/repo_guardrails.rs";
+
+/// Crates that every Rust program can name without a dependency.
+const SYSROOT_CRATES: [&str; 3] = ["std", "core", "alloc"];
+
+/// Rust's primitive types, whose associated items (`f32::from_bits`) belong to the language.
+const PRIMITIVE_TYPES: [&str; 17] = [
+    "bool", "char", "str", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64",
+    "u128", "usize", "f32", "f64",
+];
+
+/// Why the documents may cite a name that no Rust source of the workspace or upstream declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NonItemRule {
+    /// A std or third-party Rust item cited without its crate path: its items are out of scope.
+    ExternalRustItem,
+    /// Rust syntax, a rustc or Clippy lint or lint namespace, or a rustfmt key: language and tools.
+    Toolchain,
+    /// An environment variable that no production source reads, so no data name admits it.
+    EnvironmentVariable,
+    /// A Matter specification name that the Cluster Codec Registry does not spell as data.
+    MatterSpecification,
+    /// A name that another Matter implementation gives its own item, cited where the documents
+    /// compare behavior with it.
+    ReferenceImplementation,
+    /// An operating system API name.
+    OperatingSystem,
+}
+
+/// A name that the documents may cite although no Rust source of the workspace or upstream
+/// declares it: the rule that admits it, its origin, and the line of this file that declares the
+/// entry, which the violation for an entry that admits no citation names.
+#[derive(Debug, Clone, Copy)]
+struct NonItemName {
+    name: &'static str,
+    rule: NonItemRule,
+    origin: &'static str,
+    line: u32,
+}
+
+/// A [`NonItemName`] that records the line of its own invocation.
+macro_rules! non_item_name {
+    ($name:expr, $rule:ident, $origin:expr $(,)?) => {
+        NonItemName {
+            name: $name,
+            rule: NonItemRule::$rule,
+            origin: $origin,
+            line: line!(),
+        }
+    };
+}
+
+/// Names that the documents cite although no Rust source of the workspace or upstream declares
+/// them, each with the rule that admits it and its origin. An entry also admits the paths that
+/// start with it (`File::try_lock`). An entry that admits no citation fails the check, as a marked
+/// name that resolves again does, so entries cannot outlive their citations.
+const NON_ITEM_NAMES: [NonItemName; 34] = [
+    non_item_name!("Client", ExternalRustItem, "reqwest::Client"),
+    non_item_name!("ClientBuilder", ExternalRustItem, "reqwest::ClientBuilder"),
+    non_item_name!(
+        "CryptoProvider",
+        ExternalRustItem,
+        "rustls::crypto::CryptoProvider"
+    ),
+    non_item_name!("File", ExternalRustItem, "std::fs::File"),
+    non_item_name!("FileType", ExternalRustItem, "std::fs::FileType"),
+    non_item_name!("RwLock", ExternalRustItem, "std::sync::RwLock"),
+    non_item_name!(
+        "install_default",
+        ExternalRustItem,
+        "rustls::crypto::CryptoProvider::install_default"
+    ),
+    non_item_name!("io", ExternalRustItem, "std::io"),
+    non_item_name!("remove_file", ExternalRustItem, "std::fs::remove_file"),
+    non_item_name!(
+        "symlink_metadata",
+        ExternalRustItem,
+        "std::fs::symlink_metadata"
+    ),
+    non_item_name!(
+        "tls_certs_merge",
+        ExternalRustItem,
+        "reqwest::ClientBuilder::tls_certs_merge"
+    ),
+    non_item_name!(
+        "tls_certs_only",
+        ExternalRustItem,
+        "reqwest::ClientBuilder::tls_certs_only"
+    ),
+    non_item_name!(
+        "clippy",
+        Toolchain,
+        "Clippy lint namespace, as in `clippy::unwrap_used`"
+    ),
+    // Assembled with `concat!`, as the Edition 2024 hygiene check of this file assembles its needle.
+    non_item_name!(
+        concat!("expr", "_2021"),
+        Toolchain,
+        "edition 2021 `macro_rules!` fragment specifier"
+    ),
+    non_item_name!("macro_rules", Toolchain, "Rust macro definition syntax"),
+    non_item_name!("style_edition", Toolchain, "`rustfmt.toml` key"),
+    non_item_name!("unsafe_code", Toolchain, "rustc lint"),
+    non_item_name!(
+        "CARGO_MANIFEST_DIR",
+        EnvironmentVariable,
+        "set by Cargo for builds and tests"
+    ),
+    non_item_name!("GIT_DIR", EnvironmentVariable, "read by git"),
+    non_item_name!(
+        "MATTER_RS_UPSTREAM_COMMIT",
+        EnvironmentVariable,
+        "read by `dependency_rs_matter_controller_built_from_clean_upstream_main`"
+    ),
+    non_item_name!(
+        "SSL_CERT_DIR",
+        EnvironmentVariable,
+        "CA directory override, empty in the empty-CA smoke test"
+    ),
+    non_item_name!(
+        "SSL_CERT_FILE",
+        EnvironmentVariable,
+        "CA file override, empty in the empty-CA smoke test"
+    ),
+    non_item_name!(
+        "INVALID_IN_STATE",
+        MatterSpecification,
+        "Interaction Model status code"
+    ),
+    non_item_name!(
+        "InvokeRequest",
+        MatterSpecification,
+        "Interaction Model invoke action"
+    ),
+    non_item_name!(
+        "KeySetReadResponse",
+        MatterSpecification,
+        "Group Key Management command"
+    ),
+    non_item_name!(
+        "NO_COMMAND_RESPONSE",
+        MatterSpecification,
+        "Interaction Model status code"
+    ),
+    non_item_name!(
+        "InteractionReportData",
+        ReferenceImplementation,
+        "matterjs-server wire model, `packages/ws-client/src/models/model.ts`"
+    ),
+    non_item_name!(
+        "TLVReader",
+        ReferenceImplementation,
+        "CHIP SDK C++ TLV reader class"
+    ),
+    non_item_name!("TlvEpochS", ReferenceImplementation, "matter.js TLV type"),
+    non_item_name!("TlvEpochUs", ReferenceImplementation, "matter.js TLV type"),
+    non_item_name!(
+        "TlvFabricMetadata",
+        ReferenceImplementation,
+        "matterjs-server TLV type, `packages/matter-server/src/converter/TlvSchemas.ts`"
+    ),
+    non_item_name!(
+        "subscribe_attribute",
+        ReferenceImplementation,
+        "python-matter-server command, removed in 6.1.0"
+    ),
+    non_item_name!("LockFile", OperatingSystem, "Windows file locking API"),
+    non_item_name!("SUN_LEN", OperatingSystem, "POSIX `sys/un.h` macro"),
+];
+
+/// A token of Rust source as [`RustItemIndex`] reads it. Comments are dropped, and lifetimes,
+/// labels, char literals, and numbers become [`RustToken::Other`], since none of them declares a
+/// name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RustToken {
+    /// An identifier or keyword, without any `r#` prefix.
+    Ident(String),
+    /// The text between the quotes of a string literal (plain, raw, byte, or C), escapes as written.
+    Str(String),
+    /// One punctuation character.
+    Punct(char),
+    /// `::`.
+    PathSep,
+    /// `->`, kept apart from `>` so that return types do not close generics.
+    Arrow,
+    Other,
+}
+
+fn is_rust_identifier_start(c: char) -> bool {
+    c.is_alphabetic() || c == '_'
+}
+
+/// The index after the identifier characters of `chars` from `start` on.
+fn rust_identifier_end(chars: &[char], start: usize) -> usize {
+    let mut end = start;
+    while chars
+        .get(end)
+        .is_some_and(|&c| c.is_alphanumeric() || c == '_')
+    {
+        end += 1;
+    }
+    end
+}
+
+/// The text and end of the string literal that starts at `chars[start]`: plain (`"..."`), raw
+/// (`r"..."`, `r#"..."#`), byte (`b".."`, `br".."`), or C (`c".."`, `cr".."`).
+fn rust_string_literal_at(chars: &[char], start: usize) -> Option<(String, usize)> {
+    let mut i = start;
+    if matches!(chars.get(i), Some('b' | 'c')) {
+        i += 1;
+    }
+    let raw = chars.get(i) == Some(&'r');
+    if raw {
+        i += 1;
+    }
+    let hashes = if raw {
+        chars[i..].iter().take_while(|&&c| c == '#').count()
+    } else {
+        0
+    };
+    i += hashes;
+    if chars.get(i) != Some(&'"') {
+        return None;
+    }
+    let content_start = i + 1;
+    let mut j = content_start;
+    while j < chars.len() {
+        if chars[j] == '"'
+            && chars
+                .get(j + 1..j + 1 + hashes)
+                .is_some_and(|tail| tail.iter().all(|&c| c == '#'))
+        {
+            return Some((chars[content_start..j].iter().collect(), j + 1 + hashes));
+        }
+        j += if chars[j] == '\\' && !raw { 2 } else { 1 };
+    }
+    Some((chars[content_start..].iter().collect(), chars.len()))
+}
+
+/// The end of the char literal (`'x'`, `'\n'`, `b'x'`), lifetime, or label (`'a`) at `chars[start]`.
+fn rust_quote_token_end(chars: &[char], start: usize) -> usize {
+    let quote = if chars[start] == 'b' {
+        start + 1
+    } else {
+        start
+    };
+    match chars.get(quote + 1) {
+        Some('\\') => {
+            let mut end = quote + 3;
+            while end < chars.len() && chars[end] != '\'' {
+                end += 1;
+            }
+            (end + 1).min(chars.len())
+        }
+        Some(_) if chars.get(quote + 2) == Some(&'\'') => quote + 3,
+        Some(&c) if is_rust_identifier_start(c) => rust_identifier_end(chars, quote + 1),
+        _ => quote + 1,
+    }
+}
+
+/// Splits Rust source `text` into [`RustToken`]s.
+fn lex_rust(text: &str) -> Vec<RustToken> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if c.is_whitespace() {
+            i += 1;
+        } else if c == '/' && next == Some('/') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '/' && next == Some('*') {
+            let mut depth = 0usize;
+            while i < chars.len() {
+                if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    i += 2;
+                } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else if let Some((literal, end)) = rust_string_literal_at(&chars, i) {
+            tokens.push(RustToken::Str(literal));
+            i = end;
+        } else if c == '\'' || (c == 'b' && next == Some('\'')) {
+            tokens.push(RustToken::Other);
+            i = rust_quote_token_end(&chars, i);
+        } else if c == 'r'
+            && next == Some('#')
+            && chars
+                .get(i + 2)
+                .is_some_and(|&first| is_rust_identifier_start(first))
+        {
+            let end = rust_identifier_end(&chars, i + 2);
+            tokens.push(RustToken::Ident(chars[i + 2..end].iter().collect()));
+            i = end;
+        } else if is_rust_identifier_start(c) {
+            let end = rust_identifier_end(&chars, i);
+            tokens.push(RustToken::Ident(chars[i..end].iter().collect()));
+            i = end;
+        } else if c.is_ascii_digit() {
+            i = rust_identifier_end(&chars, i);
+            if chars.get(i) == Some(&'.') && chars.get(i + 1).is_some_and(char::is_ascii_digit) {
+                i = rust_identifier_end(&chars, i + 1);
+            }
+            tokens.push(RustToken::Other);
+        } else if c == ':' && next == Some(':') {
+            tokens.push(RustToken::PathSep);
+            i += 2;
+        } else if c == '-' && next == Some('>') {
+            tokens.push(RustToken::Arrow);
+            i += 2;
+        } else {
+            tokens.push(RustToken::Punct(c));
+            i += 1;
+        }
+    }
+    tokens
+}
+
+fn is_ident_token(token: Option<&RustToken>, word: &str) -> bool {
+    matches!(token, Some(RustToken::Ident(ident)) if ident == word)
+}
+
+/// The index after the group that `tokens[open]` opens, counting only `open_char` and `close_char`.
+fn skip_rust_group(tokens: &[RustToken], open: usize, open_char: char, close_char: char) -> usize {
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < tokens.len() {
+        if tokens[i] == RustToken::Punct(open_char) {
+            depth += 1;
+        } else if tokens[i] == RustToken::Punct(close_char) {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return i + 1;
+            }
+        }
+        i += 1;
+    }
+    tokens.len()
+}
+
+/// The index after the generic parameters at `tokens[i]`, or `i` when none start there.
+fn skip_rust_generics(tokens: &[RustToken], i: usize) -> usize {
+    if tokens.get(i) == Some(&RustToken::Punct('<')) {
+        skip_rust_group(tokens, i, '<', '>')
+    } else {
+        i
+    }
+}
+
+/// The index after the attribute (`#[..]` or `#![..]`) at `tokens[i]`.
+fn skip_rust_attribute(tokens: &[RustToken], i: usize) -> usize {
+    let mut j = i + 1;
+    if tokens.get(j) == Some(&RustToken::Punct('!')) {
+        j += 1;
+    }
+    if tokens.get(j) == Some(&RustToken::Punct('[')) {
+        skip_rust_group(tokens, j, '[', ']')
+    } else {
+        i + 1
+    }
+}
+
+/// Whether the keyword at `tokens[i]` starts an item: first in its file, or after the end of a
+/// statement, block, or attribute, or after `unsafe` or `default`.
+fn is_rust_item_position(tokens: &[RustToken], i: usize) -> bool {
+    i == 0
+        || matches!(tokens[i - 1], RustToken::Punct(';' | '{' | '}' | ']'))
+        || is_ident_token(Some(&tokens[i - 1]), "unsafe")
+        || is_ident_token(Some(&tokens[i - 1]), "default")
+}
+
+/// Whether `pub`, possibly restricted (`pub(crate)`), directly precedes `tokens[i]`.
+fn is_pub_before(tokens: &[RustToken], i: usize) -> bool {
+    let mut k = i;
+    if k > 0 && tokens[k - 1] == RustToken::Punct(')') {
+        let mut depth = 0usize;
+        while k > 0 {
+            k -= 1;
+            match tokens[k] {
+                RustToken::Punct(')') => depth += 1,
+                RustToken::Punct('(') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    k > 0 && is_ident_token(Some(&tokens[k - 1]), "pub")
+}
+
+/// The names that the `use` tree after `tokens[start]` brings into scope (renames included, `self`
+/// and globs excluded), and the index after its `;`.
+fn rust_use_tree_leaves(tokens: &[RustToken], start: usize) -> (Vec<String>, usize) {
+    let mut leaves = Vec::new();
+    let mut last: Option<String> = None;
+    let mut j = start;
+    while j < tokens.len() && tokens[j] != RustToken::Punct(';') {
+        match &tokens[j] {
+            RustToken::Ident(word) if word == "as" => {
+                if let Some(RustToken::Ident(alias)) = tokens.get(j + 1) {
+                    last = Some(alias.clone());
+                    j += 1;
+                }
+            }
+            RustToken::Ident(word) => last = Some(word.clone()),
+            RustToken::PathSep | RustToken::Punct('{' | '*') => last = None,
+            RustToken::Punct(',' | '}') => leaves.extend(last.take()),
+            _ => {}
+        }
+        j += 1;
+    }
+    leaves.extend(last);
+    leaves.retain(|leaf| !matches!(leaf.as_str(), "self" | "super" | "crate" | "_"));
+    (leaves, j + 1)
+}
+
+/// The self type of the `impl` whose header starts at `tokens[start]` (after `impl`), whether the
+/// impl is inherent, and the index of its opening brace.
+fn rust_impl_header(tokens: &[RustToken], start: usize) -> Option<(String, bool, usize)> {
+    let header_start = skip_rust_generics(tokens, start);
+    let mut open = header_start;
+    let mut depth = 0usize;
+    loop {
+        match tokens.get(open)? {
+            RustToken::Punct('<') => depth += 1,
+            RustToken::Punct('>') => depth = depth.saturating_sub(1),
+            RustToken::Punct('{') if depth == 0 => break,
+            RustToken::Punct(';') if depth == 0 => return None,
+            _ => {}
+        }
+        open += 1;
+    }
+    let header = &tokens[header_start..open];
+    let mut depth = 0usize;
+    let mut for_index = None;
+    let mut where_index = header.len();
+    for (k, token) in header.iter().enumerate() {
+        match token {
+            RustToken::Punct('<') => depth += 1,
+            RustToken::Punct('>') => depth = depth.saturating_sub(1),
+            RustToken::Ident(word) if depth == 0 && word == "for" => for_index = Some(k),
+            RustToken::Ident(word) if depth == 0 && word == "where" => {
+                where_index = k;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let self_tokens = &header[for_index.map_or(0, |k| k + 1)..where_index];
+    let mut depth = 0usize;
+    let mut self_type = None;
+    for token in self_tokens {
+        match token {
+            RustToken::Punct('<') => depth += 1,
+            RustToken::Punct('>') => depth = depth.saturating_sub(1),
+            RustToken::Ident(word)
+                if depth == 0 && !matches!(word.as_str(), "dyn" | "mut" | "const" | "impl") =>
+            {
+                self_type = Some(word.clone());
+            }
+            _ => {}
+        }
+    }
+    self_type.map(|name| (name, for_index.is_none(), open))
+}
+
+/// Where a Rust source comes from, which decides what its string literals count for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RustSourceKind {
+    /// Under a workspace member's `src/`: its string literals above a column-0 `#[cfg(test)]` are
+    /// data names.
+    WorkspaceProduction,
+    /// Any other `.rs` file of a workspace member: tests, test support, benches, and examples.
+    WorkspaceTest,
+    /// A file of the upstream `rs-matter-controller` package that `cargo metadata` resolves.
+    Upstream,
+}
+
+/// A Rust source for [`RustItemIndex::from_sources`]: its path as documents cite it
+/// (repository-relative; for upstream, relative to the upstream repository), the name of the
+/// module it is (the crate name of a crate root, the target name of an integration test, the
+/// directory name of a `mod.rs`, otherwise the file stem), its kind, and its text.
+struct RustSource {
+    path: PathBuf,
+    module: String,
+    kind: RustSourceKind,
+    text: String,
+}
+
+/// What [`RustItemIndex::declare`] records a name as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RustDeclaration {
+    /// A `fn`, `const`, `static`, or `macro_rules!` item.
+    Item,
+    /// A `struct`, `enum`, `union`, `trait`, or `type` item, or the self type of an inherent `impl`.
+    Type,
+    /// A `mod` item.
+    Module,
+    /// An enum variant, a struct or struct-variant field, or a function parameter.
+    Member,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RustBlockKind {
+    Module,
+    Struct,
+    Enum,
+    Trait,
+    Impl,
+    Other,
+}
+
+/// The names that Rust sources declare, which the documents' citations resolve against.
+#[derive(Default)]
+struct RustItemIndex {
+    /// Every declared name: items, enum variants, struct and struct-variant fields, function
+    /// parameters, modules, and the self types of inherent `impl` blocks.
+    names: BTreeSet<String>,
+    /// Structs, enums, unions, traits, type aliases, and the self types of inherent `impl` blocks
+    /// (only the declaring crate can write one, so this admits macro-generated types).
+    types: BTreeSet<String>,
+    /// Crate roots, integration test targets, and file and inline modules.
+    modules: BTreeSet<String>,
+    /// Per type or trait: its variants, fields, and the `fn`, `const`, and `type` items of its
+    /// inherent impls, trait impls, or trait body.
+    members: BTreeMap<String, BTreeSet<String>>,
+    /// Per module name: the items it declares and the names it re-exports with `pub use`.
+    module_items: BTreeMap<String, BTreeSet<String>>,
+    /// Per type alias: the type it names.
+    aliases: BTreeMap<String, BTreeSet<String>>,
+    /// Per source path: the names it declares, not those it imports or re-exports.
+    file_declarations: BTreeMap<PathBuf, BTreeSet<String>>,
+    /// The whole string literals of the workspace's production sources.
+    data_names: BTreeSet<String>,
+}
+
+impl RustItemIndex {
+    fn from_sources(sources: &[RustSource]) -> Self {
+        let mut index = Self::default();
+        for source in sources {
+            index.modules.insert(source.module.clone());
+            index.names.insert(source.module.clone());
+            index
+                .file_declarations
+                .entry(source.path.clone())
+                .or_default();
+            if source.kind == RustSourceKind::WorkspaceProduction {
+                let production_end = source
+                    .text
+                    .match_indices("#[cfg(test)]")
+                    .map(|(pos, _)| pos)
+                    .find(|&pos| pos == 0 || source.text[..pos].ends_with('\n'))
+                    .unwrap_or(source.text.len());
+                for token in lex_rust(&source.text[..production_end]) {
+                    if let RustToken::Str(literal) = token {
+                        index.data_names.insert(literal);
+                    }
+                }
+            }
+            index.scan_declarations(source);
+        }
+        index
+    }
+
+    fn declare(
+        &mut self,
+        source: &RustSource,
+        stack: &[(RustBlockKind, String)],
+        name: &str,
+        declaration: RustDeclaration,
+    ) {
+        self.names.insert(name.to_string());
+        self.file_declarations
+            .entry(source.path.clone())
+            .or_default()
+            .insert(name.to_string());
+        match declaration {
+            RustDeclaration::Type => {
+                self.types.insert(name.to_string());
+            }
+            RustDeclaration::Module => {
+                self.modules.insert(name.to_string());
+            }
+            RustDeclaration::Item | RustDeclaration::Member => {}
+        }
+        if declaration != RustDeclaration::Member
+            && stack.iter().all(|(kind, _)| *kind == RustBlockKind::Module)
+        {
+            self.module_items
+                .entry(current_rust_module(source, stack))
+                .or_default()
+                .insert(name.to_string());
+        }
+    }
+
+    fn scan_declarations(&mut self, source: &RustSource) {
+        let tokens = lex_rust(&source.text);
+        let mut stack: Vec<(RustBlockKind, String)> = Vec::new();
+        let mut pending: Option<(RustBlockKind, String)> = None;
+        let mut i = 0;
+        while i < tokens.len() {
+            match &tokens[i] {
+                RustToken::Punct('#') => {
+                    i = skip_rust_attribute(&tokens, i);
+                    continue;
+                }
+                RustToken::Punct(';') => pending = None,
+                RustToken::Punct('(') if matches!(pending, Some((RustBlockKind::Struct, _))) => {
+                    pending = None;
+                    i = skip_rust_group(&tokens, i, '(', ')');
+                    continue;
+                }
+                RustToken::Punct('{') => match pending.take() {
+                    Some((RustBlockKind::Struct, owner)) => {
+                        i = self.scan_field_list(source, &tokens, i, &owner);
+                        continue;
+                    }
+                    Some((RustBlockKind::Enum, owner)) => {
+                        i = self.scan_variant_list(source, &tokens, i, &owner);
+                        continue;
+                    }
+                    Some(block) => stack.push(block),
+                    None => stack.push((RustBlockKind::Other, String::new())),
+                },
+                RustToken::Punct('}') => {
+                    stack.pop();
+                }
+                RustToken::Ident(word) => {
+                    if let Some(next) =
+                        self.scan_keyword(source, &tokens, i, word, &mut stack, &mut pending)
+                    {
+                        i = next;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+
+    /// Reads the keyword `word` at `tokens[i]` and returns the index to continue at, or `None` when
+    /// `word` starts no declaration there.
+    fn scan_keyword(
+        &mut self,
+        source: &RustSource,
+        tokens: &[RustToken],
+        i: usize,
+        word: &str,
+        stack: &mut Vec<(RustBlockKind, String)>,
+        pending: &mut Option<(RustBlockKind, String)>,
+    ) -> Option<usize> {
+        match word {
+            "macro_rules" => {
+                let Some(RustToken::Ident(name)) = tokens.get(i + 2) else {
+                    return None;
+                };
+                if tokens.get(i + 1) != Some(&RustToken::Punct('!')) {
+                    return None;
+                }
+                self.declare(source, stack, name, RustDeclaration::Item);
+                let rules = i + 3;
+                Some(match tokens.get(rules) {
+                    Some(RustToken::Punct('(')) => skip_rust_group(tokens, rules, '(', ')'),
+                    Some(RustToken::Punct('[')) => skip_rust_group(tokens, rules, '[', ']'),
+                    Some(RustToken::Punct('{')) => skip_rust_group(tokens, rules, '{', '}'),
+                    _ => rules,
+                })
+            }
+            // Not `use<..>` capture syntax in a return type.
+            "use" if is_rust_item_position(tokens, i) || is_pub_before(tokens, i) => {
+                let (leaves, end) = rust_use_tree_leaves(tokens, i + 1);
+                if is_pub_before(tokens, i)
+                    && stack.iter().all(|(kind, _)| *kind == RustBlockKind::Module)
+                {
+                    self.module_items
+                        .entry(current_rust_module(source, stack))
+                        .or_default()
+                        .extend(leaves);
+                }
+                Some(end)
+            }
+            "impl" if is_rust_item_position(tokens, i) => {
+                let (self_type, inherent, open) = rust_impl_header(tokens, i + 1)?;
+                if inherent {
+                    self.declare(source, stack, &self_type, RustDeclaration::Type);
+                }
+                stack.push((RustBlockKind::Impl, self_type));
+                *pending = None;
+                Some(open + 1)
+            }
+            "fn" | "struct" | "enum" | "union" | "trait" | "type" | "mod" | "const" | "static" => {
+                let mut name_index = i + 1;
+                // Not a raw pointer, a const generic parameter, a const block, or a `const fn`.
+                if word == "const"
+                    && (i > 0 && matches!(tokens[i - 1], RustToken::Punct('*' | '<' | ','))
+                        || ["fn", "unsafe", "async", "extern"]
+                            .iter()
+                            .any(|qualifier| is_ident_token(tokens.get(i + 1), qualifier)))
+                {
+                    return None;
+                }
+                if word == "static" && is_ident_token(tokens.get(i + 1), "mut") {
+                    name_index += 1;
+                }
+                let Some(RustToken::Ident(name)) = tokens.get(name_index) else {
+                    return None;
+                };
+                if name == "_" {
+                    return None;
+                }
+                let declaration = match word {
+                    "fn" | "const" | "static" => RustDeclaration::Item,
+                    "mod" => RustDeclaration::Module,
+                    _ => RustDeclaration::Type,
+                };
+                if let Some((RustBlockKind::Impl | RustBlockKind::Trait, owner)) = stack.last()
+                    && matches!(word, "fn" | "const" | "type")
+                {
+                    self.members
+                        .entry(owner.clone())
+                        .or_default()
+                        .insert(name.clone());
+                }
+                self.declare(source, stack, name, declaration);
+                *pending = match word {
+                    "struct" | "union" => Some((RustBlockKind::Struct, name.clone())),
+                    "enum" => Some((RustBlockKind::Enum, name.clone())),
+                    "trait" => Some((RustBlockKind::Trait, name.clone())),
+                    "mod" => Some((RustBlockKind::Module, name.clone())),
+                    _ => None,
+                };
+                match word {
+                    "fn" => Some(self.scan_parameters(source, stack, tokens, name_index + 1)),
+                    "type" => {
+                        self.record_alias(tokens, name_index + 1, name);
+                        Some(name_index + 1)
+                    }
+                    _ => Some(name_index + 1),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Declares the parameters of the function whose generics or parameter list start at
+    /// `tokens[start]`, and returns the index after the parameter list.
+    fn scan_parameters(
+        &mut self,
+        source: &RustSource,
+        stack: &[(RustBlockKind, String)],
+        tokens: &[RustToken],
+        start: usize,
+    ) -> usize {
+        let open = skip_rust_generics(tokens, start);
+        if tokens.get(open) != Some(&RustToken::Punct('(')) {
+            return start;
+        }
+        let end = skip_rust_group(tokens, open, '(', ')');
+        let mut depth = 0usize;
+        for (k, token) in tokens.iter().enumerate().take(end).skip(open) {
+            match token {
+                RustToken::Punct('(' | '[' | '{' | '<') => depth += 1,
+                RustToken::Punct(')' | ']' | '}' | '>') => depth = depth.saturating_sub(1),
+                RustToken::Ident(name)
+                    if depth == 1
+                        && tokens.get(k + 1) == Some(&RustToken::Punct(':'))
+                        && (matches!(tokens[k - 1], RustToken::Punct('(' | ','))
+                            || is_ident_token(Some(&tokens[k - 1]), "mut")) =>
+                {
+                    self.declare(source, stack, name, RustDeclaration::Member);
+                }
+                _ => {}
+            }
+        }
+        end
+    }
+
+    /// Records the type that the alias `name` names, when `tokens[start]` (after the name) starts
+    /// its generics or its `=`.
+    fn record_alias(&mut self, tokens: &[RustToken], start: usize, name: &str) {
+        let mut k = skip_rust_generics(tokens, start);
+        if tokens.get(k) != Some(&RustToken::Punct('=')) {
+            return;
+        }
+        let mut depth = 0usize;
+        let mut target = None;
+        k += 1;
+        while let Some(token) = tokens.get(k) {
+            match token {
+                RustToken::Punct(';') if depth == 0 => break,
+                RustToken::Punct('<') => depth += 1,
+                RustToken::Punct('>') => depth = depth.saturating_sub(1),
+                RustToken::Ident(word) if depth == 0 => target = Some(word.clone()),
+                _ => {}
+            }
+            k += 1;
+        }
+        if let Some(target) = target {
+            self.aliases
+                .entry(name.to_string())
+                .or_default()
+                .insert(target);
+        }
+    }
+
+    /// Declares the fields of the `{ .. }` list that `tokens[open]` opens as members of `owner`, and
+    /// returns the index after it.
+    fn scan_field_list(
+        &mut self,
+        source: &RustSource,
+        tokens: &[RustToken],
+        open: usize,
+        owner: &str,
+    ) -> usize {
+        let end = skip_rust_group(tokens, open, '{', '}');
+        let mut depth = 0usize;
+        let mut field_start = true;
+        let mut k = open + 1;
+        while k + 1 < end {
+            match &tokens[k] {
+                RustToken::Punct('#') if depth == 0 => {
+                    k = skip_rust_attribute(tokens, k);
+                    continue;
+                }
+                RustToken::Punct('(' | '[' | '{' | '<') => depth += 1,
+                RustToken::Punct(')' | ']' | '}' | '>') => depth = depth.saturating_sub(1),
+                RustToken::Punct(',') if depth == 0 => field_start = true,
+                RustToken::Ident(word) if depth == 0 && field_start && word == "pub" => {
+                    if tokens.get(k + 1) == Some(&RustToken::Punct('(')) {
+                        k = skip_rust_group(tokens, k + 1, '(', ')');
+                        continue;
+                    }
+                }
+                RustToken::Ident(name) if depth == 0 && field_start => {
+                    if tokens.get(k + 1) == Some(&RustToken::Punct(':')) {
+                        self.declare(source, &[], name, RustDeclaration::Member);
+                        self.members
+                            .entry(owner.to_string())
+                            .or_default()
+                            .insert(name.clone());
+                    }
+                    field_start = false;
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+        end
+    }
+
+    /// Declares the variants of the `{ .. }` list that `tokens[open]` opens as members of `owner`,
+    /// and the fields of its struct-like variants, and returns the index after it.
+    fn scan_variant_list(
+        &mut self,
+        source: &RustSource,
+        tokens: &[RustToken],
+        open: usize,
+        owner: &str,
+    ) -> usize {
+        let end = skip_rust_group(tokens, open, '{', '}');
+        let mut variant: Option<String> = None;
+        let mut variant_start = true;
+        let mut k = open + 1;
+        while k + 1 < end {
+            match &tokens[k] {
+                RustToken::Punct('#') => {
+                    k = skip_rust_attribute(tokens, k);
+                    continue;
+                }
+                RustToken::Punct(',') => variant_start = true,
+                RustToken::Punct('(') => {
+                    k = skip_rust_group(tokens, k, '(', ')');
+                    continue;
+                }
+                RustToken::Punct('{') => {
+                    let fields_owner = variant.clone().unwrap_or_default();
+                    k = self.scan_field_list(source, tokens, k, &fields_owner);
+                    continue;
+                }
+                RustToken::Punct('=') => {
+                    let mut depth = 0usize;
+                    k += 1;
+                    while k + 1 < end {
+                        match tokens[k] {
+                            RustToken::Punct('(' | '[' | '{') => depth += 1,
+                            RustToken::Punct(')' | ']' | '}') => depth = depth.saturating_sub(1),
+                            RustToken::Punct(',') if depth == 0 => break,
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    continue;
+                }
+                RustToken::Ident(name) if variant_start => {
+                    self.declare(source, &[], name, RustDeclaration::Member);
+                    self.members
+                        .entry(owner.to_string())
+                        .or_default()
+                        .insert(name.clone());
+                    variant = Some(name.clone());
+                    variant_start = false;
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+        end
+    }
+
+    /// The members of `owner`, followed through type aliases.
+    fn members_of(&self, owner: &str) -> BTreeSet<&str> {
+        let mut members = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut queue = vec![owner];
+        while let Some(name) = queue.pop() {
+            if !seen.insert(name) {
+                continue;
+            }
+            members.extend(
+                self.members
+                    .get(name)
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str),
+            );
+            queue.extend(
+                self.aliases
+                    .get(name)
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str),
+            );
+        }
+        members
+    }
+
+    /// Whether `name`, or for a PascalCase `name` its lowerCamelCase form, is a whole string literal
+    /// of the workspace's production sources.
+    fn is_data_name(&self, name: &str) -> bool {
+        self.data_names.contains(name)
+            || (is_pascal_case_name(name) && self.data_names.contains(&lower_camel_case(name)))
+    }
+}
+
+/// The module that a declaration at the top of `stack` belongs to: the innermost inline module,
+/// or else the source's own module.
+fn current_rust_module(source: &RustSource, stack: &[(RustBlockKind, String)]) -> String {
+    stack
+        .iter()
+        .rev()
+        .find(|(kind, _)| *kind == RustBlockKind::Module)
+        .map_or_else(|| source.module.clone(), |(_, name)| name.clone())
+}
+
+fn is_rust_identifier(segment: &str) -> bool {
+    segment != "_"
+        && segment.starts_with(is_rust_identifier_start)
+        && segment.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// snake_case with at least one underscore, such as `diagnostic_snapshot`.
+fn is_snake_case_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name.contains('_')
+        && name.split('_').all(|part| {
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        })
+}
+
+/// SCREAMING_CASE with at least one underscore, such as `TEST_NODE_START`.
+fn is_screaming_case_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_uppercase())
+        && name.contains('_')
+        && name.split('_').all(|part| {
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        })
+}
+
+/// PascalCase with at least two capitals and one lowercase letter, such as `MatterServer`.
+fn is_pascal_case_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_uppercase())
+        && name.chars().all(|c| c.is_ascii_alphanumeric())
+        && name.chars().filter(char::is_ascii_uppercase).count() >= 2
+        && name.chars().any(|c| c.is_ascii_lowercase())
+}
+
+/// The lowerCamelCase form of a PascalCase name, an acronym counting as one word, as the Cluster
+/// Codec Registry spells Matter names: `SetUTCTime` becomes `setUtcTime`.
+fn lower_camel_case(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let mut words: Vec<String> = Vec::new();
+    for (k, &c) in chars.iter().enumerate() {
+        let starts_word = k > 0
+            && c.is_ascii_uppercase()
+            && (chars[k - 1].is_ascii_lowercase()
+                || chars[k - 1].is_ascii_digit()
+                || chars.get(k + 1).is_some_and(char::is_ascii_lowercase));
+        match words.last_mut() {
+            Some(word) if !starts_word => word.push(c),
+            _ => words.push(c.to_string()),
+        }
+    }
+    words
+        .iter()
+        .enumerate()
+        .map(|(k, word)| {
+            let lower = word.to_ascii_lowercase();
+            if k == 0 {
+                lower
+            } else {
+                lower[..1].to_ascii_uppercase() + &lower[1..]
+            }
+        })
+        .collect()
+}
+
+/// How a citation writes its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CitationForm {
+    /// `name`
+    Bare,
+    /// `name(..)`
+    Call,
+    /// `name!` or `name!(..)`
+    Macro,
+}
+
+/// A backticked span that cites a Rust item: the segments of its name (without `r#`), and the
+/// form the span writes it in.
+struct RustCitation {
+    segments: Vec<String>,
+    form: CitationForm,
+}
+
+impl RustCitation {
+    /// The span's citation, when its whole text, without one trailing call-argument group and a
+    /// trailing macro `!`, is one name shaped snake_case or SCREAMING_CASE with an underscore or
+    /// PascalCase with two capitals, or a `::` path of two or more identifiers.
+    fn parse(span: &str) -> Option<Self> {
+        let (name, call) = match span.find('(') {
+            None => (span, false),
+            Some(open) => {
+                let mut depth = 0usize;
+                for (k, c) in span[open..].char_indices() {
+                    if c == '(' {
+                        depth += 1;
+                    } else if c == ')' {
+                        depth = depth.checked_sub(1)?;
+                        if depth == 0 && open + k + 1 != span.len() {
+                            return None;
+                        }
+                    }
+                }
+                if depth != 0 {
+                    return None;
+                }
+                (&span[..open], true)
+            }
+        };
+        let (name, form) = match name.strip_suffix('!') {
+            Some(name) => (name, CitationForm::Macro),
+            None if call => (name, CitationForm::Call),
+            None => (name, CitationForm::Bare),
+        };
+        let segments: Vec<String> = name
+            .split("::")
+            .map(|segment| segment.strip_prefix("r#").unwrap_or(segment).to_string())
+            .collect();
+        if !segments.iter().all(|segment| is_rust_identifier(segment)) {
+            return None;
+        }
+        let shaped = segments.len() > 1
+            || is_snake_case_name(&segments[0])
+            || is_screaming_case_name(&segments[0])
+            || is_pascal_case_name(&segments[0]);
+        shaped.then_some(Self { segments, form })
+    }
+
+    fn name(&self) -> String {
+        self.segments.join("::")
+    }
+}
+
+/// The exemptions that admit a citation no declaration resolves.
+struct CitationExemptions<'a> {
+    /// The crate names that `cargo metadata` resolves outside the workspace and upstream.
+    external_crates: &'a BTreeSet<String>,
+    forbidden_synonyms: &'a [&'a str],
+    non_item_names: &'a [NonItemName],
+}
+
+impl CitationExemptions<'_> {
+    fn is_external_crate(&self, name: &str) -> bool {
+        SYSROOT_CRATES.contains(&name) || self.external_crates.contains(name)
+    }
+
+    fn non_item_entry(&self, name: &str) -> Option<usize> {
+        self.non_item_names
+            .iter()
+            .position(|entry| entry.name == name)
+    }
+}
+
+/// How a citation resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CitationAdmission {
+    Declaration,
+    DataName,
+    ExternalCrate,
+    PrimitiveType,
+    ForbiddenSynonym,
+    /// The index of the [`NON_ITEM_NAMES`] entry.
+    NonItemEntry(usize),
+}
+
+/// Why a citation resolved to nothing, and how to fix it.
+struct CitationFailure {
+    reason: String,
+    fixes: Vec<String>,
+}
+
+/// Up to 12 of `names`, backticked, for a message.
+fn backticked_list<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    let names: Vec<&str> = names.into_iter().collect();
+    let mut listed: Vec<String> = names
+        .iter()
+        .take(12)
+        .map(|name| format!("`{name}`"))
+        .collect();
+    if names.len() > 12 {
+        listed.push(format!("and {} more", names.len() - 12));
+    }
+    listed.join(", ")
+}
+
+/// Resolves `citation` against `index`, then against the exemptions.
+fn admit_rust_citation(
+    index: &RustItemIndex,
+    exemptions: &CitationExemptions<'_>,
+    citation: &RustCitation,
+) -> Result<CitationAdmission, CitationFailure> {
+    let name = citation.name();
+    let marker_fix = format!(
+        "if the line cites a former name on purpose, append `<!-- historical: {name} -->` to the line"
+    );
+    let non_item_fix = |entry: &str| {
+        format!(
+            "if `{entry}` names something outside the Rust sources of the workspace and upstream, \
+             add it to `NON_ITEM_NAMES` in `{DOCS_CITE_GUARDRAIL_PATH}` with the rule that admits \
+             it and its origin"
+        )
+    };
+    let skip = citation
+        .segments
+        .iter()
+        .take_while(|segment| matches!(segment.as_str(), "crate" | "self" | "super"))
+        .count()
+        .min(citation.segments.len() - 1);
+    let segments = &citation.segments[skip..];
+    let first = &segments[0];
+    if citation.segments.len() == 1 {
+        if index.names.contains(first) {
+            return Ok(CitationAdmission::Declaration);
+        }
+        if index.is_data_name(first) {
+            if citation.form == CitationForm::Bare {
+                return Ok(CitationAdmission::DataName);
+            }
+            return Err(CitationFailure {
+                reason: format!(
+                    "no Rust source of the workspace or of upstream `rs-matter-controller` \
+                     declares `{first}`, and the string literal `\"{first}\"` of the workspace's \
+                     production code admits only a bare citation, not a call or a macro"
+                ),
+                fixes: vec![
+                    format!("cite the data name bare, as `{first}`"),
+                    "cite the item's current name".to_string(),
+                    marker_fix,
+                ],
+            });
+        }
+        if exemptions.is_external_crate(first) {
+            return Ok(CitationAdmission::ExternalCrate);
+        }
+        if exemptions.forbidden_synonyms.contains(&first.as_str()) {
+            return Ok(CitationAdmission::ForbiddenSynonym);
+        }
+        if let Some(entry) = exemptions.non_item_entry(first) {
+            return Ok(CitationAdmission::NonItemEntry(entry));
+        }
+        return Err(CitationFailure {
+            reason: format!(
+                "no Rust source of the workspace or of upstream `rs-matter-controller` declares \
+                 `{first}`, and no named exemption admits it"
+            ),
+            fixes: vec![
+                "cite the item's current name".to_string(),
+                marker_fix,
+                non_item_fix(first),
+            ],
+        });
+    }
+    if segments.len() == 1 {
+        return if index.names.contains(first) {
+            Ok(CitationAdmission::Declaration)
+        } else {
+            Err(CitationFailure {
+                reason: format!(
+                    "no Rust source of the workspace or of upstream `rs-matter-controller` \
+                     declares `{first}`"
+                ),
+                fixes: vec!["cite the item's current path".to_string(), marker_fix],
+            })
+        };
+    }
+    // Each scope is a module or a type that the segments so far name.
+    let mut scopes: Vec<(RustDeclaration, &str)> = Vec::new();
+    if index.modules.contains(first) {
+        scopes.push((RustDeclaration::Module, first));
+    }
+    if index.types.contains(first) {
+        scopes.push((RustDeclaration::Type, first));
+    }
+    if scopes.is_empty() {
+        if exemptions.is_external_crate(first) {
+            return Ok(CitationAdmission::ExternalCrate);
+        }
+        if PRIMITIVE_TYPES.contains(&first.as_str()) {
+            return Ok(CitationAdmission::PrimitiveType);
+        }
+        if let Some(entry) = exemptions.non_item_entry(first) {
+            return Ok(CitationAdmission::NonItemEntry(entry));
+        }
+        return Err(CitationFailure {
+            reason: format!(
+                "`{first}` is no crate, module, or type that a Rust source of the workspace or of \
+                 upstream `rs-matter-controller` declares, and no external crate"
+            ),
+            fixes: vec![
+                "cite the item's current path".to_string(),
+                "write an external item with its crate path (`std::..`, `<crate>::..`)".to_string(),
+                marker_fix,
+                non_item_fix(first),
+            ],
+        });
+    }
+    for (depth, segment) in segments.iter().enumerate().skip(1) {
+        let mut next: Vec<(RustDeclaration, &str)> = Vec::new();
+        let mut searched: BTreeSet<&str> = BTreeSet::new();
+        let mut resolved_here = false;
+        for &(declaration, scope) in &scopes {
+            let found = if declaration == RustDeclaration::Module {
+                let items = index.module_items.get(scope);
+                searched.extend(items.into_iter().flatten().map(String::as_str));
+                items.is_some_and(|items| items.contains(segment))
+            } else {
+                let members = index.members_of(scope);
+                let found = members.contains(segment.as_str());
+                searched.extend(members);
+                found
+            };
+            if found {
+                resolved_here = true;
+                if index.modules.contains(segment) {
+                    next.push((RustDeclaration::Module, segment));
+                }
+                if index.types.contains(segment) {
+                    next.push((RustDeclaration::Type, segment));
+                }
+            }
+        }
+        if !resolved_here {
+            let prefix = segments[..depth].join("::");
+            let listing = if searched.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " (it declares {})",
+                    backticked_list(searched.iter().copied())
+                )
+            };
+            return Err(CitationFailure {
+                reason: format!("`{prefix}` declares no `{segment}`{listing}"),
+                fixes: vec!["cite the item's current path".to_string(), marker_fix],
+            });
+        }
+        scopes = next;
+        if scopes.is_empty() && depth + 1 < segments.len() {
+            let prefix = segments[..=depth].join("::");
+            return Err(CitationFailure {
+                reason: format!(
+                    "`{prefix}` is a function, constant, static, variant, or field, which declares \
+                     no `{}`",
+                    segments[depth + 1]
+                ),
+                fixes: vec!["cite the item's current path".to_string(), marker_fix],
+            });
+        }
+    }
+    Ok(CitationAdmission::Declaration)
+}
+
+fn citation_admission_label(
+    admission: CitationAdmission,
+    non_item_names: &[NonItemName],
+) -> String {
+    match admission {
+        CitationAdmission::Declaration => {
+            "a declaration of the workspace or of upstream `rs-matter-controller`".to_string()
+        }
+        CitationAdmission::DataName => {
+            "a string literal of the workspace's production code".to_string()
+        }
+        CitationAdmission::ExternalCrate => "an external crate path".to_string(),
+        CitationAdmission::PrimitiveType => "a primitive type path".to_string(),
+        CitationAdmission::ForbiddenSynonym => {
+            "a forbidden `GLOSSARY.md` synonym of `FORBIDDEN_GLOSSARY_SYNONYMS`".to_string()
+        }
+        CitationAdmission::NonItemEntry(entry) => {
+            let NonItemName {
+                name, rule, origin, ..
+            } = non_item_names[entry];
+            format!("the `NON_ITEM_NAMES` entry `{name}` ({rule:?}: {origin})")
+        }
+    }
+}
+
+/// A line of a Markdown document outside fenced code blocks, with its inline code spans.
+struct MarkdownLine<'a> {
+    /// The 1-based line number.
+    number: usize,
+    text: &'a str,
+    /// Each span's text, and the byte range in `text` from its opening to after its closing
+    /// backticks.
+    spans: Vec<(&'a str, std::ops::Range<usize>)>,
+}
+
+/// The lines of Markdown `text` outside fenced code blocks (``` or ~~~, indented or not), with
+/// their inline code spans.
+fn markdown_code_spans(text: &str) -> Vec<MarkdownLine<'_>> {
+    let mut lines = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    for (line_idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim_start();
+        let fence_char = trimmed.chars().next().filter(|&c| matches!(c, '`' | '~'));
+        let fence_len = fence_char.map_or(0, |c| trimmed.chars().take_while(|&d| d == c).count());
+        // A backtick fence's info string has no backtick; such a line holds inline code instead.
+        let info_has_backtick = fence_char == Some('`') && trimmed[fence_len..].contains('`');
+        if let Some(c) = fence_char
+            && fence_len >= 3
+            && !info_has_backtick
+        {
+            match fence {
+                None => {
+                    fence = Some((c, fence_len));
+                    continue;
+                }
+                Some((open_char, open_len))
+                    if c == open_char
+                        && fence_len >= open_len
+                        && trimmed.trim_end().chars().all(|d| d == c) =>
+                {
+                    fence = None;
+                    continue;
+                }
+                Some(_) => {}
+            }
+        }
+        if fence.is_some() {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let mut spans = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] != b'`' {
+                i += 1;
+                continue;
+            }
+            let run_start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let run = i - run_start;
+            let mut j = i;
+            while j < bytes.len() {
+                if bytes[j] != b'`' {
+                    j += 1;
+                    continue;
+                }
+                let close_start = j;
+                while j < bytes.len() && bytes[j] == b'`' {
+                    j += 1;
+                }
+                if j - close_start == run {
+                    let content = &line[i..close_start];
+                    let content = match content.strip_prefix(' ').and_then(|c| c.strip_suffix(' '))
+                    {
+                        Some(inner) if !inner.trim().is_empty() => inner,
+                        _ => content,
+                    };
+                    spans.push((content, run_start..j));
+                    i = j;
+                    break;
+                }
+            }
+        }
+        lines.push(MarkdownLine {
+            number: line_idx + 1,
+            text: line,
+            spans,
+        });
+    }
+    lines
+}
+
+/// The names that `<!-- historical: NAME -->` comments on `line` mark.
+fn historical_markers(line: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut rest = line;
+    while let Some(start) = rest.find("<!--") {
+        let after = &rest[start + 4..];
+        let Some(end) = after.find("-->") else {
+            break;
+        };
+        if let Some(name) = after[..end].trim().strip_prefix("historical:") {
+            names.push(name.trim());
+        }
+        rest = &after[end + 3..];
+    }
+    names
+}
+
+/// The `.rs` file that `rest`, the text of a line after a code span, pairs the span with: the
+/// exact form "`X` in `P.rs`".
+fn cited_rust_file(rest: &str) -> Option<&str> {
+    let after = rest.strip_prefix(" in `")?;
+    let path = &after[..after.find('`')?];
+    path.ends_with(".rs").then_some(path)
+}
+
+/// What [`docs_rust_citation_violations`] read: the number of citations, and the violations.
+struct CitationReport {
+    citations: usize,
+    violations: Vec<String>,
+}
+
+/// Checks every identifier-like code span of `documents` (path and text) outside fenced code
+/// blocks: each must resolve to a declaration of `index` or pass a named exemption, the file of
+/// the form "`X` in `P.rs`" must declare `X`, a `<!-- historical: NAME -->` marker must mark a
+/// citation of its line that nothing else admits, and every `NON_ITEM_NAMES` entry must admit a
+/// citation. Each violation names the document, the line, the citation, why it fails, and how to
+/// fix or mark it.
+fn docs_rust_citation_violations(
+    documents: &[(PathBuf, String)],
+    index: &RustItemIndex,
+    exemptions: &CitationExemptions<'_>,
+) -> CitationReport {
+    let mut report = CitationReport {
+        citations: 0,
+        violations: Vec::new(),
+    };
+    let mut used_entries = BTreeSet::new();
+    for (document, text) in documents {
+        for MarkdownLine {
+            number,
+            text: line,
+            spans,
+        } in markdown_code_spans(text)
+        {
+            let location = format!("{}:{number}", document.display());
+            // A comment inside a code span is literal text, so markers are read around the spans.
+            let mut outside_spans = String::with_capacity(line.len());
+            let mut cursor = 0;
+            for (_, range) in &spans {
+                outside_spans.push_str(&line[cursor..range.start]);
+                outside_spans.push_str(&" ".repeat(range.len()));
+                cursor = range.end;
+            }
+            outside_spans.push_str(&line[cursor..]);
+            let markers = historical_markers(&outside_spans);
+            let mut marked = BTreeSet::new();
+            for (span, range) in spans {
+                let Some(citation) = RustCitation::parse(span) else {
+                    continue;
+                };
+                report.citations += 1;
+                let name = citation.name();
+                let admission = admit_rust_citation(index, exemptions, &citation);
+                if let Ok(CitationAdmission::NonItemEntry(entry)) = admission {
+                    used_entries.insert(entry);
+                }
+                if markers.contains(&name.as_str()) {
+                    marked.insert(name.clone());
+                    if let Ok(admission) = admission {
+                        report.violations.push(format!(
+                            "{location}: `{span}` is marked `<!-- historical: {name} -->` but \
+                             resolves as {}; remove the marker",
+                            citation_admission_label(admission, exemptions.non_item_names)
+                        ));
+                    }
+                    continue;
+                }
+                match admission {
+                    Err(failure) => report.violations.push(format!(
+                        "{location}: `{span}` resolves to no Rust item: {}. Fix it: {}",
+                        failure.reason,
+                        failure.fixes.join("; or, ")
+                    )),
+                    Ok(CitationAdmission::Declaration) => {
+                        let Some(file) = cited_rust_file(&line[range.end..]) else {
+                            continue;
+                        };
+                        let last = citation.segments.last().expect("a citation has a segment");
+                        let declares =
+                            |declarations: &BTreeSet<String>| declarations.contains(last);
+                        if index
+                            .file_declarations
+                            .get(Path::new(file))
+                            .is_some_and(declares)
+                        {
+                            continue;
+                        }
+                        let declaring: Vec<String> = index
+                            .file_declarations
+                            .iter()
+                            .filter(|(_, declarations)| declares(declarations))
+                            .map(|(path, _)| path.display().to_string())
+                            .collect();
+                        let fix = if declaring.is_empty() {
+                            format!(
+                                "no Rust source declares `{last}` itself; cite it without a file"
+                            )
+                        } else {
+                            format!(
+                                "cite the file that declares `{last}`: {}",
+                                backticked_list(declaring.iter().map(String::as_str))
+                            )
+                        };
+                        let problem = if index.file_declarations.contains_key(Path::new(file)) {
+                            format!(
+                                "which does not declare `{last}` (a `use` re-export does not count)"
+                            )
+                        } else {
+                            "which is no Rust source of the workspace or of upstream \
+                             `rs-matter-controller`"
+                                .to_string()
+                        };
+                        report.violations.push(format!(
+                            "{location}: `{span}` is cited in `{file}`, {problem}. Fix it: {fix}"
+                        ));
+                    }
+                    Ok(_) => {}
+                }
+            }
+            for marker in markers {
+                if !marked.contains(marker) {
+                    report.violations.push(format!(
+                        "{location}: `<!-- historical: {marker} -->` marks no identifier-like code \
+                         span of its line. Fix it: write the marker with the cited name, without \
+                         call arguments or `r#`, or remove it"
+                    ));
+                }
+            }
+        }
+    }
+    for (entry, non_item) in exemptions.non_item_names.iter().enumerate() {
+        if !used_entries.contains(&entry) {
+            let NonItemName {
+                name,
+                rule,
+                origin,
+                line,
+            } = non_item;
+            report.violations.push(format!(
+                "{DOCS_CITE_GUARDRAIL_PATH}:{line}: the `NON_ITEM_NAMES` entry `{name}` ({rule:?}: \
+                 {origin}) admits no citation: no document cites it, or a declaration resolves \
+                 each citation of it. Fix it: remove the entry"
+            ));
+        }
+    }
+    let mut seen = BTreeSet::new();
+    report
+        .violations
+        .retain(|violation| seen.insert(violation.clone()));
+    report
+}
+
+/// The name of the module that a `.rs` file at `relative` (to its package directory) is.
+fn rust_source_module(relative: &Path, package_name: &str) -> String {
+    let parts: Vec<String> = relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+    match parts.as_slice() {
+        ["src", "lib.rs" | "main.rs"] => package_name.replace('-', "_"),
+        [.., parent, "mod.rs"] => (*parent).to_string(),
+        [.., file] => file.trim_end_matches(".rs").replace('-', "_"),
+        [] => String::new(),
+    }
+}
+
+/// The `.rs` files of the package in `package_dir` as [`RustSource`]s, with paths relative to
+/// `path_base` and each file's kind as `kind_of` gives it for the file's path relative to
+/// `package_dir`.
+fn package_rust_sources(
+    package_dir: &Path,
+    package_name: &str,
+    path_base: &Path,
+    kind_of: impl Fn(&Path) -> RustSourceKind,
+) -> Vec<RustSource> {
+    let mut files = Vec::new();
+    collect_files(package_dir, &mut files);
+    files.sort();
+    files
+        .into_iter()
+        .filter(|file| file.extension().is_some_and(|extension| extension == "rs"))
+        .map(|file| {
+            let relative = file
+                .strip_prefix(package_dir)
+                .expect("collect_files returns paths under the package directory");
+            RustSource {
+                path: file.strip_prefix(path_base).unwrap_or(&file).to_path_buf(),
+                module: rust_source_module(relative, package_name),
+                kind: kind_of(relative),
+                text: fs::read_to_string(&file)
+                    .unwrap_or_else(|err| panic!("read `{}`: {err}", file.display())),
+            }
+        })
+        .collect()
+}
+
+/// The kind of a workspace member's `.rs` file at `relative` (to the member's directory):
+/// production under `src/`, test anywhere else.
+fn workspace_source_kind(relative: &Path) -> RustSourceKind {
+    if relative.starts_with("src") {
+        RustSourceKind::WorkspaceProduction
+    } else {
+        RustSourceKind::WorkspaceTest
+    }
+}
+
+/// `cargo metadata` JSON with the resolve graph, offline, locked, and for the host platform, as
+/// the toolchain guardrail reads it.
+fn cargo_metadata_with_resolve(root: &Path) -> serde_json::Value {
+    let host_triple = host_target_triple();
+    let output = Command::new(env!("CARGO"))
+        .current_dir(root)
+        .args([
+            "metadata",
+            "--offline",
+            "--locked",
+            "--format-version",
+            "1",
+            "--filter-platform",
+            &host_triple,
+        ])
+        .output()
+        .expect("run cargo metadata");
+    assert!(
+        output.status.success(),
+        "cargo metadata failed, so the workspace members, upstream `{UPSTREAM_CONTROLLER_PACKAGE}`, \
+         and the external crates cannot be resolved:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("parse cargo metadata JSON")
+}
+
+/// The name and directory of every workspace member in `cargo metadata` JSON.
+fn workspace_member_packages(metadata: &serde_json::Value) -> Vec<(String, PathBuf)> {
+    let packages = metadata["packages"]
+        .as_array()
+        .expect("cargo metadata `packages` array");
+    metadata["workspace_members"]
+        .as_array()
+        .expect("cargo metadata `workspace_members` array")
+        .iter()
+        .map(|member_id| {
+            let package = packages
+                .iter()
+                .find(|package| package["id"] == *member_id)
+                .expect("workspace member id listed in cargo metadata `packages`");
+            let manifest = PathBuf::from(
+                package["manifest_path"]
+                    .as_str()
+                    .expect("cargo metadata package `manifest_path` string"),
+            );
+            (
+                package["name"]
+                    .as_str()
+                    .expect("cargo metadata package `name` string")
+                    .to_string(),
+                manifest
+                    .parent()
+                    .expect("member manifest directory")
+                    .to_path_buf(),
+            )
+        })
+        .collect()
+}
+
+/// The library crate names of every package in `cargo metadata` JSON that is neither a workspace
+/// member nor upstream `rs-matter-controller`, hyphens as underscores.
+fn external_crate_names(metadata: &serde_json::Value) -> BTreeSet<String> {
+    let members: BTreeSet<&str> = metadata["workspace_members"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    metadata["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|package| {
+            package["id"]
+                .as_str()
+                .is_some_and(|id| !members.contains(id))
+                && package["name"] != UPSTREAM_CONTROLLER_PACKAGE
+        })
+        .flat_map(|package| package["targets"].as_array().into_iter().flatten())
+        .filter(|target| {
+            target["kind"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .any(|kind| kind.contains("lib") || kind == "proc-macro")
+        })
+        .filter_map(|target| target["name"].as_str())
+        .map(|name| name.replace('-', "_"))
+        .collect()
+}
+
+#[test]
+fn schedule_1_docs_cite_only_existing_rust_items() {
+    let root = repo_root();
+    let mut document_paths: Vec<PathBuf> = fs::read_dir(root.join("docs").join("adr"))
+        .expect("read docs/adr")
+        .map(|entry| entry.expect("docs/adr entry").path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "md"))
+        .map(|path| {
+            path.strip_prefix(&root)
+                .expect("docs/adr lies under the repository root")
+                .to_path_buf()
+        })
+        .collect();
+    document_paths.sort();
+    assert!(
+        !document_paths.is_empty(),
+        "docs/adr must hold the ADRs whose citations this check reads"
+    );
+    document_paths.extend(DOCS_CITING_RUST_ITEMS.map(PathBuf::from));
+    let documents: Vec<(PathBuf, String)> = document_paths
+        .into_iter()
+        .map(|path| {
+            let text = fs::read_to_string(root.join(&path))
+                .unwrap_or_else(|err| panic!("read `{}`: {err}", path.display()));
+            (path, text)
+        })
+        .collect();
+
+    let metadata = cargo_metadata_with_resolve(&root);
+    let mut sources = Vec::new();
+    for (package_name, package_dir) in workspace_member_packages(&metadata) {
+        sources.extend(package_rust_sources(
+            &package_dir,
+            &package_name,
+            &root,
+            workspace_source_kind,
+        ));
+    }
+    let upstream_manifests = upstream_controller_manifests(&metadata).unwrap_or_else(|err| {
+        panic!("cannot resolve the upstream `{UPSTREAM_CONTROLLER_PACKAGE}` sources: {err}")
+    });
+    let mut upstream_dirs = Vec::new();
+    for manifest in upstream_manifests.keys() {
+        let package_dir = manifest.parent().expect("upstream manifest directory");
+        // Upstream paths as upstream's repository spells them (`crates/rs-matter-controller/..`).
+        let path_base = package_dir.ancestors().nth(2).unwrap_or(package_dir);
+        sources.extend(package_rust_sources(
+            package_dir,
+            UPSTREAM_CONTROLLER_PACKAGE,
+            path_base,
+            |_| RustSourceKind::Upstream,
+        ));
+        upstream_dirs.push(package_dir.display().to_string());
+    }
+    for kind in [
+        RustSourceKind::WorkspaceProduction,
+        RustSourceKind::Upstream,
+    ] {
+        assert!(
+            sources.iter().any(|source| source.kind == kind),
+            "read no {kind:?} Rust source (upstream from {upstream_dirs:?}), so citations cannot \
+             be resolved"
+        );
+    }
+    let index = RustItemIndex::from_sources(&sources);
+    let external_crates = external_crate_names(&metadata);
+    let report = docs_rust_citation_violations(
+        &documents,
+        &index,
+        &CitationExemptions {
+            external_crates: &external_crates,
+            forbidden_synonyms: &FORBIDDEN_GLOSSARY_SYNONYMS,
+            non_item_names: &NON_ITEM_NAMES,
+        },
+    );
+    assert!(
+        report.citations > 0,
+        "found no identifier-like code span in the {} documents, so the span reader is broken",
+        documents.len()
+    );
+    assert!(
+        report.violations.is_empty(),
+        "Schedule 1 docs citation check failed: every backticked Rust name in `docs/adr/*.md`, \
+         `AGENTS.md`, and `CODING_STANDARDS.md` must resolve to a declaration of the workspace or \
+         of upstream `{UPSTREAM_CONTROLLER_PACKAGE}` (read from {}), or pass a named exemption \
+         (`CODING_STANDARDS.md` Section 5). Fix or mark each citation:\n{}",
+        upstream_dirs.join(", "),
+        report.violations.join("\n")
+    );
+
+    // An unused entry's violation names its line, so each line must hold the entry's invocation.
+    let guardrail_text = fs::read_to_string(root.join(DOCS_CITE_GUARDRAIL_PATH))
+        .unwrap_or_else(|err| panic!("read `{DOCS_CITE_GUARDRAIL_PATH}`: {err}"));
+    let guardrail_lines: Vec<&str> = guardrail_text.lines().collect();
+    for entry in &NON_ITEM_NAMES {
+        let line = usize::try_from(entry.line).expect("a line number fits in usize");
+        assert!(
+            line.checked_sub(1)
+                .and_then(|index| guardrail_lines.get(index))
+                .is_some_and(|text| text.contains("non_item_name!(")),
+            "{DOCS_CITE_GUARDRAIL_PATH}:{line}: the `NON_ITEM_NAMES` entry `{}` must be written \
+             with `non_item_name!`, which records this line",
+            entry.name
+        );
+    }
+}
+
+/// An index of synthetic `(path, module, kind, text)` sources.
+fn synthetic_rust_index(sources: &[(&str, &str, RustSourceKind, &str)]) -> RustItemIndex {
+    let sources: Vec<RustSource> = sources
+        .iter()
+        .map(|&(path, module, kind, text)| RustSource {
+            path: PathBuf::from(path),
+            module: module.to_string(),
+            kind,
+            text: text.to_string(),
+        })
+        .collect();
+    RustItemIndex::from_sources(&sources)
+}
+
+/// The violations of synthetic `(path, text)` documents against `index`, with `serde_json` as the
+/// only external crate and `mock_device` as the only forbidden synonym.
+fn synthetic_citation_violations(
+    documents: &[(&str, &str)],
+    index: &RustItemIndex,
+    non_item_names: &[NonItemName],
+) -> Vec<String> {
+    let documents: Vec<(PathBuf, String)> = documents
+        .iter()
+        .map(|&(path, text)| (PathBuf::from(path), text.to_string()))
+        .collect();
+    let external_crates = BTreeSet::from(["serde_json".to_string()]);
+    docs_rust_citation_violations(
+        &documents,
+        index,
+        &CitationExemptions {
+            external_crates: &external_crates,
+            forbidden_synonyms: &["mock_device"],
+            non_item_names,
+        },
+    )
+    .violations
+}
+
+fn assert_violation_names(violation: &str, parts: &[&str]) {
+    for part in parts {
+        assert!(violation.contains(part), "missing `{part}` in: {violation}");
+    }
+}
+
+#[test]
+fn bite_docs_cite_check_rejects_a_renamed_function() {
+    // ADR-0003 line 107 at `36c6997` cited the name that ticket 34 renamed.
+    let index = synthetic_rust_index(&[(
+        "crates/rs-matter-ws-controller/src/handler.rs",
+        "handler",
+        RustSourceKind::WorkspaceProduction,
+        "impl WebSocketControllerHandler {\n    fn attributes_rebuilt_from_records(&self) {}\n}\n",
+    )]);
+    let stale = "# ADR-0003\n\n- Only `commissioning_session_attributes` rebuilds attributes.\n";
+    let violations =
+        synthetic_citation_violations(&[("docs/adr/0003-demo.md", stale)], &index, &[]);
+    assert_eq!(violations.len(), 1, "{violations:#?}");
+    assert_violation_names(
+        &violations[0],
+        &[
+            "docs/adr/0003-demo.md:3: `commissioning_session_attributes` resolves to no Rust item",
+            "cite the item's current name",
+            "append `<!-- historical: commissioning_session_attributes -->` to the line",
+            "add it to `NON_ITEM_NAMES` in `crates/rs-matter-ws-client/tests/repo_guardrails.rs`",
+        ],
+    );
+
+    let fixed = stale.replace(
+        "commissioning_session_attributes",
+        "attributes_rebuilt_from_records",
+    );
+    let violations =
+        synthetic_citation_violations(&[("docs/adr/0003-demo.md", &fixed)], &index, &[]);
+    assert_eq!(violations, Vec::<String>::new());
+}
+
+#[test]
+fn bite_docs_cite_check_rejects_a_renamed_snapshot_field() {
+    // CODING_STANDARDS.md line 109 at `ac9937e` named fields the snapshot never had.
+    let index = synthetic_rust_index(&[(
+        "crates/rs-matter-ws-controller/src/codec.rs",
+        "codec",
+        RustSourceKind::WorkspaceProduction,
+        "#[derive(Debug, Clone)]\n#[serde(deny_unknown_fields)]\npub struct ClusterCodecRegistrySnapshot {\n    \
+         pub standard_cluster_count: usize,\n    pub custom_cluster_count: usize,\n    \
+         pub(crate) standard_cluster_ids: Vec<u32>,\n}\n",
+    )]);
+    let document = "- Reports `standard_cluster_count` and `custom_vendor_cluster_count`.\n\
+                    - Field `ClusterCodecRegistrySnapshot::total_registered_clusters`.\n\
+                    - Field `ClusterCodecRegistrySnapshot::standard_cluster_ids`.\n";
+    let violations =
+        synthetic_citation_violations(&[("CODING_STANDARDS.md", document)], &index, &[]);
+    assert_eq!(violations.len(), 2, "{violations:#?}");
+    assert_violation_names(
+        &violations[0],
+        &[
+            "CODING_STANDARDS.md:1: `custom_vendor_cluster_count` resolves to no Rust item",
+            "<!-- historical: custom_vendor_cluster_count -->",
+        ],
+    );
+    assert_violation_names(
+        &violations[1],
+        &[
+            "CODING_STANDARDS.md:2: `ClusterCodecRegistrySnapshot::total_registered_clusters`",
+            "`ClusterCodecRegistrySnapshot` declares no `total_registered_clusters`",
+            "(it declares `custom_cluster_count`, `standard_cluster_count`, `standard_cluster_ids`)",
+            "<!-- historical: ClusterCodecRegistrySnapshot::total_registered_clusters -->",
+        ],
+    );
+}
+
+#[test]
+fn bite_docs_cite_check_resolves_paths_segment_by_segment() {
+    let index = synthetic_rust_index(&[
+        (
+            "crates/matter-rs-server/src/cli.rs",
+            "cli",
+            RustSourceKind::WorkspaceProduction,
+            "pub enum ResolvedBindTarget {\n    Tcp(SocketAddr),\n    Unix(PathBuf),\n}\n\
+             pub type ListenTarget = ResolvedBindTarget;\n\
+             pub enum ServerErrorCode {\n    InvalidArguments = 8,\n    StackError = (1 << 3) + 1,\n}\n",
+        ),
+        (
+            "crates/rs-matter-ws-controller/src/handler.rs",
+            "handler",
+            RustSourceKind::WorkspaceProduction,
+            "pub use crate::node_availability::{\n    \
+             RECONNECT_ATTEMPTS_KEEPING_AVAILABILITY, next_node_availability,\n};\n",
+        ),
+        (
+            "crates/rs-matter-ws-controller/src/node_availability.rs",
+            "node_availability",
+            RustSourceKind::WorkspaceProduction,
+            "pub fn next_node_availability() {}\npub const RECONNECT_ATTEMPTS_KEEPING_AVAILABILITY: u8 = 2;\n",
+        ),
+        (
+            "crates/rs-matter-controller/src/lib.rs",
+            "rs_matter_controller",
+            RustSourceKind::Upstream,
+            "pub mod rs_matter;\n",
+        ),
+        (
+            "crates/rs-matter-controller/src/rs_matter.rs",
+            "rs_matter",
+            RustSourceKind::Upstream,
+            // Upstream's raw module name, assembled so the Edition 2024 hygiene check, which
+            // accepts it only after `cert::`, does not match it here.
+            concat!(
+                "pub mod cert {\n    pub mod r#",
+                "gen {\n        pub struct CertBuilder;\n    }\n}\n"
+            ),
+        ),
+        (
+            "crates/rs-matter-controller/src/clusters.rs",
+            "clusters",
+            RustSourceKind::Upstream,
+            "macro_rules! define_cluster_handle {\n    ($cluster:ident) => {\n        \
+             pub struct $cluster;\n    };\n}\ndefine_cluster_handle!(TimeSynchronization);\n\
+             impl TimeSynchronization {\n    pub const CMD_SET_UTC_TIME: u32 = 0x00;\n}\n",
+        ),
+    ]);
+    let document = [
+        "Binds `ListenTarget::Unix(path)` and `ResolvedBindTarget::Tcp`.",
+        "Fails with `ServerErrorCode::Unix`.",
+        "Re-exported as `handler::next_node_availability` and `crate::handler::next_node_availability`.",
+        "Imports `rs_matter_controller::rs_matter::cert::r#gen::CertBuilder`.",
+        "Sends `TimeSynchronization::CMD_SET_UTC_TIME` and `clusters::TimeSynchronization`.",
+        "Calls `Nonexistent::thing` and `handler::missing_function()`.",
+        "Reads `next_node_availability::field`.",
+    ]
+    .join("\n");
+    let violations =
+        synthetic_citation_violations(&[("docs/adr/0002-demo.md", &document)], &index, &[]);
+    assert_eq!(violations.len(), 4, "{violations:#?}");
+    // A last-segment check would accept this: `ResolvedBindTarget` has a `Unix` variant.
+    assert_violation_names(
+        &violations[0],
+        &[
+            "docs/adr/0002-demo.md:2: `ServerErrorCode::Unix` resolves to no Rust item",
+            "`ServerErrorCode` declares no `Unix` (it declares `InvalidArguments`, `StackError`)",
+        ],
+    );
+    assert_violation_names(
+        &violations[1],
+        &[
+            "docs/adr/0002-demo.md:6: `Nonexistent::thing`",
+            "`Nonexistent` is no crate, module, or type",
+            "write an external item with its crate path",
+            "add it to `NON_ITEM_NAMES`",
+        ],
+    );
+    assert_violation_names(
+        &violations[2],
+        &[
+            "docs/adr/0002-demo.md:6: `handler::missing_function()`",
+            "`handler` declares no `missing_function` (it declares \
+             `RECONNECT_ATTEMPTS_KEEPING_AVAILABILITY`, `next_node_availability`)",
+            "<!-- historical: handler::missing_function -->",
+        ],
+    );
+    assert_violation_names(
+        &violations[3],
+        &[
+            "docs/adr/0002-demo.md:7: `next_node_availability::field`",
+            "`next_node_availability` is no crate, module, or type",
+        ],
+    );
+}
+
+#[test]
+fn bite_docs_cite_check_accepts_marked_historical_names() {
+    let index = synthetic_rust_index(&[(
+        "crates/matter-rs-server/src/cli.rs",
+        "cli",
+        RustSourceKind::WorkspaceProduction,
+        "pub fn prepare_unix_socket_path(path: &Path) {}\npub enum ListenTarget { Unix }\n",
+    )]);
+    let document = "\
+On 2026-11-09, `remove_stale_socket(&path)` became `prepare_unix_socket_path`. <!-- historical: remove_stale_socket -->
+Ticket 34 renamed `commissioning_session_attributes` and `OldSnapshot::high_water`. <!-- historical: commissioning_session_attributes --> <!-- historical: OldSnapshot::high_water -->
+A comment inside a code span is text, not a marker: write `<!-- historical: NAME -->`.
+";
+    let violations =
+        synthetic_citation_violations(&[("docs/adr/0001-demo.md", document)], &index, &[]);
+    assert_eq!(violations, Vec::<String>::new());
+}
+
+#[test]
+fn bite_docs_cite_check_rejects_markers_that_resolve_or_name_no_citation() {
+    let index = synthetic_rust_index(&[(
+        "crates/rs-matter-ws-client/src/lib.rs",
+        "rs_matter_ws_client",
+        RustSourceKind::WorkspaceProduction,
+        "pub fn attributes_rebuilt_from_records() {}\npub const COMMAND: &str = \"get_log_level\";\n",
+    )]);
+    let document = "\
+Renamed to `attributes_rebuilt_from_records`. <!-- historical: attributes_rebuilt_from_records -->
+The alias `get_log_level` stays. <!-- historical: get_log_level -->
+No citation here. <!-- historical: commissioning_session_attributes -->
+";
+    let violations =
+        synthetic_citation_violations(&[("docs/adr/0003-demo.md", document)], &index, &[]);
+    assert_eq!(violations.len(), 3, "{violations:#?}");
+    assert_violation_names(
+        &violations[0],
+        &[
+            "docs/adr/0003-demo.md:1: `attributes_rebuilt_from_records` is marked \
+             `<!-- historical: attributes_rebuilt_from_records -->` but resolves as a declaration",
+            "remove the marker",
+        ],
+    );
+    assert_violation_names(
+        &violations[1],
+        &[
+            "docs/adr/0003-demo.md:2: `get_log_level` is marked",
+            "resolves as a string literal of the workspace's production code",
+            "remove the marker",
+        ],
+    );
+    assert_violation_names(
+        &violations[2],
+        &[
+            "docs/adr/0003-demo.md:3: `<!-- historical: commissioning_session_attributes -->` marks \
+             no identifier-like code span of its line",
+            "remove it",
+        ],
+    );
+}
+
+#[test]
+fn bite_docs_cite_check_rejects_an_item_cited_with_a_file_that_only_reexports_it() {
+    // ADR-0002 line 88 at `36c6997` placed the function in the file that only re-exports it.
+    let index = synthetic_rust_index(&[
+        (
+            "crates/rs-matter-ws-controller/src/handler.rs",
+            "handler",
+            RustSourceKind::WorkspaceProduction,
+            "pub use crate::node_availability::next_node_availability;\n",
+        ),
+        (
+            "crates/rs-matter-ws-controller/src/node_availability.rs",
+            "node_availability",
+            RustSourceKind::WorkspaceProduction,
+            "pub fn next_node_availability(previous: bool) -> bool { previous }\n",
+        ),
+    ]);
+    let document = "\
+- One function, `next_node_availability` in `crates/rs-matter-ws-controller/src/handler.rs`.
+- One function, `next_node_availability` in `crates/rs-matter-ws-controller/src/node_availability.rs`.
+- One function, `next_node_availability` in `crates/rs-matter-ws-controller/src/availability.rs`.
+";
+    let violations =
+        synthetic_citation_violations(&[("docs/adr/0002-demo.md", document)], &index, &[]);
+    assert_eq!(violations.len(), 2, "{violations:#?}");
+    assert_violation_names(
+        &violations[0],
+        &[
+            "docs/adr/0002-demo.md:1: `next_node_availability` is cited in \
+             `crates/rs-matter-ws-controller/src/handler.rs`, which does not declare \
+             `next_node_availability` (a `use` re-export does not count)",
+            "cite the file that declares `next_node_availability`: \
+             `crates/rs-matter-ws-controller/src/node_availability.rs`",
+        ],
+    );
+    assert_violation_names(
+        &violations[1],
+        &[
+            "docs/adr/0002-demo.md:3: `next_node_availability` is cited in \
+             `crates/rs-matter-ws-controller/src/availability.rs`, which is no Rust source",
+            "`crates/rs-matter-ws-controller/src/node_availability.rs`",
+        ],
+    );
+}
+
+#[test]
+fn bite_docs_cite_check_accepts_each_named_exemption() {
+    let index = synthetic_rust_index(&[(
+        "crates/rs-matter-ws-client/src/lib.rs",
+        "rs_matter_ws_client",
+        RustSourceKind::WorkspaceProduction,
+        "pub fn parse(name: &str) -> u8 {\n    match name {\n        \"get_log_level\" => 1,\n        \
+         \"STORAGE_PATH\" => 2,\n        \"partsList\" => 3,\n        \"setUtcTime\" => 4,\n        \
+         _ => 0,\n    }\n}\n",
+    )]);
+    let non_item_names = [
+        non_item_name!("File", ExternalRustItem, "std::fs::File"),
+        non_item_name!("unsafe_code", Toolchain, "rustc lint"),
+        non_item_name!("GIT_DIR", EnvironmentVariable, "read by git"),
+        non_item_name!(
+            "InvokeRequest",
+            MatterSpecification,
+            "Interaction Model invoke action"
+        ),
+        non_item_name!("TlvEpochS", ReferenceImplementation, "matter.js TLV type"),
+        non_item_name!("SUN_LEN", OperatingSystem, "POSIX `sys/un.h` macro"),
+    ];
+    let document = "\
+Data names: `get_log_level`, `STORAGE_PATH`, `PartsList`, and `SetUTCTime`.
+External crates: `serde_json`, `serde_json::from_slice`, and `std::env::set_var`; a primitive: `f32::from_bits`.
+A forbidden synonym: `mock_device`.
+Non-items: `File::try_lock`, `unsafe_code`, `GIT_DIR`, `InvokeRequest`, `TlvEpochS`, and `SUN_LEN`.
+";
+    let violations = synthetic_citation_violations(
+        &[("CODING_STANDARDS.md", document)],
+        &index,
+        &non_item_names,
+    );
+    assert_eq!(violations, Vec::<String>::new());
+}
+
+#[test]
+fn bite_docs_cite_check_admits_data_names_only_as_bare_production_literals() {
+    let index = synthetic_rust_index(&[
+        (
+            "crates/rs-matter-ws-client/src/lib.rs",
+            "rs_matter_ws_client",
+            RustSourceKind::WorkspaceProduction,
+            "pub enum ApiCommand { GetIcdState }\npub const NAME: &str = \"get_icd_state\";\n\
+             #[cfg(test)]\nmod tests {\n    const BELOW_CFG_TEST: &str = \"test_module_literal\";\n}\n",
+        ),
+        (
+            "crates/rs-matter-ws-client/tests/wire.rs",
+            "wire",
+            RustSourceKind::WorkspaceTest,
+            "const NAME: &str = \"test_only_literal\";\n",
+        ),
+        (
+            "crates/rs-matter-controller/src/lib.rs",
+            "rs_matter_controller",
+            RustSourceKind::Upstream,
+            "const NAME: &str = \"upstream_only_literal\";\n",
+        ),
+    ]);
+    let document = "\
+Bare: `get_icd_state`.
+Call: `get_icd_state()`.
+Paths: `ApiCommand::get_icd_state` and `wire_names::get_icd_state`.
+Not data: `test_module_literal`, `test_only_literal`, and `upstream_only_literal`.
+";
+    let violations =
+        synthetic_citation_violations(&[("docs/adr/0002-demo.md", document)], &index, &[]);
+    assert_eq!(violations.len(), 6, "{violations:#?}");
+    assert_violation_names(
+        &violations[0],
+        &[
+            "docs/adr/0002-demo.md:2: `get_icd_state()` resolves to no Rust item",
+            "the string literal `\"get_icd_state\"` of the workspace's production code admits only \
+             a bare citation",
+            "cite the data name bare, as `get_icd_state`",
+        ],
+    );
+    assert_violation_names(
+        &violations[1],
+        &["`ApiCommand` declares no `get_icd_state` (it declares `GetIcdState`)"],
+    );
+    assert_violation_names(
+        &violations[2],
+        &["`wire_names` is no crate, module, or type"],
+    );
+    for (violation, name) in violations[3..].iter().zip([
+        "test_module_literal",
+        "test_only_literal",
+        "upstream_only_literal",
+    ]) {
+        assert_violation_names(
+            violation,
+            &[&format!(
+                "docs/adr/0002-demo.md:4: `{name}` resolves to no Rust item"
+            )],
+        );
+    }
+}
+
+#[test]
+fn bite_docs_cite_check_admits_no_data_name_cited_as_a_macro() {
+    for (span, form) in [
+        ("get_icd_state", CitationForm::Bare),
+        ("get_icd_state(node_id)", CitationForm::Call),
+        ("get_icd_state!", CitationForm::Macro),
+        ("get_icd_state!(node_id)", CitationForm::Macro),
+    ] {
+        let citation = RustCitation::parse(span).expect("an identifier-like span");
+        assert_eq!(
+            (citation.name(), citation.form),
+            ("get_icd_state".to_string(), form),
+            "{span}"
+        );
+    }
+    let index = synthetic_rust_index(&[(
+        "crates/rs-matter-ws-client/src/lib.rs",
+        "rs_matter_ws_client",
+        RustSourceKind::WorkspaceProduction,
+        "pub const NAME: &str = \"get_icd_state\";\n\
+         macro_rules! define_cluster_handle {\n    ($cluster:ident) => {};\n}\n",
+    )]);
+    let document = "\
+Bare: `get_icd_state`; declared macros: `define_cluster_handle!` and `define_cluster_handle!(TimeSynchronization)`.
+Macros: `get_icd_state!` and `get_icd_state!(node_id)`.
+";
+    let violations =
+        synthetic_citation_violations(&[("docs/adr/0002-demo.md", document)], &index, &[]);
+    assert_eq!(violations.len(), 2, "{violations:#?}");
+    for (violation, span) in violations
+        .iter()
+        .zip(["get_icd_state!", "get_icd_state!(node_id)"])
+    {
+        assert_violation_names(
+            violation,
+            &[
+                &format!("docs/adr/0002-demo.md:2: `{span}` resolves to no Rust item"),
+                "admits only a bare citation, not a call or a macro",
+                "cite the data name bare, as `get_icd_state`",
+            ],
+        );
+    }
+}
+
+#[test]
+fn bite_docs_cite_check_rejects_unused_or_shadowed_non_item_names() {
+    let index = synthetic_rust_index(&[(
+        "crates/matter-rs-server/src/cli.rs",
+        "cli",
+        RustSourceKind::WorkspaceProduction,
+        "fn symlink_metadata(path: &Path) {}\n",
+    )]);
+    // Synthetic lines, which the violations must name.
+    let non_item_names = [
+        NonItemName {
+            name: "LockFile",
+            rule: NonItemRule::OperatingSystem,
+            origin: "Windows file locking API",
+            line: 41,
+        },
+        NonItemName {
+            name: "symlink_metadata",
+            rule: NonItemRule::ExternalRustItem,
+            origin: "std::fs::symlink_metadata",
+            line: 42,
+        },
+    ];
+    let document = "Checks `symlink_metadata(&path)`.\n";
+    let violations = synthetic_citation_violations(
+        &[("docs/adr/0001-demo.md", document)],
+        &index,
+        &non_item_names,
+    );
+    assert_eq!(violations.len(), 2, "{violations:#?}");
+    assert_violation_names(
+        &violations[0],
+        &[
+            "crates/rs-matter-ws-client/tests/repo_guardrails.rs:41: the `NON_ITEM_NAMES` entry \
+             `LockFile` (OperatingSystem: Windows file locking API) admits no citation",
+            "remove the entry",
+        ],
+    );
+    assert_violation_names(
+        &violations[1],
+        &[
+            "crates/rs-matter-ws-client/tests/repo_guardrails.rs:42: the `NON_ITEM_NAMES` entry \
+             `symlink_metadata` (ExternalRustItem: std::fs::symlink_metadata) admits no citation",
+            "a declaration resolves each citation of it",
+        ],
+    );
+}
+
+#[test]
+fn bite_docs_cite_check_reads_only_identifier_spans_outside_fenced_code() {
+    let index = synthetic_rust_index(&[]);
+    let document = "\
+Not names: `--storage-path`, `\"hex:00\"`, `0..=65535`, `Noc`, `node`, `Vec<Foo>`, `name: Type`, `f(a)(b)`.
+Double backticks: `` `missing_inside_double_backticks` ``, and a lone ` backtick.
+
+```rust
+fn fenced_code_is_not_checked() { missing_function_name(); }
+```
+
+~~~
+`missing_in_tilde_fence`
+~~~
+
+  ```toml
+  missing_toml_key = \"x\"
+  ```
+
+Checked: `missing_function_name(arg, other)` and `MISSING_CONSTANT`.
+```not_a_fence``` keeps `missing_after_inline_code` checked.
+";
+    let violations = synthetic_citation_violations(&[("AGENTS.md", document)], &index, &[]);
+    assert_eq!(violations.len(), 4, "{violations:#?}");
+    assert_violation_names(
+        &violations[0],
+        &[
+            "AGENTS.md:16: `missing_function_name(arg, other)` resolves to no Rust item",
+            "declares `missing_function_name`",
+            "<!-- historical: missing_function_name -->",
+        ],
+    );
+    assert_violation_names(
+        &violations[1],
+        &["AGENTS.md:16: `MISSING_CONSTANT` resolves to no Rust item"],
+    );
+    // A line that opens with three backticks but holds another one is inline code, not a fence.
+    assert_violation_names(
+        &violations[2],
+        &["AGENTS.md:17: `not_a_fence` resolves to no Rust item"],
+    );
+    assert_violation_names(
+        &violations[3],
+        &["AGENTS.md:17: `missing_after_inline_code` resolves to no Rust item"],
+    );
+}
+
+#[test]
+fn bite_docs_cite_check_index_ignores_comments_strings_and_char_literals() {
+    let index = synthetic_rust_index(&[(
+        "crates/rs-matter-ws-client/src/lib.rs",
+        "rs_matter_ws_client",
+        RustSourceKind::WorkspaceTest,
+        r####"
+// fn commented_out_function() {}
+/* struct BlockCommented; /* nested */ fn nested_comment_function() {} */
+/// Doc comment naming `doc_comment_name`.
+pub fn real_function(build_fn: impl Fn() -> u8, mut other_param: u8) {
+    let text = "fn string_literal_function() {}";
+    let raw = r#"struct RawStringStruct { "# ;
+    let quote = '"';
+    let brace = '{';
+    fn nested_function<'a>(label: &'a str) {}
+}
+pub enum WireEvent {
+    Disconnected { connection_handle: u16, reason: Option<String> },
+    Pong,
+}
+"####,
+    )]);
+    let document = "\
+Declared: `real_function`, `build_fn`, `other_param`, `nested_function`, `connection_handle`, `WireEvent::Disconnected`, `WireEvent::Pong`.
+Not declared: `commented_out_function`, `BlockCommented`, `nested_comment_function`, `doc_comment_name`, `string_literal_function`, `RawStringStruct`.
+";
+    let violations =
+        synthetic_citation_violations(&[("CODING_STANDARDS.md", document)], &index, &[]);
+    let rejected: Vec<&str> = violations
+        .iter()
+        .map(|violation| {
+            violation
+                .split('`')
+                .nth(1)
+                .expect("a violation names its citation")
+        })
+        .collect();
+    assert_eq!(
+        rejected,
+        [
+            "commented_out_function",
+            "BlockCommented",
+            "nested_comment_function",
+            "doc_comment_name",
+            "string_literal_function",
+            "RawStringStruct",
+        ],
+        "{violations:#?}"
     );
 }
