@@ -1,0 +1,678 @@
+{
+  "storage-ha": {
+    "1": {
+      "vendor_id": 4939,
+      "fabric_id": 2,
+      "rcac": {
+        "der": {
+          "source": "ExampleCARootCert1",
+          "serial": "01",
+          "signature_algorithm": "ecdsa-with-SHA256",
+          "issuer": [
+            [
+              "matter-rcac-id",
+              "0000000000000001"
+            ]
+          ],
+          "not_before": "2021-01-01T00:00:00Z",
+          "not_before_matter_epoch_s": 662774400,
+          "not_after": "2030-12-30T00:00:00Z",
+          "not_after_matter_epoch_s": 978134400,
+          "subject": [
+            [
+              "matter-rcac-id",
+              "0000000000000001"
+            ]
+          ],
+          "public_key": "048521edaea19bca520c6c276461ea4bc32361d71497b53371ac5957b2bcad30a8fe3ec6ca139d07acc4dffe6d1dffc33d36add9c75d0ef6e162197d15ecb78b82",
+          "basic_constraints": {
+            "is_ca": true,
+            "path_len": null
+          },
+          "key_usage": [
+            "keyCertSign",
+            "cRLSign"
+          ],
+          "extended_key_usage": [],
+          "subject_key_identifier": "24ee40df9010844e61d8b5e6fb74f17c8baffcb1",
+          "authority_key_identifier": "24ee40df9010844e61d8b5e6fb74f17c8baffcb1"
+        },
+        "tlv": {
+          "source": "f/1/r",
+          "serial": "01",
+          "signature_algorithm": "ecdsa-with-SHA256",
+          "issuer": [
+            [
+              "matter-rcac-id",
+              "0000000000000001"
+            ]
+          ],
+          "not_before": "2021-01-01T00:00:00Z",
+          "not_before_matter_epoch_s": 662774400,
+          "not_after": "2030-12-30T00:00:00Z",
+          "not_after_matter_epoch_s": 978134400,
+          "subject": [
+            [
+              "matter-rcac-id",
+              "0000000000000001"
+            ]
+          ],
+          "public_key": "048521edaea19bca520c6c276461ea4bc32361d71497b53371ac5957b2bcad30a8fe3ec6ca139d07acc4dffe6d1dffc33d36add9c75d0ef6e162197d15ecb78b82",
+          "basic_constraints": {
+            "is_ca": true,
+            "path_len": null
+          },
+          "key_usage": [
+            "keyCertSign",
+            "cRLSign"
+          ],
+          "extended_key_usage": [],
+          "subject_key_identifier": "24ee40df9010844e61d8b5e6fb74f17c8baffcb1",
+          "authority_key_identifier": "24ee40df9010844e61d8b5e6fb74f17c8baffcb1"
+        }
+      },
+      "icac": {
+        "der": {
+          "source": "ExampleCAIntermediateCert1",
+          "serial": "01",
+          "signature_algorithm": "ecdsa-with-SHA256",
+          "issuer": [
+            [
+              "matter-rcac-id",
+              "0000000000000001"
+            ]
+          ],
+          "not_before": "2021-01-01T00:00:00Z",
+          "not_before_matter_epoch_s": 662774400,
+          "not_after": "2030-12-30T00:00:00Z",
+          "not_after_matter_epoch_s": 978134400,
+          "subject": [
+            [
+              "matter-icac-id",
+              "0000000000000002"
+            ]
+          ],
+          "public_key": "04815b2eba220d67ba654592b81ece72d611fc7e2fb0569e1a987965835c992ac6da9a563c42fd935e982ebb703ad94744ee4f7d657366ea25658574c1fc6bb0c9",
+          "basic_constraints": {
+            "is_ca": true,
+            "path_len": null
+          },
+          "key_usage": [
+            "keyCertSign",
+            "cRLSign"
+          ],
+          "extended_key_usage": [],
+          "subject_key_identifier": "e68dd55256609a1afeabb49b11286b5b3e2e673b",
+          "authority_key_identifier": "24ee40df9010844e61d8b5e6fb74f17c8baffcb1"
+        },
+        "tlv": {
+          "source": "f/1/i",
+          "serial": "01",
+          "signature_algorithm": "ecdsa-with-SHA256",
+          "issuer": [
+            [
+              "matter-rcac-id",
+              "0000000000000001"
+            ]
+          ],
+          "not_before": "2021-01-01T00:00:00Z",
+          "not_before_matter_epoch_s": 662774400,
+          "not_after": "2030-12-30T00:00:00Z",
+          "not_after_matter_epoch_s": 978134400,
+          "subject": [
+            [
+              "matter-icac-id",
+              "0000000000000002"
+            ]
+          ],
+          "public_key": "04815b2eba220d67ba654592b81ece72d611fc7e2fb0569e1a987965835c992ac6da9a563c42fd935e982ebb703ad94744ee4f7d657366ea25658574c1fc6bb0c9",
+          "basic_constraints": {
+            "is_ca": true,
+            "path_len": null
+          },
+          "key_usage": [
+            "keyCertSign",
+            "cRLSign"
+          ],
+          "extended_key_usage": [],
+          "subject_key_identifier": "e68dd55256609a1afeabb49b11286b5b3e2e673b",
+          "authority_key_identifier": "24ee40df9010844e61d8b5e6fb74f17c8baffcb1"
+        }
+      },
+      "noc": {
+        "der": {
+          "source": "convert_chip_cert_to_x509_cert(f/1/n)",
+          "serial": "01",
+          "signature_algorithm": "ecdsa-with-SHA256",
+          "issuer": [
+            [
+              "matter-icac-id",
+              "0000000000000002"
+            ]
+          ],
+          "not_before": "2021-01-01T00:00:00Z",
+          "not_before_matter_epoch_s": 662774400,
+          "not_after": "2030-12-30T00:00:00Z",
+          "not_after_matter_epoch_s": 978134400,
+          "subject": [
+            [
+              "matter-fabric-id",
+              "0000000000000002"
+            ],
+            [
+              "matter-node-id",
+              "000000000001B669"
+            ]
+          ],
+          "public_key": "04ad2d1ee3b9d96fabe13deab3b4a9bcb620853e6a32c17f40d2513b5b83f47da2831f2ccb1ae281385cb8f70ac5aa7e969eb921da5103795d8680686eea87f91a",
+          "basic_constraints": {
+            "is_ca": false,
+            "path_len": null
+          },
+          "key_usage": [
+            "digitalSignature"
+          ],
+          "extended_key_usage": [
+            "clientAuth",
+            "serverAuth"
+          ],
+          "subject_key_identifier": "1d0a84bac37b385d43eb7f6c0bc1ed16bd1d1b4a",
+          "authority_key_identifier": "e68dd55256609a1afeabb49b11286b5b3e2e673b"
+        },
+        "tlv": {
+          "source": "f/1/n",
+          "serial": "01",
+          "signature_algorithm": "ecdsa-with-SHA256",
+          "issuer": [
+            [
+              "matter-icac-id",
+              "0000000000000002"
+            ]
+          ],
+          "not_before": "2021-01-01T00:00:00Z",
+          "not_before_matter_epoch_s": 662774400,
+          "not_after": "2030-12-30T00:00:00Z",
+          "not_after_matter_epoch_s": 978134400,
+          "subject": [
+            [
+              "matter-fabric-id",
+              "0000000000000002"
+            ],
+            [
+              "matter-node-id",
+              "000000000001B669"
+            ]
+          ],
+          "public_key": "04ad2d1ee3b9d96fabe13deab3b4a9bcb620853e6a32c17f40d2513b5b83f47da2831f2ccb1ae281385cb8f70ac5aa7e969eb921da5103795d8680686eea87f91a",
+          "basic_constraints": {
+            "is_ca": false,
+            "path_len": null
+          },
+          "key_usage": [
+            "digitalSignature"
+          ],
+          "extended_key_usage": [
+            "clientAuth",
+            "serverAuth"
+          ],
+          "subject_key_identifier": "1d0a84bac37b385d43eb7f6c0bc1ed16bd1d1b4a",
+          "authority_key_identifier": "e68dd55256609a1afeabb49b11286b5b3e2e673b"
+        }
+      },
+      "ipk": {
+        "epoch_key": "74656d706f726172792069706b203031",
+        "operational_key": "7ca7a7bf04d62894a8199b3f038a5a58"
+      }
+    }
+  },
+  "storage-multi-fabric": {
+    "1": {
+      "vendor_id": 65521,
+      "fabric_id": 1,
+      "rcac": {
+        "der": {
+          "source": "ExampleCARootCert1",
+          "serial": "01",
+          "signature_algorithm": "ecdsa-with-SHA256",
+          "issuer": [
+            [
+              "matter-rcac-id",
+              "0000000000000001"
+            ]
+          ],
+          "not_before": "2021-01-01T00:00:00Z",
+          "not_before_matter_epoch_s": 662774400,
+          "not_after": "2030-12-30T00:00:00Z",
+          "not_after_matter_epoch_s": 978134400,
+          "subject": [
+            [
+              "matter-rcac-id",
+              "0000000000000001"
+            ]
+          ],
+          "public_key": "04ce07f0548e022c036d7a3fd9c7eecaf68c3ed5f46c29b78d33495fdfcd63d344c1209f32e84a0470b3f3ed413e11cb4d95b98b6bfdfafd946ab92a0529363589",
+          "basic_constraints": {
+            "is_ca": true,
+            "path_len": null
+          },
+          "key_usage": [
+            "keyCertSign",
+            "cRLSign"
+          ],
+          "extended_key_usage": [],
+          "subject_key_identifier": "a63b02865f4f9b598328501aa10d24099aa6a186",
+          "authority_key_identifier": "a63b02865f4f9b598328501aa10d24099aa6a186"
+        },
+        "tlv": {
+          "source": "f/1/r",
+          "serial": "01",
+          "signature_algorithm": "ecdsa-with-SHA256",
+          "issuer": [
+            [
+              "matter-rcac-id",
+              "0000000000000001"
+            ]
+          ],
+          "not_before": "2021-01-01T00:00:00Z",
+          "not_before_matter_epoch_s": 662774400,
+          "not_after": "2030-12-30T00:00:00Z",
+          "not_after_matter_epoch_s": 978134400,
+          "subject": [
+            [
+              "matter-rcac-id",
+              "0000000000000001"
+            ]
+          ],
+          "public_key": "04ce07f0548e022c036d7a3fd9c7eecaf68c3ed5f46c29b78d33495fdfcd63d344c1209f32e84a0470b3f3ed413e11cb4d95b98b6bfdfafd946ab92a0529363589",
+          "basic_constraints": {
+            "is_ca": true,
+            "path_len": null
+          },
+          "key_usage": [
+            "keyCertSign",
+            "cRLSign"
+          ],
+          "extended_key_usage": [],
+          "subject_key_identifier": "a63b02865f4f9b598328501aa10d24099aa6a186",
+          "authority_key_identifier": "a63b02865f4f9b598328501aa10d24099aa6a186"
+        }
+      },
+      "icac": {
+        "der": {
+          "source": "ExampleCAIntermediateCert1",
+          "serial": "01",
+          "signature_algorithm": "ecdsa-with-SHA256",
+          "issuer": [
+            [
+              "matter-rcac-id",
+              "0000000000000001"
+            ]
+          ],
+          "not_before": "2021-01-01T00:00:00Z",
+          "not_before_matter_epoch_s": 662774400,
+          "not_after": "2030-12-30T00:00:00Z",
+          "not_after_matter_epoch_s": 978134400,
+          "subject": [
+            [
+              "matter-icac-id",
+              "0000000000000002"
+            ]
+          ],
+          "public_key": "0470623b5ba129139c690e066aef7f83a10092f7e05647e536320c5ce4c140849edde1cb2cbda64d118ed00e88ff66aeeb69a32e22329d78a17430f6d951f6d19b",
+          "basic_constraints": {
+            "is_ca": true,
+            "path_len": null
+          },
+          "key_usage": [
+            "keyCertSign",
+            "cRLSign"
+          ],
+          "extended_key_usage": [],
+          "subject_key_identifier": "a5f26afbff8d3610be659186146fdda8203d9149",
+          "authority_key_identifier": "a63b02865f4f9b598328501aa10d24099aa6a186"
+        },
+        "tlv": {
+          "source": "f/1/i",
+          "serial": "01",
+          "signature_algorithm": "ecdsa-with-SHA256",
+          "issuer": [
+            [
+              "matter-rcac-id",
+              "0000000000000001"
+            ]
+          ],
+          "not_before": "2021-01-01T00:00:00Z",
+          "not_before_matter_epoch_s": 662774400,
+          "not_after": "2030-12-30T00:00:00Z",
+          "not_after_matter_epoch_s": 978134400,
+          "subject": [
+            [
+              "matter-icac-id",
+              "0000000000000002"
+            ]
+          ],
+          "public_key": "0470623b5ba129139c690e066aef7f83a10092f7e05647e536320c5ce4c140849edde1cb2cbda64d118ed00e88ff66aeeb69a32e22329d78a17430f6d951f6d19b",
+          "basic_constraints": {
+            "is_ca": true,
+            "path_len": null
+          },
+          "key_usage": [
+            "keyCertSign",
+            "cRLSign"
+          ],
+          "extended_key_usage": [],
+          "subject_key_identifier": "a5f26afbff8d3610be659186146fdda8203d9149",
+          "authority_key_identifier": "a63b02865f4f9b598328501aa10d24099aa6a186"
+        }
+      },
+      "noc": {
+        "der": {
+          "source": "convert_chip_cert_to_x509_cert(f/1/n)",
+          "serial": "01",
+          "signature_algorithm": "ecdsa-with-SHA256",
+          "issuer": [
+            [
+              "matter-icac-id",
+              "0000000000000002"
+            ]
+          ],
+          "not_before": "2021-01-01T00:00:00Z",
+          "not_before_matter_epoch_s": 662774400,
+          "not_after": "2030-12-30T00:00:00Z",
+          "not_after_matter_epoch_s": 978134400,
+          "subject": [
+            [
+              "matter-fabric-id",
+              "0000000000000001"
+            ],
+            [
+              "matter-node-id",
+              "000000000001B669"
+            ]
+          ],
+          "public_key": "045ec9f7f39224600bc842067a36e571cecfb7661be2d44125ffc09a480d466905606167d183bc75847b6eabd3e9636187a27a773337889e498161794f9e27fa68",
+          "basic_constraints": {
+            "is_ca": false,
+            "path_len": null
+          },
+          "key_usage": [
+            "digitalSignature"
+          ],
+          "extended_key_usage": [
+            "clientAuth",
+            "serverAuth"
+          ],
+          "subject_key_identifier": "e88d6360b2e232e26b333400b5c5c641cadc58c9",
+          "authority_key_identifier": "a5f26afbff8d3610be659186146fdda8203d9149"
+        },
+        "tlv": {
+          "source": "f/1/n",
+          "serial": "01",
+          "signature_algorithm": "ecdsa-with-SHA256",
+          "issuer": [
+            [
+              "matter-icac-id",
+              "0000000000000002"
+            ]
+          ],
+          "not_before": "2021-01-01T00:00:00Z",
+          "not_before_matter_epoch_s": 662774400,
+          "not_after": "2030-12-30T00:00:00Z",
+          "not_after_matter_epoch_s": 978134400,
+          "subject": [
+            [
+              "matter-fabric-id",
+              "0000000000000001"
+            ],
+            [
+              "matter-node-id",
+              "000000000001B669"
+            ]
+          ],
+          "public_key": "045ec9f7f39224600bc842067a36e571cecfb7661be2d44125ffc09a480d466905606167d183bc75847b6eabd3e9636187a27a773337889e498161794f9e27fa68",
+          "basic_constraints": {
+            "is_ca": false,
+            "path_len": null
+          },
+          "key_usage": [
+            "digitalSignature"
+          ],
+          "extended_key_usage": [
+            "clientAuth",
+            "serverAuth"
+          ],
+          "subject_key_identifier": "e88d6360b2e232e26b333400b5c5c641cadc58c9",
+          "authority_key_identifier": "a5f26afbff8d3610be659186146fdda8203d9149"
+        }
+      },
+      "ipk": {
+        "epoch_key": "74656d706f726172792069706b203031",
+        "operational_key": "8a4bacee9fbe342c887820589e9556fd"
+      }
+    },
+    "2": {
+      "vendor_id": 4939,
+      "fabric_id": 2,
+      "rcac": {
+        "der": {
+          "source": "ExampleCARootCert1",
+          "serial": "01",
+          "signature_algorithm": "ecdsa-with-SHA256",
+          "issuer": [
+            [
+              "matter-rcac-id",
+              "0000000000000001"
+            ]
+          ],
+          "not_before": "2021-01-01T00:00:00Z",
+          "not_before_matter_epoch_s": 662774400,
+          "not_after": "2030-12-30T00:00:00Z",
+          "not_after_matter_epoch_s": 978134400,
+          "subject": [
+            [
+              "matter-rcac-id",
+              "0000000000000001"
+            ]
+          ],
+          "public_key": "04ce07f0548e022c036d7a3fd9c7eecaf68c3ed5f46c29b78d33495fdfcd63d344c1209f32e84a0470b3f3ed413e11cb4d95b98b6bfdfafd946ab92a0529363589",
+          "basic_constraints": {
+            "is_ca": true,
+            "path_len": null
+          },
+          "key_usage": [
+            "keyCertSign",
+            "cRLSign"
+          ],
+          "extended_key_usage": [],
+          "subject_key_identifier": "a63b02865f4f9b598328501aa10d24099aa6a186",
+          "authority_key_identifier": "a63b02865f4f9b598328501aa10d24099aa6a186"
+        },
+        "tlv": {
+          "source": "f/2/r",
+          "serial": "01",
+          "signature_algorithm": "ecdsa-with-SHA256",
+          "issuer": [
+            [
+              "matter-rcac-id",
+              "0000000000000001"
+            ]
+          ],
+          "not_before": "2021-01-01T00:00:00Z",
+          "not_before_matter_epoch_s": 662774400,
+          "not_after": "2030-12-30T00:00:00Z",
+          "not_after_matter_epoch_s": 978134400,
+          "subject": [
+            [
+              "matter-rcac-id",
+              "0000000000000001"
+            ]
+          ],
+          "public_key": "04ce07f0548e022c036d7a3fd9c7eecaf68c3ed5f46c29b78d33495fdfcd63d344c1209f32e84a0470b3f3ed413e11cb4d95b98b6bfdfafd946ab92a0529363589",
+          "basic_constraints": {
+            "is_ca": true,
+            "path_len": null
+          },
+          "key_usage": [
+            "keyCertSign",
+            "cRLSign"
+          ],
+          "extended_key_usage": [],
+          "subject_key_identifier": "a63b02865f4f9b598328501aa10d24099aa6a186",
+          "authority_key_identifier": "a63b02865f4f9b598328501aa10d24099aa6a186"
+        }
+      },
+      "icac": {
+        "der": {
+          "source": "ExampleCAIntermediateCert1",
+          "serial": "01",
+          "signature_algorithm": "ecdsa-with-SHA256",
+          "issuer": [
+            [
+              "matter-rcac-id",
+              "0000000000000001"
+            ]
+          ],
+          "not_before": "2021-01-01T00:00:00Z",
+          "not_before_matter_epoch_s": 662774400,
+          "not_after": "2030-12-30T00:00:00Z",
+          "not_after_matter_epoch_s": 978134400,
+          "subject": [
+            [
+              "matter-icac-id",
+              "0000000000000002"
+            ]
+          ],
+          "public_key": "0470623b5ba129139c690e066aef7f83a10092f7e05647e536320c5ce4c140849edde1cb2cbda64d118ed00e88ff66aeeb69a32e22329d78a17430f6d951f6d19b",
+          "basic_constraints": {
+            "is_ca": true,
+            "path_len": null
+          },
+          "key_usage": [
+            "keyCertSign",
+            "cRLSign"
+          ],
+          "extended_key_usage": [],
+          "subject_key_identifier": "a5f26afbff8d3610be659186146fdda8203d9149",
+          "authority_key_identifier": "a63b02865f4f9b598328501aa10d24099aa6a186"
+        },
+        "tlv": {
+          "source": "f/2/i",
+          "serial": "01",
+          "signature_algorithm": "ecdsa-with-SHA256",
+          "issuer": [
+            [
+              "matter-rcac-id",
+              "0000000000000001"
+            ]
+          ],
+          "not_before": "2021-01-01T00:00:00Z",
+          "not_before_matter_epoch_s": 662774400,
+          "not_after": "2030-12-30T00:00:00Z",
+          "not_after_matter_epoch_s": 978134400,
+          "subject": [
+            [
+              "matter-icac-id",
+              "0000000000000002"
+            ]
+          ],
+          "public_key": "0470623b5ba129139c690e066aef7f83a10092f7e05647e536320c5ce4c140849edde1cb2cbda64d118ed00e88ff66aeeb69a32e22329d78a17430f6d951f6d19b",
+          "basic_constraints": {
+            "is_ca": true,
+            "path_len": null
+          },
+          "key_usage": [
+            "keyCertSign",
+            "cRLSign"
+          ],
+          "extended_key_usage": [],
+          "subject_key_identifier": "a5f26afbff8d3610be659186146fdda8203d9149",
+          "authority_key_identifier": "a63b02865f4f9b598328501aa10d24099aa6a186"
+        }
+      },
+      "noc": {
+        "der": {
+          "source": "convert_chip_cert_to_x509_cert(f/2/n)",
+          "serial": "01",
+          "signature_algorithm": "ecdsa-with-SHA256",
+          "issuer": [
+            [
+              "matter-icac-id",
+              "0000000000000002"
+            ]
+          ],
+          "not_before": "2021-01-01T00:00:00Z",
+          "not_before_matter_epoch_s": 662774400,
+          "not_after": "2030-12-30T00:00:00Z",
+          "not_after_matter_epoch_s": 978134400,
+          "subject": [
+            [
+              "matter-fabric-id",
+              "0000000000000002"
+            ],
+            [
+              "matter-node-id",
+              "000000000001B669"
+            ]
+          ],
+          "public_key": "0474649736ba0e35da8f1a08b92f1ad942be4a0a8c16e52e50fcb0372a586bfcc665aa3cd7ae8cfdc6e458e63fb266b4fa40ceafef800123745b86c0b7e6953fe1",
+          "basic_constraints": {
+            "is_ca": false,
+            "path_len": null
+          },
+          "key_usage": [
+            "digitalSignature"
+          ],
+          "extended_key_usage": [
+            "clientAuth",
+            "serverAuth"
+          ],
+          "subject_key_identifier": "c62055168fc19093bca416b2ba77bf06fd052e12",
+          "authority_key_identifier": "a5f26afbff8d3610be659186146fdda8203d9149"
+        },
+        "tlv": {
+          "source": "f/2/n",
+          "serial": "01",
+          "signature_algorithm": "ecdsa-with-SHA256",
+          "issuer": [
+            [
+              "matter-icac-id",
+              "0000000000000002"
+            ]
+          ],
+          "not_before": "2021-01-01T00:00:00Z",
+          "not_before_matter_epoch_s": 662774400,
+          "not_after": "2030-12-30T00:00:00Z",
+          "not_after_matter_epoch_s": 978134400,
+          "subject": [
+            [
+              "matter-fabric-id",
+              "0000000000000002"
+            ],
+            [
+              "matter-node-id",
+              "000000000001B669"
+            ]
+          ],
+          "public_key": "0474649736ba0e35da8f1a08b92f1ad942be4a0a8c16e52e50fcb0372a586bfcc665aa3cd7ae8cfdc6e458e63fb266b4fa40ceafef800123745b86c0b7e6953fe1",
+          "basic_constraints": {
+            "is_ca": false,
+            "path_len": null
+          },
+          "key_usage": [
+            "digitalSignature"
+          ],
+          "extended_key_usage": [
+            "clientAuth",
+            "serverAuth"
+          ],
+          "subject_key_identifier": "c62055168fc19093bca416b2ba77bf06fd052e12",
+          "authority_key_identifier": "a5f26afbff8d3610be659186146fdda8203d9149"
+        }
+      },
+      "ipk": {
+        "epoch_key": "74656d706f726172792069706b203031",
+        "operational_key": "9e1038ab6f88fee9ae58a4732b1ae993"
+      }
+    }
+  }
+}

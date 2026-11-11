@@ -1,0 +1,39 @@
+{
+  "storage-ha": [
+    {
+      "vendor_id": 4939,
+      "fabric_id": 2,
+      "chip_fabric_index": 1,
+      "node_file": "6372073242223801810.json",
+      "server_info": {
+        "fabric_id": 2,
+        "compressed_fabric_id": 6372073242223801810,
+        "controller_node_id": 112233
+      }
+    }
+  ],
+  "storage-multi-fabric": [
+    {
+      "vendor_id": 65521,
+      "fabric_id": 1,
+      "chip_fabric_index": 1,
+      "node_file": null,
+      "server_info": {
+        "fabric_id": 1,
+        "compressed_fabric_id": 4548043854235093588,
+        "controller_node_id": 112233
+      }
+    },
+    {
+      "vendor_id": 4939,
+      "fabric_id": 2,
+      "chip_fabric_index": 2,
+      "node_file": "16557282128988409140.json",
+      "server_info": {
+        "fabric_id": 2,
+        "compressed_fabric_id": 16557282128988409140,
+        "controller_node_id": 112233
+      }
+    }
+  ]
+}

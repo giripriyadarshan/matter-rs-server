@@ -46,6 +46,7 @@ use matter_rs_server::server::DEFAULT_SEAL_KEY_FILE;
 use matter_rs_server::{CliOptions, MatterServer, MatterServerBuilder, MatterTracingLayer};
 use rs_matter_controller::domain::{Discriminator, Passcode};
 use rs_matter_controller::onboarding::OnboardingPayload;
+use rs_matter_controller::rs_matter::cert::{DecodedMatterCert, MatterCertSubject};
 use rs_matter_controller::virtual_net::{VirtualCommissionableDevice, VirtualFabricNetwork};
 use rs_matter_ws_client::{ApiCommand, MatterWsClient};
 use serde_json::json;
@@ -658,4 +659,176 @@ fn assert_under_target(path: &Path) {
         path.display(),
         target_dir.display()
     );
+}
+
+// ============================================================================
+// The python-matter-server 8.1.2 fixture set (ticket 32)
+// ============================================================================
+
+/// The python-matter-server 8.1.2 set, `fixtures/compat/python-matter-server-8.1.2/` (ticket 32):
+/// Legacy Data Stores that python-matter-server 8.1.2 and the CHIP SDK it pins wrote, with their
+/// expectations. Tests only read it.
+pub fn python_matter_server_set_dir() -> PathBuf {
+    workspace_root()
+        .join("fixtures")
+        .join("compat")
+        .join("python-matter-server-8.1.2")
+}
+
+/// `expected/<file_name>` of the python-matter-server set, parsed as JSON. [`read_expected`] reads
+/// those of the golden storage set.
+pub fn read_python_matter_server_expected(file_name: &str) -> serde_json::Value {
+    let path = python_matter_server_set_dir()
+        .join("expected")
+        .join(file_name);
+    let bytes = fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()))
+}
+
+/// Copy the python-matter-server set's `storage` directory (`storage-ha` or `storage-multi-fabric`)
+/// into `<scratch>/storage` and return that path. `scratch` must lie under `target/`.
+pub fn prepare_python_matter_server_storage(scratch: &Path, storage: &str) -> PathBuf {
+    let storage_dir = scratch.join("storage");
+    copy_dir_recursive(&python_matter_server_set_dir().join(storage), &storage_dir);
+    storage_dir
+}
+
+/// Commission a new virtual device on the Fabric of `running` and return the RCAC and ICAC that
+/// it received, and the compressed Fabric ID that it joined.
+pub async fn commission_new_device(
+    running: &LocalMatterServer,
+) -> (DecodedMatterCert, DecodedMatterCert, u64) {
+    let qr_code = add_commissionable_device(
+        &running.vnet,
+        "PMS-8-1-2-NEW-NODE",
+        3841,
+        0x8010,
+        "192.168.41.10:5540",
+    );
+    let commissioned = running
+        .client
+        .send_command(
+            ApiCommand::CommissionWithCode,
+            Some(json!({"code": qr_code, "network_only": true})),
+        )
+        .await
+        .expect("commission_with_code");
+    let node_id = commissioned["node_id"].as_u64().expect("new node_id");
+    let fabric = running
+        .vnet
+        .find_operational_device(node_id)
+        .expect("commissioned virtual device")
+        .state_snapshot()
+        .committed_fabric
+        .expect("committed Fabric on the device");
+    let rcac = DecodedMatterCert::decode_tlv(&fabric.rcac_tlv).expect("RCAC TLV");
+    let icac = DecodedMatterCert::decode_tlv(
+        fabric
+            .icac_tlv
+            .as_deref()
+            .expect("ICAC delivered to the device"),
+    )
+    .expect("ICAC TLV");
+    (rcac, icac, fabric.compressed_fabric_id)
+}
+
+/// A Matter distinguished name as sorted `[attribute, hex digits]` pairs, the form of the
+/// python-matter-server set's `expected/fabric-certificates.json`.
+pub fn sorted_dn(pairs: Vec<(&str, String)>) -> serde_json::Value {
+    let mut dn: Vec<(String, String)> = pairs
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value))
+        .collect();
+    dn.sort();
+    json!(dn)
+}
+
+/// A distinguished name of `expected/fabric-certificates.json`, sorted as [`sorted_dn`] sorts.
+pub fn sorted_expected_dn(dn: &serde_json::Value) -> serde_json::Value {
+    let mut pairs: Vec<(String, String)> = dn
+        .as_array()
+        .expect("DN array")
+        .iter()
+        .map(|pair| {
+            (
+                pair[0].as_str().expect("attribute").to_string(),
+                pair[1].as_str().expect("value").to_string(),
+            )
+        })
+        .collect();
+    pairs.sort();
+    json!(pairs)
+}
+
+/// The fields of a decoded certificate that `expected/fabric-certificates.json` also holds, named
+/// as there. An ID reads as 16 uppercase hex digits and a CASE Authenticated Tag as 8, as the CHIP
+/// SDK writes them in X.509 (`src/credentials/CHIPCert.h:49-50` at `v1.4.2.0`).
+pub fn certificate_fields(
+    certificate: &DecodedMatterCert,
+) -> BTreeMap<&'static str, serde_json::Value> {
+    let id = |value: u64| format!("{value:016X}");
+    let subject = match &certificate.subject {
+        MatterCertSubject::Rcac { rcac_id, fabric_id } => {
+            let mut dn = vec![("matter-rcac-id", id(*rcac_id))];
+            dn.extend(fabric_id.map(|fabric| ("matter-fabric-id", id(fabric))));
+            dn
+        }
+        MatterCertSubject::Icac { icac_id, fabric_id } => {
+            let mut dn = vec![("matter-icac-id", id(*icac_id))];
+            dn.extend(fabric_id.map(|fabric| ("matter-fabric-id", id(fabric))));
+            dn
+        }
+        MatterCertSubject::Noc {
+            node_id,
+            fabric_id,
+            cat_ids,
+        } => {
+            let mut dn = vec![
+                ("matter-node-id", id(*node_id)),
+                ("matter-fabric-id", id(*fabric_id)),
+            ];
+            dn.extend(
+                cat_ids
+                    .iter()
+                    .map(|cat| ("matter-noc-cat", format!("{cat:08X}"))),
+            );
+            dn
+        }
+    };
+    let mut issuer = Vec::new();
+    issuer.extend(
+        certificate
+            .issuer_rcac_id
+            .map(|rcac| ("matter-rcac-id", id(rcac))),
+    );
+    issuer.extend(
+        certificate
+            .issuer_icac_id
+            .map(|icac| ("matter-icac-id", id(icac))),
+    );
+    BTreeMap::from([
+        ("public_key", json!(hex::encode(certificate.pubkey))),
+        ("subject", sorted_dn(subject)),
+        ("issuer", sorted_dn(issuer)),
+        ("serial", json!(hex::encode(&certificate.serial_num))),
+        ("not_before_matter_epoch_s", json!(certificate.not_before)),
+        ("not_after_matter_epoch_s", json!(certificate.not_after)),
+        (
+            "subject_key_identifier",
+            json!(hex::encode(certificate.subject_key_id)),
+        ),
+        (
+            "authority_key_identifier",
+            json!(hex::encode(certificate.authority_key_id)),
+        ),
+    ])
+}
+
+/// The expected value of `field` in one form of one certificate of
+/// `expected/fabric-certificates.json`, with a distinguished name sorted as [`sorted_dn`] sorts.
+pub fn expected_certificate_field(expected: &serde_json::Value, field: &str) -> serde_json::Value {
+    match field {
+        "subject" | "issuer" => sorted_expected_dn(&expected[field]),
+        _ => expected[field].clone(),
+    }
 }
