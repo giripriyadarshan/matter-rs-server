@@ -69,6 +69,9 @@ Guarded architectural invariants from `.scratch/matter-rs-server/spec.md` and `d
 - **Floats in Upstream `TlvValue` (`ADR-0002`)**:
   - Only `crates/rs-matter-ws-controller/src/codec/float.rs` converts a float to or from `TlvValue`, which has no float variant: the registry's typed `Float32` and `Float64` bit patterns, and the schema-less float marker for every float without a schema.
   - No other production source calls `.to_bits()`, `f32::from_bits`, or `f64::from_bits`; the Section 5 guardrail `float_bit_patterns_only_in_codec_float_module` enforces it.
+- **JSON Without a Schema in Upstream `TlvValue` (`ADR-0002`, `ADR-0003`)**:
+  - Only `encode_json_schema_less` in `crates/rs-matter-ws-controller/src/codec.rs` converts JSON that no schema describes into `TlvValue`. First-start migration calls it with `SchemaLessMode::Migration`, and the live path calls it through `encode_json_unmodeled`, its `SchemaLessMode::Strict` mode, which rejects with `CodecError::OutOfRange`, `CodecError::InvalidByteEncoding`, or `CodecError::InvalidStructKey`. The mode decides only what happens to a value that `TlvValue` cannot carry as sent; no other module keeps a rule of its own for such JSON.
+  - No guardrail enforces it, because no token marks such a conversion without also matching registry callers and typed conversions ([ticket 40](.scratch/matter-rs-server/issues/40-unify-schema-less-json-to-tlv-conversions.md)); `crates/matter-rs-server/tests/schema_less_conversion_e2e.rs` pins the rules.
 - **Validated Constructors (`try_new` / `validate`) and `#[serde(try_from = "Raw...")]` + `#[serde(deny_unknown_fields)]` Boundary Structs**:
   - **`AttributePath` (`ADR-0002`)**:
     - Keeps its parsed endpoint, cluster, and attribute segment coordinates private and validates via `AttributePath::try_new`, `AttributePath::parse`, `AttributePath::validate`, and `#[serde(try_from = "RawAttributePath", into = "String")]`.

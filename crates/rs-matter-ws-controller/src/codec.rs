@@ -23,7 +23,7 @@ use crate::custom_clusters::{
 mod float;
 
 use float::FloatWidth;
-pub(crate) use float::{json_number_to_tlv_value, tlv_float_element_to_tlv_value};
+pub(crate) use float::tlv_float_element_to_tlv_value;
 
 /// Seconds between the Unix epoch (`1970-01-01T00:00:00Z`) and the Matter epoch
 /// (`2000-01-01T00:00:00Z`): add it to a served `epoch-s` value to get Unix time. The
@@ -229,6 +229,13 @@ pub enum CodecError {
     #[error("invalid byte string encoding: {0}")]
     InvalidByteEncoding(String),
 
+    /// Object key of a value without a schema that is not the decimal text of a context tag
+    /// (`"0"` to `"255"`, without sign or leading zero), so no struct member can carry it.
+    #[error(
+        "struct key `{key}` is not a context tag: a value without a schema takes only the decimal text of a tag, from `0` to `255`"
+    )]
+    InvalidStructKey { key: String },
+
     /// Missing required struct or command payload field.
     #[error("missing required field `{field}` (tag {tag})")]
     MissingRequiredField { field: String, tag: u8 },
@@ -263,6 +270,7 @@ impl CodecError {
             | Self::TypeMismatch { .. }
             | Self::OutOfRange { .. }
             | Self::InvalidByteEncoding(_)
+            | Self::InvalidStructKey { .. }
             | Self::MissingRequiredField { .. }
             | Self::InvalidSnapshot(_) => ServerErrorCode::InvalidArguments,
             Self::TlvEncode(_) | Self::TlvDecode(_) => ServerErrorCode::SDKStackError,
@@ -1786,77 +1794,123 @@ fn encode_json_struct_fields(
     Ok(TlvValue::Struct(out_fields))
 }
 
-/// Unmodeled fallback encoder: converts JSON values into `TlvValue` when no cluster/attribute
-/// schema is registered. A number that is neither `u64` nor `i64` becomes the schema-less float
-/// marker.
-pub fn encode_json_unmodeled(value: &serde_json::Value) -> Result<TlvValue, CodecError> {
+/// What the schema-less conversion ([`encode_json_schema_less`]) does with a JSON value that
+/// upstream `TlvValue` cannot carry as sent: a number without a finite `f64` value, a `hex:` or
+/// `HEX:` string whose rest is not an even number of hex digits, or an object key that is not the
+/// decimal text of a context tag. The mode decides nothing else (ADR-0003, ticket 40).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SchemaLessMode {
+    /// Live writes and invokes (`write_attribute`, `device_command`, and
+    /// `batched_device_commands`): reject such a value with [`CodecError::OutOfRange`],
+    /// [`CodecError::InvalidByteEncoding`], or [`CodecError::InvalidStructKey`], so the client
+    /// gets `InvalidArguments` and nothing is sent.
+    Strict,
+    /// First-start migration of the Legacy Data Store, which never rejects a value: keep such a
+    /// number or string as UTF-8 text, and skip such a key. Never returns an error.
+    Migration,
+}
+
+/// Convert JSON that no schema describes into upstream `TlvValue`. This is the only such
+/// conversion: the registry uses it for attributes and command payloads that it does not model,
+/// and first-start migration for attributes that the registry does not model or rejects. Every
+/// rule but the three that `mode` decides is shared:
+///
+/// - `null` and booleans stay as they are;
+/// - a number becomes `Unsigned`, `Signed`, or the schema-less float marker (`codec::float`);
+/// - a BigInt marker string (U+E000, a marker, `:`, then the integer) becomes `Unsigned`, else
+///   `Signed`; a marker whose digits fit neither stays a string;
+/// - a string that starts with `hex:` or `HEX:` becomes the bytes that the rest spells in hex;
+/// - any other string stays UTF-8;
+/// - an array becomes a list of anonymous members;
+/// - an object becomes a struct of the members whose keys are the decimal text of a context tag,
+///   `"0"` to `"255"` without sign or leading zero, in ascending tag order, so no two members
+///   share a tag.
+pub(crate) fn encode_json_schema_less(
+    value: &serde_json::Value,
+    mode: SchemaLessMode,
+) -> Result<TlvValue, CodecError> {
     match value {
         serde_json::Value::Null => Ok(TlvValue::Null),
         serde_json::Value::Bool(b) => Ok(TlvValue::Bool(*b)),
         serde_json::Value::Number(num) => {
-            if let Some(u) = num.as_u64() {
-                return Ok(TlvValue::Unsigned(u));
-            }
-            if let Some(i) = num.as_i64() {
-                return Ok(TlvValue::Signed(i));
-            }
-            let raw = num.to_string();
-            if let Ok(u) = raw.parse::<u64>() {
-                return Ok(TlvValue::Unsigned(u));
-            }
-            if let Ok(i) = raw.parse::<i64>() {
-                return Ok(TlvValue::Signed(i));
-            }
             if let Some(tlv) = float::json_number_to_tlv_value(num) {
                 return Ok(tlv);
             }
-            Err(CodecError::OutOfRange {
-                field: "unmodeled_number".to_string(),
-                details: format!("unsupported numeric literal `{raw}`"),
-            })
+            match mode {
+                SchemaLessMode::Strict => Err(CodecError::OutOfRange {
+                    field: "unmodeled_number".to_string(),
+                    details: format!("unsupported numeric literal `{num}`"),
+                }),
+                SchemaLessMode::Migration => Ok(TlvValue::Utf8(num.to_string())),
+            }
         }
         serde_json::Value::String(s) => {
-            if let Some(rest) = s.strip_prefix('\u{e000}')
-                && let Some((_marker, num_part)) = rest.split_once(':')
-            {
-                if let Ok(u) = num_part.trim().parse::<u64>() {
-                    return Ok(TlvValue::Unsigned(u));
-                }
-                if let Ok(i) = num_part.trim().parse::<i64>() {
-                    return Ok(TlvValue::Signed(i));
-                }
+            if let Some(integer) = bigint_marker_to_tlv_value(s) {
+                return Ok(integer);
             }
-            if let Some(hex_str) = s.strip_prefix("hex:").or_else(|| s.strip_prefix("HEX:")) {
-                let bytes = decode_hex_bytes(hex_str)?;
-                return Ok(TlvValue::Octets(bytes));
+            if let Some(hex_part) = strip_hex_prefix(s) {
+                match (decode_hex_bytes(hex_part), mode) {
+                    (Ok(bytes), _) => return Ok(TlvValue::Octets(bytes)),
+                    (Err(err), SchemaLessMode::Strict) => return Err(err),
+                    (Err(_), SchemaLessMode::Migration) => {}
+                }
             }
             Ok(TlvValue::Utf8(s.clone()))
         }
         serde_json::Value::Array(arr) => {
             let mut items = Vec::with_capacity(arr.len());
             for elem in arr {
-                items.push((None, encode_json_unmodeled(elem)?));
+                items.push((None, encode_json_schema_less(elem, mode)?));
             }
             Ok(TlvValue::List(items))
         }
         serde_json::Value::Object(map) => {
             let mut fields = Vec::with_capacity(map.len());
-            for (idx, (k, v)) in map.iter().enumerate() {
-                let tag = k
-                    .parse::<u8>()
-                    .unwrap_or_else(|_| u8::try_from(idx).unwrap_or(0));
-                fields.push((tag, encode_json_unmodeled(v)?));
+            for (key, member) in map {
+                match (context_tag_of_key(key), mode) {
+                    (Some(tag), _) => fields.push((tag, encode_json_schema_less(member, mode)?)),
+                    (None, SchemaLessMode::Strict) => {
+                        return Err(CodecError::InvalidStructKey { key: key.clone() });
+                    }
+                    (None, SchemaLessMode::Migration) => {}
+                }
             }
-            fields.sort_by_key(|(t, _)| *t);
+            fields.sort_by_key(|(tag, _)| *tag);
             Ok(TlvValue::Struct(fields))
         }
     }
 }
 
+/// The `Strict` mode of the schema-less conversion (`encode_json_schema_less`) for a value that no
+/// cluster or attribute schema of the registry describes: it rejects a number without a finite
+/// `f64` value, a `hex:` or `HEX:` string whose rest is not an even number of hex digits, and an
+/// object key that is not the decimal text of a context tag.
+pub fn encode_json_unmodeled(value: &serde_json::Value) -> Result<TlvValue, CodecError> {
+    encode_json_schema_less(value, SchemaLessMode::Strict)
+}
+
+/// The integer that a BigInt marker string carries (U+E000, a marker, `:`, then the integer): an
+/// `Unsigned` when it fits a `u64`, else a `Signed` when it fits an `i64`.
+fn bigint_marker_to_tlv_value(s: &str) -> Option<TlvValue> {
+    let (_marker, digits) = s.strip_prefix('\u{e000}')?.split_once(':')?;
+    let digits = digits.trim();
+    digits
+        .parse::<u64>()
+        .map(TlvValue::Unsigned)
+        .or_else(|_| digits.parse::<i64>().map(TlvValue::Signed))
+        .ok()
+}
+
+/// The context tag that an object key names: only its decimal text, `"0"` to `"255"` without sign
+/// or leading zero, which `decode_tlv_unmodeled` serves, so no two keys name one tag.
+fn context_tag_of_key(key: &str) -> Option<u8> {
+    key.parse::<u8>().ok().filter(|tag| tag.to_string() == key)
+}
+
 /// Decode an `OctetString` from either a `"hex:<hex>"` string, a base64 string, or a JSON byte array.
 pub fn decode_wire_octet_string(value: &serde_json::Value) -> Result<Vec<u8>, CodecError> {
     if let Some(s) = value.as_str() {
-        if let Some(hex_part) = s.strip_prefix("hex:").or_else(|| s.strip_prefix("HEX:")) {
+        if let Some(hex_part) = strip_hex_prefix(s) {
             return decode_hex_bytes(hex_part);
         }
         if s.is_empty() {
@@ -1912,6 +1966,12 @@ fn decode_hex_bytes(hex_part: &str) -> Result<Vec<u8>, CodecError> {
     }
     hex::decode(trimmed)
         .map_err(|e| CodecError::InvalidByteEncoding(format!("invalid hex `{trimmed}`: {e}")))
+}
+
+/// The rest of a string that starts with `hex:` or `HEX:`, the prefix with which an octet string,
+/// and a string without a schema, may carry bytes as hex digits instead of base64.
+fn strip_hex_prefix(s: &str) -> Option<&str> {
+    s.strip_prefix("hex:").or_else(|| s.strip_prefix("HEX:"))
 }
 
 fn parse_json_bitmap32(value: &serde_json::Value, field_name: &str) -> Result<u32, CodecError> {

@@ -2433,9 +2433,9 @@ fn is_legacy_attribute_error_marker(val: &serde_json::Value) -> bool {
 /// converted by [`ClusterCodecRegistry::encode_attribute_json_to_tlv`], so its base64 octet strings
 /// become bytes. If the registry rejects a list attribute, each element is converted on its own:
 /// through the registry when it accepts the element, schema-less otherwise. Unmodeled attributes
-/// and other rejected values keep the schema-less conversion, which passes strings through as
-/// UTF-8 and carries fractional numbers as the codec's schema-less float marker. `node_id` and
-/// `endpoint_id` only name the value in rejection warnings.
+/// and other rejected values keep the schema-less conversion: `codec::encode_json_schema_less` in
+/// its `Migration` mode, which never rejects a value. `node_id` and `endpoint_id` only name the
+/// value in rejection warnings.
 pub fn convert_tag_based_json_to_owned_tlv(
     registry: &ClusterCodecRegistry,
     node_id: u64,
@@ -2504,7 +2504,8 @@ pub fn convert_tag_based_json_to_owned_tlv(
         }
     }
 
-    let tlv_val = json_value_to_tlv_value(val)?;
+    let tlv_val =
+        crate::codec::encode_json_schema_less(val, crate::codec::SchemaLessMode::Migration).ok()?;
     OwnedTlv::from_tlv_value(&tlv_val).ok()
 }
 
@@ -2531,7 +2532,11 @@ fn convert_list_per_element(
                     error = %err,
                     "Cluster Codec Registry rejected an element of a migrated list attribute; keeping the schema-less conversion for that element"
                 );
-                json_value_to_tlv_value(element)?
+                crate::codec::encode_json_schema_less(
+                    element,
+                    crate::codec::SchemaLessMode::Migration,
+                )
+                .ok()?
             }
         };
         items.push((None, item));
@@ -2560,56 +2565,6 @@ fn encode_list_element_with_registry(
     Err(CodecError::TlvDecode(
         "the registry did not encode a one-element list".to_string(),
     ))
-}
-
-/// Schema-less conversion: a number that is neither `u64` nor `i64` becomes the codec's schema-less
-/// float marker, a BigInt marker string becomes an unsigned integer, `"hex:<hex>"` becomes bytes,
-/// any other string stays UTF-8, and struct keys that are not `u8` tags are skipped.
-fn json_value_to_tlv_value(val: &serde_json::Value) -> Option<TlvValue> {
-    match val {
-        serde_json::Value::Null => Some(TlvValue::Null),
-        serde_json::Value::Bool(b) => Some(TlvValue::Bool(*b)),
-        serde_json::Value::Number(num) => {
-            if let Some(tlv) = crate::codec::json_number_to_tlv_value(num) {
-                return Some(tlv);
-            }
-            let raw_str = num.to_string();
-            if let Ok(u) = raw_str.parse::<u64>() {
-                return Some(TlvValue::Unsigned(u));
-            }
-            Some(TlvValue::Utf8(raw_str))
-        }
-        serde_json::Value::String(s) => {
-            if let Some(rest) = s.strip_prefix('\u{e000}')
-                && let Some((_marker, num_part)) = rest.split_once(':')
-                && let Ok(u) = num_part.trim().parse::<u64>()
-            {
-                return Some(TlvValue::Unsigned(u));
-            }
-            if let Some(hex_str) = s.strip_prefix("hex:")
-                && let Ok(bytes) = hex::decode(hex_str.trim())
-            {
-                return Some(TlvValue::Octets(bytes));
-            }
-            Some(TlvValue::Utf8(s.clone()))
-        }
-        serde_json::Value::Array(arr) => {
-            let mut items = Vec::with_capacity(arr.len());
-            for elem in arr {
-                items.push((None, json_value_to_tlv_value(elem)?));
-            }
-            Some(TlvValue::List(items))
-        }
-        serde_json::Value::Object(map) => {
-            let mut fields = Vec::with_capacity(map.len());
-            for (k, v) in map {
-                if let Ok(tag) = k.parse::<u8>() {
-                    fields.push((tag, json_value_to_tlv_value(v)?));
-                }
-            }
-            Some(TlvValue::Struct(fields))
-        }
-    }
 }
 
 fn parse_iso_timestamp(iso: &str) -> SystemTime {
