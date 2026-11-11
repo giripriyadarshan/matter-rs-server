@@ -24,18 +24,30 @@ On 2026-11-11, as of `matter-rs-server@ac9937e`, this section moved verbatim to 
 
 On 2026-11-11, as of `matter-rs-server@ac9937e`, this section moved verbatim to [Upstream Coordination (2026-11-10, Part 1)](upstream-coordination-2026-11-10-1.md).
 
+## Upstream Moved Under Wave 6 (`matter-rs@438b937` to `matter-rs@0e4803e`)
+
+On 2026-11-11, as of `matter-rs-server@30e6dbe`, this section started on [Upstream Coordination (2026-11-11)](upstream-coordination-2026-11-11.md).
+
 ## Request to Upstream Sessions: Branch Work Outside the Shared Checkout
 
 On 2026-11-11, as of `matter-rs-server@ac9937e`, this section moved verbatim to [Upstream Coordination (2026-11-10, Part 2)](upstream-coordination-2026-11-10-2.md).
+
+On 2026-11-11, as of `matter-rs-server@30e6dbe`, this section continued on [Upstream Coordination (2026-11-11)](upstream-coordination-2026-11-11.md), which records upstream adopting the request at `matter-rs@0e4803e`.
 
 ## Phase 2 Gate Status
 
 On 2026-11-11, as of `matter-rs-server@ac9937e`, this section moved verbatim to [Upstream Coordination (2026-11-10, Part 2)](upstream-coordination-2026-11-10-2.md).
 
+On 2026-11-11, as of `matter-rs-server@30e6dbe`, this section continued on [Upstream Coordination (2026-11-11)](upstream-coordination-2026-11-11.md).
+
 ## Upstream Defects Found Downstream, for an Upstream Session to File
 
 On 2026-11-11, as of `matter-rs-server@ac9937e`, this section moved verbatim, in order, to [Upstream Coordination (2026-11-10, Part 3)](upstream-coordination-2026-11-10-3.md) and [Upstream Coordination (2026-11-10, Part 4)](upstream-coordination-2026-11-10-4.md).
 
+On 2026-11-11, as of `matter-rs-server@30e6dbe`, this section continued on [Upstream Coordination (2026-11-11)](upstream-coordination-2026-11-11.md), which records upstream filing this section's items as `needs-triage` issues at `matter-rs@688865a` and the items that Wave 6 found.
+
 ## Open Items for Schedule 6
 
 On 2026-11-11, as of `matter-rs-server@ac9937e`, this section moved verbatim to [Upstream Coordination (2026-11-10, Part 4)](upstream-coordination-2026-11-10-4.md).
+
+On 2026-11-11, as of `matter-rs-server@30e6dbe`, this section continued on [Upstream Coordination (2026-11-11)](upstream-coordination-2026-11-11.md).

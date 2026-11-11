@@ -30,9 +30,13 @@ On 2026-11-11, as of `matter-rs-server@ac9937e`, this section moved verbatim to 
 
 On 2026-11-11, as of `matter-rs-server@ac9937e`, this section moved verbatim to [Dependency Policy and Upgrades (2026-11-10, Part 1)](dependency-policy-2026-11-10-1.md).
 
+On 2026-11-11, as of `matter-rs-server@30e6dbe`, this section continued on [Dependency Policy and Upgrades (2026-11-11)](dependency-policy-2026-11-11.md), which records the provisional exception for the python-matter-server 8.1.2 set.
+
 ## Two Phases and the Phase 2 Gate (Implementation Decisions 3, 7, and 8)
 
 On 2026-11-11, as of `matter-rs-server@ac9937e`, this section moved verbatim to [Dependency Policy and Upgrades (2026-11-10, Part 2)](dependency-policy-2026-11-10-2.md).
+
+On 2026-11-11, as of `matter-rs-server@30e6dbe`, this section continued on [Dependency Policy and Upgrades (2026-11-11)](dependency-policy-2026-11-11.md).
 
 ## Planned Guardrails and ADR (Implementation Decisions 4 and 9)
 

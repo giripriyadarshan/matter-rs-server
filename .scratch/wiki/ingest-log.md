@@ -12,3 +12,5 @@ On 2026-11-09, at `matter-rs-server@ca2c5ea` (building on `matter-rs-server@2c66
 ## WaveIngest Log
 
 On 2026-11-11, as of `matter-rs-server@ac9937e`, this section moved verbatim, in order, to [Wiki Ingest Log (2026-11, Part 1)](ingest-log-2026-11-1.md), [Wiki Ingest Log (2026-11, Part 2)](ingest-log-2026-11-2.md), and [Wiki Ingest Log (2026-11, Part 3)](ingest-log-2026-11-3.md), the last of which held the newest entries.
+
+On 2026-11-11, over base `matter-rs-server@30e6dbe`, new entries of this section continued on [Wiki Ingest Log (2026-11, Part 4)](ingest-log-2026-11-4.md), starting with the Wave 6 entry.

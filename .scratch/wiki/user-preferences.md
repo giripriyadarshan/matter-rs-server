@@ -9,6 +9,8 @@ On 2026-11-09, at `matter-rs-server@ca2c5ea` (building on `matter-rs-server@2c66
 
 On 2026-11-11, as of `matter-rs-server@ac9937e`, this section moved verbatim to [User Preferences (2026-11-09, Part 1)](user-preferences-2026-11-09-1.md).
 
+On 2026-11-11, as of `matter-rs-server@30e6dbe`, this section continued on [User Preferences (2026-11-11)](user-preferences-2026-11-11.md) with the zero-dash scan of Wave 6.
+
 ## 2. Pit-of-Success Type Design and Lint Discipline
 
 On 2026-11-11, as of `matter-rs-server@ac9937e`, this section moved verbatim to [User Preferences (2026-11-09, Part 1)](user-preferences-2026-11-09-1.md).
@@ -17,6 +19,10 @@ On 2026-11-11, as of `matter-rs-server@ac9937e`, this section moved verbatim to 
 
 On 2026-11-11, as of `matter-rs-server@ac9937e`, this section moved verbatim to [User Preferences (2026-11-09, Part 1)](user-preferences-2026-11-09-1.md).
 
+On 2026-11-11, as of `matter-rs-server@30e6dbe`, this section continued on [User Preferences (2026-11-11)](user-preferences-2026-11-11.md) with how the Wave 6 fleet kept it while ticket 46 bounded each wiki page.
+
 ## 4. Parallel Subagent-Fleet Orchestration
 
 On 2026-11-11, as of `matter-rs-server@ac9937e`, this section moved verbatim to [User Preferences (2026-11-09, Part 2)](user-preferences-2026-11-09-2.md).
+
+On 2026-11-11, as of `matter-rs-server@30e6dbe`, this section continued on [User Preferences (2026-11-11)](user-preferences-2026-11-11.md) with the fleet of Wave 6 and a record of how the Chief of Staff acted in autopilot mode.

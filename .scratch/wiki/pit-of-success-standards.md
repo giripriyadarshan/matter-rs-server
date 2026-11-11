@@ -12,6 +12,8 @@ On 2026-11-10, across `matter-rs-server@faa3f94` through `matter-rs-server@0cd4a
 
 On 2026-11-10, across `matter-rs-server@21e7589` through `matter-rs-server@7e19d60` (Wave 5 over `matter-rs-server@794b968`, verified against a pinned clone of upstream `matter-rs@d7d3ae3`), four new guardrails, each a pure checker proven by permanent `bite_` tests under the Guardrail Design Rule of Section 8, and three constrained helpers made recurring mistakes fail loudly or impossible to write; Section 10 below records them as [CODING_STANDARDS.md](../../CODING_STANDARDS.md) Sections 3, 5, and 7, [AGENTS.md](../../AGENTS.md), and the ADR amendments stated them at `matter-rs-server@36c6997`, together with the docs identifier guardrail that ticket 45 proposed at `matter-rs-server@d263508`, with 208 passing workspace tests (204 integration tests across 23 suites plus 4 unit tests), superseding the 158-test count recorded in Section 9.
 
+On 2026-11-11, across `matter-rs-server@d9f9df8` through `matter-rs-server@5c7d5a2` (Wave 6 over `matter-rs-server@ac9937e`, each commit verified alone against a pinned clone of upstream `matter-rs@438b937`), the docs citation guardrail of ticket 45 and the wiki page budget and split checks of ticket 46 joined Schedule 1, ticket 44 carried the no-duplication harness guardrail to both crates' suites, every `MatterNodeData` that `/ws` served came to be built through `MatterNodeData::try_new`, Test Nodes included, and the review remediation replaced strings, booleans, and untyped errors with typed enums and errors and removed handler methods that only tests called; Section 11 below, written on [Pit-of-Success Coding Standards (2026-11-11)](pit-of-success-standards-2026-11-11.md), records them as [CODING_STANDARDS.md](../../CODING_STANDARDS.md) Sections 1, 3, 4, 5, and 7, [AGENTS.md](../../AGENTS.md), and the ADR amendments stated them at `matter-rs-server@30e6dbe`, with the gaps that tickets 48, 51, 52, and 53 hold and 272 passing workspace tests (268 integration tests across 30 suites plus 4 unit tests), superseding the 208-test count recorded in Section 10.
+
 ## 1. Strict `GLOSSARY.md` Vocabulary Enforcement (`matter-rs-server@9af34c6`)
 
 On 2026-11-11, as of `matter-rs-server@ac9937e`, this section moved verbatim to [Pit-of-Success Coding Standards (2026-11-09, Part 1)](pit-of-success-standards-2026-11-09-1.md).
@@ -51,3 +53,7 @@ On 2026-11-11, as of `matter-rs-server@ac9937e`, this section moved verbatim to 
 ## 10. Wave 5 Guardrails, Constrained Helpers, and a Proposed Docs Guardrail (`matter-rs-server@21e7589` to `matter-rs-server@d263508` over `matter-rs@d7d3ae3`)
 
 On 2026-11-11, as of `matter-rs-server@ac9937e`, this section moved verbatim to [Pit-of-Success Coding Standards (2026-11-10, Part 3)](pit-of-success-standards-2026-11-10-3.md).
+
+## 11. Wave 6 Guardrails, Validated Node Data, Typed Enums and Errors, and Open Gaps (`matter-rs-server@d9f9df8` to `matter-rs-server@5c7d5a2` over `matter-rs@438b937`)
+
+On 2026-11-11, over base `matter-rs-server@30e6dbe`, this section was written directly to [Pit-of-Success Coding Standards (2026-11-11)](pit-of-success-standards-2026-11-11.md) instead of this hub, following the page budget that ticket 46 set at `matter-rs-server@b5a4779`.
