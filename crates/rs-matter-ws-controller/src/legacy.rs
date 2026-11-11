@@ -1653,6 +1653,15 @@ pub struct LegacyNodeData {
     pub attribute_subscriptions: Vec<serde_json::Value>,
 }
 
+impl LegacyNodeData {
+    /// The entry's `last_interview` as migration reads it: UTC, to the nanosecond, and
+    /// 2024-01-01T00:00:00Z when it cannot be parsed (`ADR-0003`).
+    #[must_use]
+    pub fn last_interview_time(&self) -> SystemTime {
+        parse_iso_timestamp(&self.last_interview)
+    }
+}
+
 const fn default_interview_version() -> u32 {
     LEGACY_INTERVIEW_VERSION
 }
@@ -2941,6 +2950,14 @@ fn preprocess_bigint_json(raw: &str) -> String {
 // LegacyDataWriter (30-Second Debounced Write-Back & Backup Rotation)
 // ============================================================================
 
+/// Whether a node file entry stored at `interview_version` holds its attributes in the data format
+/// of python-matter-server's data model version 6: raw TLV values, which 5.0.0 introduced at
+/// version 5. Its bumps to 6 (5.1.0) and 7 (5.4.0) changed only the API, and versions 1 to 4 hold
+/// older formats that python-matter-server must re-interview (`ADR-0003`).
+const fn holds_raw_tlv_attribute_values(interview_version: u32) -> bool {
+    matches!(interview_version, 5..=7)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LegacyWriteTask {
     Add {
@@ -2949,6 +2966,10 @@ enum LegacyWriteTask {
     },
     Remove {
         node_id: u64,
+    },
+    Interviewed {
+        node_id: u64,
+        last_interview: String,
     },
 }
 
@@ -2960,8 +2981,9 @@ struct LegacyWriterState {
     flush_count: u64,
 }
 
-/// Synchronizes node additions and removals back to `<storage_path>/<compressed_fabric_id>.json`
-/// with a 30-second non-resetting debounce timer, shutdown `flush()`, and `.backup` rotation (`ADR-0003`).
+/// Synchronizes node additions, removals, and interviews back to
+/// `<storage_path>/<compressed_fabric_id>.json` with a 30-second non-resetting debounce timer,
+/// shutdown `flush()`, and `.backup` rotation (`ADR-0003`).
 #[derive(Clone)]
 pub struct LegacyDataWriter {
     storage_path: PathBuf,
@@ -3062,6 +3084,17 @@ impl LegacyDataWriter {
         self.enqueue_task(LegacyWriteTask::Remove { node_id });
     }
 
+    /// Queue a completed interview of `node_id` at `last_interview` and arm the non-resetting
+    /// debounce timer if not already running. The write records it as python-matter-server does at
+    /// interview, as `interview_version` 6 and `last_interview`, in a node file entry stored at
+    /// version 5, 6, or 7, and leaves any other entry unchanged (`ADR-0003`).
+    pub fn queue_interview(&self, node_id: u64, last_interview: impl Into<String>) {
+        self.enqueue_task(LegacyWriteTask::Interviewed {
+            node_id,
+            last_interview: last_interview.into(),
+        });
+    }
+
     fn enqueue_task(&self, task: LegacyWriteTask) {
         let runtime_handle = tokio::runtime::Handle::try_current().ok();
         let handle = {
@@ -3095,12 +3128,14 @@ impl LegacyDataWriter {
         }
     }
 
-    /// Immediately cancel any active debounce timer and flush all queued node additions and removals to disk.
+    /// Immediately cancel any active debounce timer and flush all queued node additions, removals,
+    /// and interviews to disk.
     pub async fn flush(&self) -> Result<(), LegacyMigrationError> {
         self.flush_now()
     }
 
-    /// Synchronously cancel any active debounce timer and flush all queued node additions and removals to disk.
+    /// Synchronously cancel any active debounce timer and flush all queued node additions,
+    /// removals, and interviews to disk.
     pub fn flush_now(&self) -> Result<(), LegacyMigrationError> {
         let prev_handle = {
             let mut timer_guard = self.active_timer.lock().unwrap_or_else(|e| e.into_inner());
@@ -3167,6 +3202,12 @@ impl LegacyDataWriter {
                 None => LegacyServerFile::default(),
             };
 
+        // An addition or a removal always writes; an interview writes only when it changes an
+        // entry, so a batch of interviews that changes none neither creates the node file nor
+        // rotates it.
+        let mut changed = tasks
+            .iter()
+            .any(|task| !matches!(task, LegacyWriteTask::Interviewed { .. }));
         for task in tasks {
             match task {
                 LegacyWriteTask::Add {
@@ -3195,7 +3236,22 @@ impl LegacyDataWriter {
                     let key = node_id.to_string();
                     server_file.nodes.remove(&key);
                 }
+                LegacyWriteTask::Interviewed {
+                    node_id,
+                    last_interview,
+                } => {
+                    if let Some(entry) = server_file.nodes.get_mut(&node_id.to_string())
+                        && holds_raw_tlv_attribute_values(entry.interview_version)
+                    {
+                        entry.interview_version = LEGACY_INTERVIEW_VERSION;
+                        entry.last_interview.clone_from(last_interview);
+                        changed = true;
+                    }
+                }
             }
+        }
+        if !changed {
+            return Ok(());
         }
 
         if let Some(parent) = main_path.parent() {

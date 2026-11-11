@@ -155,6 +155,24 @@ fn is_migrated_node(record: &rs_matter_controller::store::CommissionedNodeRecord
         )
 }
 
+/// The `interview_version` that the handler records for a version stored in a Legacy Data Store
+/// node file or a migration report: a version above 65535 becomes `u16::MAX`, never the current 6,
+/// so the node still reads as not interviewed at the current data model (`ADR-0003`).
+fn recorded_interview_version(stored: u32) -> u16 {
+    u16::try_from(stored).unwrap_or(u16::MAX)
+}
+
+/// What the Controller store answers, without awaiting, about the record of a node
+/// (`WebSocketControllerHandler::stored_node_lookup_now`).
+enum StoredNodeLookup {
+    /// The store holds this record.
+    Found(Box<rs_matter_controller::store::CommissionedNodeRecord>),
+    /// The store holds no record for the node.
+    Missing,
+    /// The store did not answer at once, or it failed, so whether it holds the node is unknown.
+    Unknown,
+}
+
 /// Static vendor ID lookup table matching CSA standard and custom vendor IDs.
 #[must_use]
 pub fn static_vendor_names() -> BTreeMap<u16, &'static str> {
@@ -1869,8 +1887,9 @@ impl WebSocketControllerHandler {
     }
 
     /// Attach a [`LegacyDataWriter`] so node additions (`commission_with_code`,
-    /// `commission_on_network`, `set_node_id`) and removals (`remove_node`) are synchronized
-    /// back to `<storage_path>/<compressed_fabric_id>.json` (`ADR-0003`).
+    /// `commission_on_network`, `set_node_id`), removals (`remove_node`), and interviews
+    /// (`interview_node` and queued re-interviews) are synchronized back to
+    /// `<storage_path>/<compressed_fabric_id>.json` (`ADR-0003`).
     pub fn set_legacy_data_writer(&self, writer: LegacyDataWriter) {
         *self
             .legacy_data_writer
@@ -1894,7 +1913,7 @@ impl WebSocketControllerHandler {
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             for (&node_id, &raw_ver) in &report.node_interview_versions {
-                let ver = u16::try_from(raw_ver).unwrap_or(INTERVIEW_VERSION);
+                let ver = recorded_interview_version(raw_ver);
                 st.node_interview_versions.insert(node_id, ver);
                 if report.nodes_requiring_reinterview.contains(&node_id) {
                     st.nodes_requiring_reinterview.insert(node_id);
@@ -1917,19 +1936,46 @@ impl WebSocketControllerHandler {
         }
     }
 
-    /// Seed migrated node `interview_version` values from a parsed [`LegacyServerFile`] and queue
-    /// for re-interview each node that `node_requires_reinterview` selects (`ADR-0003`).
+    /// Seed `interview_version` values, and the `last_interview` of migrated nodes, from a parsed
+    /// [`LegacyServerFile`], and queue for re-interview each node that `node_requires_reinterview`
+    /// selects (`ADR-0003`). Only nodes that the Controller store holds are seeded: a node that
+    /// `--write-legacy-data false` kept in the node file after `remove_node` could only fail its
+    /// re-interview with `NodeNotExists`.
     pub fn seed_from_legacy_server_file(&self, server_file: &LegacyServerFile) {
-        // A version recorded earlier in this process, such as 6 after a re-interview, wins.
+        let stored_nodes: Vec<_> = LegacyDataInjector::node_interview_versions(server_file)
+            .into_iter()
+            .filter_map(
+                |(node_id, raw_ver)| match self.stored_node_lookup_now(node_id) {
+                    StoredNodeLookup::Found(record) => Some((node_id, raw_ver, Some(*record))),
+                    StoredNodeLookup::Missing => None,
+                    StoredNodeLookup::Unknown => Some((node_id, raw_ver, None)),
+                },
+            )
+            .collect();
+        // A version or date recorded earlier in this process, such as after a re-interview, wins.
+        // `LegacyDataWriter` records the date of each interview in the node file, so a migrated
+        // node is served that date when it is later than `last_seen_at`, which migration set
+        // from it.
         let versions: Vec<(u64, u32)> = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            LegacyDataInjector::node_interview_versions(server_file)
+            stored_nodes
                 .into_iter()
-                .map(|(node_id, raw_ver)| {
+                .map(|(node_id, raw_ver, record)| {
                     let recorded = st.node_interview_versions.get(&node_id).copied();
                     st.node_interview_versions
                         .entry(node_id)
-                        .or_insert_with(|| u16::try_from(raw_ver).unwrap_or(INTERVIEW_VERSION));
+                        .or_insert_with(|| recorded_interview_version(raw_ver));
+                    if let Some(record) = record.filter(is_migrated_node)
+                        && let Some(interviewed_at) = server_file
+                            .nodes
+                            .get(&node_id.to_string())
+                            .map(|n| n.last_interview_time())
+                        && interviewed_at > record.last_seen_at.unwrap_or(record.commissioned_at)
+                    {
+                        st.last_interview_dates
+                            .entry(node_id)
+                            .or_insert_with(|| get_date_as_string(interviewed_at));
+                    }
                     (node_id, recorded.map_or(raw_ver, u32::from))
                 })
                 .collect()
@@ -1995,11 +2041,21 @@ impl WebSocketControllerHandler {
         &self,
         node_id: u64,
     ) -> Option<rs_matter_controller::store::CommissionedNodeRecord> {
+        match self.stored_node_lookup_now(node_id) {
+            StoredNodeLookup::Found(record) => Some(*record),
+            StoredNodeLookup::Missing | StoredNodeLookup::Unknown => None,
+        }
+    }
+
+    /// Ask the Controller store for the record of `node_id` without awaiting, polling its answer
+    /// once, as `AttributeCache::ensure_hydrated_sync` does: upstream's stores answer at once.
+    fn stored_node_lookup_now(&self, node_id: u64) -> StoredNodeLookup {
         let mut lookup = self.controller.store().get_node(node_id);
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         match lookup.as_mut().poll(&mut cx) {
-            std::task::Poll::Ready(Ok(record)) => record,
-            std::task::Poll::Ready(Err(_)) | std::task::Poll::Pending => None,
+            std::task::Poll::Ready(Ok(Some(record))) => StoredNodeLookup::Found(Box::new(record)),
+            std::task::Poll::Ready(Ok(None)) => StoredNodeLookup::Missing,
+            std::task::Poll::Ready(Err(_)) | std::task::Poll::Pending => StoredNodeLookup::Unknown,
         }
     }
 
@@ -4458,6 +4514,9 @@ impl WebSocketControllerHandler {
             .map_err(|e| ServerCommandError::NodeInterviewFailed(e.to_string()))?;
 
         let now_str = get_date_as_string(SystemTime::now());
+        if let Some(writer) = self.legacy_data_writer() {
+            writer.queue_interview(node_id, now_str.clone());
+        }
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.last_interview_dates.insert(node_id, now_str);

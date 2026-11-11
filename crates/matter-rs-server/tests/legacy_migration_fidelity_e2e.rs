@@ -504,3 +504,292 @@ fn add_root_endpoint_only_commissionable_device(vnet: &VirtualFabricNetwork) -> 
             .add_to(vnet);
     qr_code
 }
+
+// Ticket 42: a re-interview is recorded in the node file for the next start.
+
+/// A re-interview is recorded in the node file, as python-matter-server records its own
+/// interviews, so the next start serves the node at `interview_version` 6 with the date of its
+/// re-interview and does not queue it again (ticket 42). Only an entry stored at 5, 6, or 7, which
+/// python-matter-server 5.0.0 and later wrote in the data format of version 6, is recorded: an
+/// entry stored at 1 to 4 keeps its version, so python-matter-server still re-interviews it after
+/// a rollback, and every start queues it again.
+#[tokio::test]
+async fn legacy_data_store_restart_does_not_reinterview_a_reinterviewed_node() {
+    let fixture_bytes_before = snapshot_tree(&golden_storage_dir());
+    let scratch = ScopedScratchDir::new("legacy-reinterview-recorded");
+    let storage_dir = prepare_scratch_storage(scratch.path(), SealKey::CommittedRaw);
+    edit_node_file(&storage_dir, |node_file| {
+        // Version 4, which python-matter-server 3.6.0 to 4.0.2 wrote in an older data format
+        // (research 04 sections 3.6 and 3.7), under Node ID 8.
+        node_file["nodes"]["8"] = golden_node_6_at(node_file, 8, 4);
+        // Version 7, which python-matter-server 5.4.0 and 5.4.1 wrote, under Node ID 9.
+        node_file["nodes"]["9"] = golden_node_6_at(node_file, 9, 7);
+    });
+    let edited_bytes = fs::read(storage_dir.join(NODE_FILE_NAME)).expect("read the node file");
+    let edited = read_node_file(&storage_dir).expect("parse the edited node file");
+    let vnet = Arc::new(VirtualFabricNetwork::new());
+
+    let first = LocalMatterServer::start_with(
+        MatterServerBuilder::new(local_options(&storage_dir))
+            .with_legacy_debounce_delay(Duration::from_millis(40)),
+        Arc::clone(&vnet),
+    )
+    .await;
+    let first_queue = first.server.ws_controller().nodes_requiring_reinterview();
+    let processed = first
+        .server
+        .ws_controller()
+        .run_pending_reinterviews()
+        .await;
+    let reinterviewed = [
+        served_interview(&first, 8).await,
+        served_interview(&first, 9).await,
+    ];
+    // `stop()` flushes as well; wait for the debounced write so that the test sees it land first.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut recorded_by_debounce = false;
+    while !recorded_by_debounce && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        recorded_by_debounce = read_node_file(&storage_dir)
+            .is_some_and(|node_file| node_file["nodes"]["9"]["interview_version"] == json!(6));
+    }
+    first
+        .server
+        .stop()
+        .await
+        .expect("stop the first MatterServer");
+    drop(first);
+    let recorded = read_node_file(&storage_dir).expect("parse the node file after stop()");
+    let backup_bytes = fs::read(storage_dir.join(format!("{NODE_FILE_NAME}.backup"))).ok();
+
+    let second = LocalMatterServer::start(&storage_dir, vnet).await;
+    let second_queue = second.server.ws_controller().nodes_requiring_reinterview();
+    let restarted = [
+        served_interview(&second, 8).await,
+        served_interview(&second, 9).await,
+    ];
+    second
+        .server
+        .stop()
+        .await
+        .expect("stop the second MatterServer");
+
+    assert_eq!(
+        first_queue,
+        vec![8, 9],
+        "precondition: nodes 8 (version 4) and 9 (version 7) are queued at the first start"
+    );
+    assert_eq!(
+        processed, 2,
+        "precondition: one cycle re-interviews nodes 8 and 9"
+    );
+    assert_eq!(
+        reinterviewed.clone().map(|(version, _)| version),
+        [json!(6), json!(6)],
+        "after their re-interviews `get_node` serves nodes 8 and 9 at version 6"
+    );
+    let node_9_reinterviewed_at = reinterviewed[1].1.clone();
+    // Node 6's stored `last_interview`, from `expected/nodes.json`.
+    assert!(
+        node_9_reinterviewed_at
+            .as_str()
+            .is_some_and(|date| date > "2024-06-15T15:31:00.000000"),
+        "node 9 must be served the date of this run's re-interview: {node_9_reinterviewed_at}"
+    );
+    let mut expected_node_9 = edited["nodes"]["9"].clone();
+    expected_node_9["interview_version"] = json!(6);
+    expected_node_9["last_interview"] = node_9_reinterviewed_at.clone();
+    assert_eq!(
+        recorded["nodes"]["9"], expected_node_9,
+        "LegacyDataWriter records node 9's re-interview in its node file entry: version 6 and \
+         the date that `/ws` served, and nothing else"
+    );
+    assert_eq!(
+        recorded["nodes"]["8"], edited["nodes"]["8"],
+        "node 8, stored at version 4, keeps its node file entry"
+    );
+    assert!(
+        recorded_by_debounce,
+        "the debounced write must record node 9's re-interview before stop()"
+    );
+    assert!(
+        backup_bytes.as_deref() == Some(edited_bytes.as_slice()),
+        "the node file must be written once, so that `.backup` holds the bytes the test wrote: \
+         node 8's re-interview changes no entry and writes nothing"
+    );
+    assert_eq!(
+        second_queue,
+        vec![8],
+        "at the restart node 8 is queued again and node 9 is not"
+    );
+    assert_eq!(
+        restarted,
+        [
+            (json!(4), json!("2024-06-15T15:31:00.000000")),
+            (json!(6), node_9_reinterviewed_at),
+        ],
+        "at the restart `get_node` serves node 8 as stored and node 9 as its re-interview left it"
+    );
+    assert!(
+        snapshot_tree(&golden_storage_dir()) == fixture_bytes_before,
+        "the golden storage fixture set must stay byte-identical"
+    );
+}
+
+/// A node that `remove_node` removed while `--write-legacy-data false` kept its node file entry is
+/// not queued for re-interview at the next start: the Controller store no longer holds it, so its
+/// re-interview could only fail with `NodeNotExists` at every cycle (ticket 42).
+#[tokio::test]
+async fn legacy_data_store_restart_does_not_reinterview_nodes_removed_from_the_controller_store() {
+    let fixture_bytes_before = snapshot_tree(&golden_storage_dir());
+    let scratch = ScopedScratchDir::new("legacy-reinterview-removed-node");
+    let storage_dir = prepare_scratch_storage(scratch.path(), SealKey::CommittedRaw);
+    edit_node_file(&storage_dir, |node_file| {
+        node_file["nodes"]["9"] = golden_node_6_at(node_file, 9, 7);
+    });
+    let vnet = Arc::new(VirtualFabricNetwork::new());
+    let without_legacy_writes = || {
+        MatterServerBuilder::new(support::local_options_with(
+            &storage_dir,
+            &["--write-legacy-data", "false"],
+        ))
+    };
+
+    let first = LocalMatterServer::start_with(without_legacy_writes(), Arc::clone(&vnet)).await;
+    let first_queue = first.server.ws_controller().nodes_requiring_reinterview();
+    let writer_attached = first.server.legacy_data_writer().is_some();
+    first
+        .client
+        .send_command(ApiCommand::RemoveNode, Some(json!({"node_id": 9})))
+        .await
+        .expect("remove_node 9");
+    first
+        .server
+        .stop()
+        .await
+        .expect("stop the first MatterServer");
+    drop(first);
+    let kept_version = read_node_file(&storage_dir)
+        .map(|node_file| node_file["nodes"]["9"]["interview_version"].clone());
+
+    let second = LocalMatterServer::start_with(without_legacy_writes(), vnet).await;
+    let second_queue = second.server.ws_controller().nodes_requiring_reinterview();
+    let second_registered = second
+        .server
+        .ws_controller()
+        .reinterview_processor_snapshot()
+        .registered_node_count;
+    second
+        .server
+        .stop()
+        .await
+        .expect("stop the second MatterServer");
+
+    assert_eq!(
+        first_queue,
+        vec![9],
+        "precondition: node 9 (version 7) is queued at the first start"
+    );
+    assert!(
+        !writer_attached,
+        "precondition: `--write-legacy-data false` attaches no LegacyDataWriter"
+    );
+    assert_eq!(
+        kept_version,
+        Some(json!(7)),
+        "precondition: the node file keeps the removed node 9"
+    );
+    assert!(
+        second_queue.is_empty(),
+        "a node that the Controller store does not hold must not be queued: {second_queue:?}"
+    );
+    assert_eq!(
+        second_registered, 0,
+        "re-interview processor entries at the restart"
+    );
+    assert!(
+        snapshot_tree(&golden_storage_dir()) == fixture_bytes_before,
+        "the golden storage fixture set must stay byte-identical"
+    );
+}
+
+/// A stored `interview_version` above 65535 is recorded as `u16::MAX`, not as 6, the version of a
+/// node interviewed at the current data model, both when the node file is seeded at start and
+/// when a migration report is applied (ticket 42, from ticket 41).
+#[tokio::test]
+async fn legacy_data_store_records_interview_versions_above_65535_as_u16_max() {
+    let fixture_bytes_before = snapshot_tree(&golden_storage_dir());
+    let scratch = ScopedScratchDir::new("legacy-interview-version-above-u16");
+    let storage_dir = prepare_scratch_storage(scratch.path(), SealKey::CommittedRaw);
+    edit_node_file(&storage_dir, |node_file| {
+        // Python: 2**16
+        node_file["nodes"]["9"] = golden_node_6_at(node_file, 9, 65_536);
+    });
+
+    let running =
+        LocalMatterServer::start(&storage_dir, Arc::new(VirtualFabricNetwork::new())).await;
+    let ws_controller = running.server.ws_controller();
+    let seeded = (
+        ws_controller.node_interview_version(9),
+        ws_controller.nodes_requiring_reinterview(),
+    );
+    // A report that holds golden node 5 at 2**16 + 1 (Python: 2**16 + 1).
+    ws_controller.apply_legacy_migration(&rs_matter_ws_controller::legacy::LegacyMigrationReport {
+        node_interview_versions: BTreeMap::from([(5, 65_537)]),
+        nodes_requiring_reinterview: vec![5],
+        ..Default::default()
+    });
+    let applied = ws_controller.node_interview_version(5);
+    running.server.stop().await.expect("stop the MatterServer");
+
+    assert_eq!(
+        seeded,
+        (u16::MAX, vec![9]),
+        "seeding records node 9's stored 65536 as u16::MAX and queues it for re-interview"
+    );
+    assert_eq!(
+        applied,
+        u16::MAX,
+        "apply_legacy_migration records node 5's 65537 as u16::MAX"
+    );
+    assert!(
+        snapshot_tree(&golden_storage_dir()) == fixture_bytes_before,
+        "the golden storage fixture set must stay byte-identical"
+    );
+}
+
+/// Golden node 6 under `node_id`, stored at `interview_version`.
+fn golden_node_6_at(
+    node_file: &serde_json::Value,
+    node_id: u64,
+    interview_version: u64,
+) -> serde_json::Value {
+    let mut node = node_file["nodes"]["6"].clone();
+    node["node_id"] = json!(node_id);
+    node["interview_version"] = json!(interview_version);
+    node
+}
+
+/// The node file of `storage_dir` as JSON, or `None` while it cannot be read or parsed, as
+/// between the two renames of a `LegacyDataWriter` write.
+fn read_node_file(storage_dir: &std::path::Path) -> Option<serde_json::Value> {
+    let bytes = fs::read(storage_dir.join(NODE_FILE_NAME)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// The `interview_version` and `last_interview` that `get_node` serves for `node_id`, read from
+/// the raw result, which `MatterWsClient` does not validate as `MatterNodeData`.
+async fn served_interview(
+    running: &LocalMatterServer,
+    node_id: u64,
+) -> (serde_json::Value, serde_json::Value) {
+    let node = running
+        .client
+        .send_command(ApiCommand::GetNode, Some(json!({"node_id": node_id})))
+        .await
+        .unwrap_or_else(|e| panic!("get_node {node_id}: {e}"));
+    (
+        node["interview_version"].clone(),
+        node["last_interview"].clone(),
+    )
+}
