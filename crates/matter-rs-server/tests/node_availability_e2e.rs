@@ -27,7 +27,8 @@ use std::time::Duration;
 use rs_matter_controller::controller::CommissionedNode;
 use rs_matter_controller::domain::{Discriminator, Passcode};
 use rs_matter_controller::onboarding::OnboardingPayload;
-use rs_matter_controller::subscription::NodeConnectivity;
+use rs_matter_controller::rs_matter::tlv::TlvValue;
+use rs_matter_controller::subscription::{DecodedAttrReport, NodeConnectivity, OwnedTlv};
 use rs_matter_controller::virtual_net::{VirtualCommissionableDevice, VirtualFabricNetwork};
 use rs_matter_ws_client::{
     ApiCommand, EventMessage, EventName, INTERVIEW_VERSION, MIN_SUPPORTED_SCHEMA_VERSION,
@@ -379,6 +380,88 @@ async fn resync_icd_on_an_available_node_sends_no_node_updated() {
     running.server.stop().await.expect("stop MatterServer");
 }
 
+/// Apply, as node 5's Node Subscription would, the reports of a bridge that adds endpoint 2: the
+/// root PartsList `[1, 2]` and an On/Off attribute of endpoint 2 (ticket 43).
+async fn add_endpoint_2_to_node_5(running: &LocalMatterServer) {
+    const DESCRIPTOR: u32 = 0x001D;
+    const PARTS_LIST: u32 = 0x0003;
+    const ON_OFF: u32 = 0x0006;
+    const ON_OFF_ATTRIBUTE: u32 = 0x0000;
+    let cache = running.server.controller().attribute_cache();
+    for (endpoint_id, cluster_id, attr_id, value_tlv) in [
+        (
+            0,
+            DESCRIPTOR,
+            PARTS_LIST,
+            OwnedTlv::from_u16_list(&[1, 2]).expect("PartsList TLV"),
+        ),
+        (
+            2,
+            ON_OFF,
+            ON_OFF_ATTRIBUTE,
+            OwnedTlv::from_tlv_value(&TlvValue::Bool(true)).expect("OnOff TLV"),
+        ),
+    ] {
+        cache
+            .apply_attribute_report(
+                NODE_5,
+                DecodedAttrReport {
+                    endpoint_id,
+                    cluster_id,
+                    attr_id,
+                    data_version: 2_000,
+                    value_tlv,
+                },
+                None,
+            )
+            .await
+            .expect("apply_attribute_report");
+    }
+}
+
+/// Wait for the `attribute_updated` of `path` of `node_id`, skipping every other event.
+async fn wait_for_attribute_updated(
+    events: &mut broadcast::Receiver<EventMessage>,
+    node_id: u64,
+    path: &str,
+) {
+    let deadline = tokio::time::Instant::now() + EVENT_TIMEOUT;
+    loop {
+        let event = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .unwrap_or_else(|_| panic!("no attribute_updated of {path} within {EVENT_TIMEOUT:?}"))
+            .expect("event stream");
+        if event.event == EventName::AttributeUpdated
+            && event.data[0] == json!(node_id)
+            && event.data[1] == json!(path)
+        {
+            return;
+        }
+    }
+}
+
+/// The `node_updated`, `endpoint_added`, and `endpoint_removed` events of `node_id` that arrive
+/// within `window`.
+async fn node_structure_events_within(
+    events: &mut broadcast::Receiver<EventMessage>,
+    node_id: u64,
+    window: Duration,
+) -> Vec<EventMessage> {
+    let deadline = tokio::time::Instant::now() + window;
+    let mut seen = Vec::new();
+    while let Ok(received) = tokio::time::timeout_at(deadline, events.recv()).await {
+        let event = received.expect("event stream");
+        let structure_event = matches!(
+            event.event,
+            EventName::NodeUpdated | EventName::EndpointAdded | EventName::EndpointRemoved
+        );
+        if structure_event && event.data["node_id"] == json!(node_id) {
+            seen.push(event);
+        }
+    }
+    seen
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_debounced_node_updated_never_delivers_an_older_available_after_a_newer_one() {
     let (_scratch, running) = start_golden_storage_server("a30-debounce-order").await;
@@ -389,31 +472,34 @@ async fn a_debounced_node_updated_never_delivers_an_older_available_after_a_newe
         .await
         .expect("start_listening");
     let node_5 = commissioned_node(&running, NODE_5).await;
+    let handler = running.server.ws_controller();
 
-    // A node_updated debounced while node 5 is still available...
-    let stale = running
-        .server
-        .ws_controller()
-        .build_commissioned_node_data(NODE_5)
-        .await
-        .expect("node 5 MatterNodeData");
-    assert!(stale.available);
-    running.server.ws_controller().schedule_node_updated(&stale);
+    // Reports that add endpoint 2 mark node 5 for a debounced node_updated while it is still
+    // available (ticket 43), and a mark at the far end of the handler's clock defers it to its
+    // 10 s ceiling, so that only the flush below sends it...
+    assert!(served_availability(&running.client, NODE_5).await);
+    add_endpoint_2_to_node_5(&running).await;
+    wait_for_attribute_updated(&mut events, NODE_5, "2/6/0").await;
+    handler.schedule_node_updated_at(NODE_5, u64::MAX / 2);
 
-    // ...is still pending when node 5 becomes unavailable...
+    // ...it is still pending when node 5 becomes unavailable...
     miss_three_reports(&node_5).await;
     assert!(!next_node_updated_availability(&mut events, NODE_5).await);
+    assert_eq!(handler.diagnostic_snapshot().pending_node_updated_count, 1);
 
-    // ...and goes out afterwards, flushed ahead of `endpoint_added`.
-    running
-        .server
-        .ws_controller()
-        .emit_endpoint_added(NODE_5, 1);
+    // ...and goes out afterwards with the newer `available`, ahead of `endpoint_added`.
+    assert_eq!(handler.flush_due_node_updates_at(u64::MAX).await, 1);
+    let sent = node_structure_events_within(&mut events, NODE_5, QUIET_WINDOW).await;
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[0].event, EventName::NodeUpdated);
     assert_eq!(
-        node_updated_availability_within(&mut events, NODE_5, QUIET_WINDOW).await,
-        vec![false],
+        sent[0].data["available"],
+        json!(false),
         "the flushed node_updated carries the newer `available`"
     );
+    assert_eq!(sent[0].data["attributes"]["2/6/0"], json!(true));
+    assert_eq!(sent[1].event, EventName::EndpointAdded);
+    assert_eq!(sent[1].data, json!({ "node_id": NODE_5, "endpoint_id": 2 }));
 
     running.server.stop().await.expect("stop MatterServer");
 }
@@ -605,15 +691,18 @@ fn received_availability(session: &WebSocketSession, node_id: u64) -> Vec<bool> 
 
 #[test]
 fn session_sends_the_announced_available_through_debounce_coalescing_and_results() {
-    // Direct mode: a debounced snapshot flushed after an announcement carries the announced value,
-    // and so does a later node_updated built from an older snapshot.
+    // Direct mode: a debounced snapshot that reaches the session after an announcement carries
+    // the announced value, and so does a later node_updated built from an older snapshot. The
+    // handler's debounce builds its node_updated when it falls due and delivers it like any
+    // producer (ticket 43), so it can still carry a value older than an announcement made
+    // meanwhile.
     let session = session(64, true);
     session.deliver_event(&node_updated(NODE_5, true)).unwrap();
-    assert!(session.schedule_node_updated(node_data(NODE_5, true)));
+    let debounced = node_updated(NODE_5, true);
     session
         .deliver_availability_announcement(&node_updated(NODE_5, false))
         .unwrap();
-    session.flush_due_node_updates_at(u64::MAX).unwrap();
+    session.deliver_event(&debounced).unwrap();
     session.deliver_event(&node_updated(NODE_5, true)).unwrap();
     assert_eq!(
         received_availability(&session, NODE_5),
@@ -621,14 +710,14 @@ fn session_sends_the_announced_available_through_debounce_coalescing_and_results
     );
 
     // Queued mode: the announcement coalesces over a queued node_updated, an older debounced
-    // snapshot is flushed over it ahead of `endpoint_added`, and a result built from an older
-    // snapshot overtakes the queue. Every frame carries the announced value.
+    // snapshot coalesces over it and is pinned ahead of `endpoint_added`, and a result built from
+    // an older snapshot overtakes the queue. Every frame carries the announced value.
     session.enter_queued_mode();
     session.deliver_event(&node_updated(NODE_5, false)).unwrap();
     session
         .deliver_availability_announcement(&node_updated(NODE_5, true))
         .unwrap();
-    assert!(session.schedule_node_updated(node_data(NODE_5, false)));
+    session.deliver_event(&node_updated(NODE_5, false)).unwrap();
     session.deliver_event(&endpoint_added(NODE_5)).unwrap();
     session
         .send_result_message(&nodes_result(&[
@@ -786,16 +875,15 @@ fn session_never_sends_an_older_available_after_a_newer_one_under_random_interle
                         .deliver_availability_announcement(&node_updated(NODE_5, truth))
                         .unwrap();
                 }
-                2 => {
+                2 | 3 => {
+                    // A node_updated from any producer, such as one that the handler's debounce
+                    // built from an older snapshot and delivers when it falls due (ticket 43).
                     let stale = rng.coin();
                     session.deliver_event(&node_updated(NODE_5, stale)).unwrap();
                 }
-                3 => {
-                    let stale = rng.coin();
-                    assert!(session.schedule_node_updated(node_data(NODE_5, stale)));
-                }
                 4 => {
-                    session.flush_due_node_updates_at(u64::MAX).unwrap();
+                    // The pinning of a queued node_updated that `endpoint_added` triggers.
+                    session.flush_node_updated_for(NODE_5).unwrap();
                 }
                 5 => {
                     session.deliver_event(&endpoint_added(NODE_5)).unwrap();

@@ -12,19 +12,22 @@ use thiserror::Error;
 use tokio::sync::{Notify, watch};
 
 use rs_matter_ws_client::{
-    AttributePath, ErrorResultMessage, EventMessage, EventName, MatterNodeData, ServerErrorCode,
-    ServerInfoMessage, SubscriptionEndedData, SubscriptionReportData, SuccessResultMessage,
-    WsResultMessage, format_json_unquoted_bigint,
+    AttributePath, ErrorResultMessage, EventMessage, EventName, ServerErrorCode, ServerInfoMessage,
+    SubscriptionEndedData, SubscriptionReportData, SuccessResultMessage, WsResultMessage,
+    format_json_unquoted_bigint,
 };
 
 use crate::codec::canonical_key;
 use crate::ota_upload::normalize_peer_ip;
 use crate::test_nodes::is_test_node_id;
 
-/// Per-node debounce window (`2000` ms = 2 seconds) for coalescing rapid `node_updated` events.
+/// Per-node debounce window (`2000` ms = 2 seconds) of the handler's `node_updated` debounce: a
+/// Commissioned Node's pending `node_updated` falls due this long after the node's last
+/// AttributeCache update (ticket 43).
 pub const NODE_UPDATED_DEBOUNCE_MS: u64 = 2_000;
 
-/// Maximum deferral window (`10000` ms = 10 seconds) for a debounced `node_updated` event.
+/// Maximum deferral window (`10000` ms = 10 seconds) of the handler's `node_updated` debounce: a
+/// pending `node_updated` falls due at most this long after its first mark (ticket 43).
 pub const NODE_UPDATED_MAX_DEFERRAL_MS: u64 = 10_000;
 
 /// Interval (`30000` ms = 30 seconds) between WebSocket control ping keepalive frames.
@@ -712,14 +715,6 @@ impl OutboxEntry {
     }
 }
 
-#[derive(Debug, Clone)]
-struct PendingNodeUpdated {
-    node_id: u64,
-    latest_node: MatterNodeData,
-    first_queued_at_ms: u64,
-    due_at_ms: u64,
-}
-
 /// Cleanup callback invoked when a raw subscription is cancelled or its owning session closes.
 pub type RawSubscriptionCleanupCb = Arc<dyn Fn(u64, u32) + Send + Sync>;
 
@@ -820,7 +815,6 @@ pub struct WebSocketSessionSnapshot {
     pub dropped_event_count: u64,
     pub coalesced_event_count: u64,
     pub deduplicated_invoke_count: u64,
-    pub pending_node_updated_count: usize,
     pub in_flight_dedup_keys: Vec<String>,
     pub active_raw_subscriptions: Vec<(u64, u32)>,
     pub unanswered_pings: u32,
@@ -864,8 +858,6 @@ struct RawWebSocketSessionSnapshot {
     coalesced_event_count: u64,
     #[serde(default)]
     deduplicated_invoke_count: u64,
-    #[serde(default)]
-    pending_node_updated_count: usize,
     #[serde(default)]
     in_flight_dedup_keys: Vec<String>,
     #[serde(default)]
@@ -942,7 +934,6 @@ impl TryFrom<RawWebSocketSessionSnapshot> for WebSocketSessionSnapshot {
             dropped_event_count: raw.dropped_event_count,
             coalesced_event_count: raw.coalesced_event_count,
             deduplicated_invoke_count: raw.deduplicated_invoke_count,
-            pending_node_updated_count: raw.pending_node_updated_count,
             in_flight_dedup_keys: raw.in_flight_dedup_keys,
             active_raw_subscriptions: raw.active_raw_subscriptions,
             unanswered_pings: raw.unanswered_pings,
@@ -975,7 +966,6 @@ impl From<WebSocketSessionSnapshot> for RawWebSocketSessionSnapshot {
             dropped_event_count: snap.dropped_event_count,
             coalesced_event_count: snap.coalesced_event_count,
             deduplicated_invoke_count: snap.deduplicated_invoke_count,
-            pending_node_updated_count: snap.pending_node_updated_count,
             in_flight_dedup_keys: snap.in_flight_dedup_keys,
             active_raw_subscriptions: snap.active_raw_subscriptions,
             unanswered_pings: snap.unanswered_pings,
@@ -1005,7 +995,6 @@ struct SessionState {
     dropped_event_count: u64,
     coalesced_event_count: u64,
     deduplicated_invoke_count: u64,
-    pending_node_updates: BTreeMap<u64, PendingNodeUpdated>,
     /// `available` of each Commissioned Node as this session last sent, queued, or held it
     /// (ticket 30).
     node_availability: NodeAvailabilityRecord,
@@ -1073,7 +1062,6 @@ impl SessionState {
         self.close_code = Some(code);
         self.close_reason = Some(reason_str.clone());
         self.outbox.clear();
-        self.pending_node_updates.clear();
         self.held_availability_announcements.clear();
         self.push_wire_frame(
             WsOutboundFrame::Close {
@@ -1092,9 +1080,10 @@ impl SessionState {
 
 /// Stateful `/ws` WebSocket Session connection managing the initial `ServerInfoMessage` greeting,
 /// `start_listening` event gate, adaptive `Direct`/`Queued` backpressure (`send_reliable`,
-/// `send_ordered` pinned/droppable, `send_coalescable`), `node_updated` 2s/10s debounce with
-/// pre-`endpoint_added` flush, 30s keepalive pings, 5m flush watchdog, per-connection concurrent
+/// `send_ordered` pinned/droppable, `send_coalescable`), the pinning of a queued `node_updated`
+/// ahead of `endpoint_added`, 30s keepalive pings, 5m flush watchdog, per-connection concurrent
 /// `device_command` deduplication, and `--disable-auto-subscription` raw subscription ownership.
+/// The 2s/10s `node_updated` debounce belongs to `WebSocketControllerHandler` (ticket 43).
 #[derive(Clone)]
 pub struct WebSocketSession {
     session_id: String,
@@ -1175,7 +1164,6 @@ impl WebSocketSession {
                 dropped_event_count: 0,
                 coalesced_event_count: 0,
                 deduplicated_invoke_count: 0,
-                pending_node_updates: BTreeMap::new(),
                 node_availability: NodeAvailabilityRecord::default(),
                 held_availability_announcements: BTreeMap::new(),
                 in_flight_invokes: HashMap::new(),
@@ -1519,8 +1507,8 @@ impl WebSocketSession {
     /// Tier 2 (`send_ordered`): Enqueue an ordered notification frame.
     ///
     /// - `pinned == true` (`node_added`, `node_removed`, `endpoint_added`, `endpoint_removed`,
-    ///   `webrtc_callback`, `camera_session_ended`, `camera_stream_evicted`, and pre-`endpoint_added`
-    ///   flushed `node_updated`):
+    ///   `webrtc_callback`, `camera_session_ended`, `camera_stream_evicted`, and a `node_updated`
+    ///   pinned ahead of `endpoint_added`):
     ///   Never dropped; if pinned entries alone exceed `outbox_capacity`, closes the session with `1011`
     ///   so the client reconnects and resynchronizes via `start_listening`.
     /// - `pinned == false` (droppable: `node_event`, `ota_update_progress`, `subscription_report`):
@@ -1741,83 +1729,19 @@ impl WebSocketSession {
     }
 
     // ========================================================================
-    // Event Gating, `node_updated` Debounce, and `endpoint_added` Flush Ordering
+    // Event Gating and `endpoint_added` Flush Ordering
     // ========================================================================
 
-    /// Schedule a debounced `node_updated` notification for `node.node_id` (`2s` debounce window,
-    /// `10s` maximum deferral window).
+    /// Pin the `node_updated` of `node_id` that this session's outbox still holds, if any, ahead
+    /// of `endpoint_added` for `node_id` (ADR-0002 Guardrail 3).
     ///
-    /// Returns `true` if the update was scheduled (i.e. `listening_started == true` and session is open).
-    pub fn schedule_node_updated(&self, node: MatterNodeData) -> bool {
-        let now_ms = (self.clock_ms)();
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.closed || !st.listening_started {
-            return false;
-        }
-        let node_id = node.node_id;
-        if let Some(existing) = st.pending_node_updates.get_mut(&node_id) {
-            existing.latest_node = node;
-            let max_due = existing
-                .first_queued_at_ms
-                .saturating_add(NODE_UPDATED_MAX_DEFERRAL_MS);
-            existing.due_at_ms = now_ms.saturating_add(NODE_UPDATED_DEBOUNCE_MS).min(max_due);
-        } else {
-            st.pending_node_updates.insert(
-                node_id,
-                PendingNodeUpdated {
-                    node_id,
-                    latest_node: node,
-                    first_queued_at_ms: now_ms,
-                    due_at_ms: now_ms.saturating_add(NODE_UPDATED_DEBOUNCE_MS),
-                },
-            );
-        }
-        true
-    }
-
-    /// Immediately flush any pending debounced `node_updated` for `node_id` (called before
-    /// emitting `endpoint_added` for `node_id` so the client receives the updated `MatterNodeData` first).
-    ///
-    /// Enqueues the pre-flushed `EventMessage::NodeUpdated` as `OrderedPriority::Pinned` (or
-    /// promotes any existing `OutboxEntry::Coalescable` for `node_id` in the outbox in-place to a
-    /// pinned `Ordered` entry) so `evict_for_pinned` never drops the pre-flushed `node_updated`
-    /// when `endpoint_added` is enqueued under backpressure.
+    /// The coalescable entry becomes pinned in place, so `evict_for_pinned` never drops it to make
+    /// room for `endpoint_added` under backpressure, and the client receives the node's
+    /// `MatterNodeData` with the new endpoint first. The handler's debounce sends a node's pending
+    /// `node_updated` before its `endpoint_added` (ticket 43), so only the outbox can still hold
+    /// one here. Returns whether an entry was pinned.
     pub fn flush_node_updated_for(&self, node_id: u64) -> Result<bool, SessionError> {
         let norm_key = normalize_coalesce_key(&format!("node_updated:{node_id}"));
-        let pending = self
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pending_node_updates
-            .remove(&node_id);
-
-        if let Some(entry) = pending {
-            let event = EventMessage::node_updated(&entry.latest_node)
-                .map_err(|e| SessionError::Codec(e.to_string()))?;
-
-            let now_ms = (self.clock_ms)();
-            {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                Self::ensure_open_locked(&st, &self.session_id)?;
-                if let Some(idx) = st
-                    .outbox
-                    .iter()
-                    .position(|queued| queued.coalesce_key() == Some(norm_key.as_str()))
-                {
-                    st.outbox[idx] = OutboxEntry::NodeData {
-                        event,
-                        delivery: NodeDataDelivery::Pinned,
-                    };
-                    st.coalesced_event_count = st.coalesced_event_count.saturating_add(1);
-                    st.update_flush_watchdog_clock(now_ms);
-                    return Ok(true);
-                }
-            }
-
-            self.send_node_data_event(event, NodeDataDelivery::Pinned)?;
-            return Ok(true);
-        }
-
         let now_ms = (self.clock_ms)();
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Self::ensure_open_locked(&st, &self.session_id)?;
@@ -1851,38 +1775,6 @@ impl WebSocketSession {
         }
 
         Ok(false)
-    }
-
-    /// Flush all pending `node_updated` entries whose `due_at_ms <= now_ms`.
-    pub fn flush_due_node_updates_at(&self, now_ms: u64) -> Result<usize, SessionError> {
-        let due_entries: Vec<PendingNodeUpdated> = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let due_ids: Vec<u64> = st
-                .pending_node_updates
-                .iter()
-                .filter_map(|(&nid, p)| (now_ms >= p.due_at_ms).then_some(nid))
-                .collect();
-            let mut out = Vec::with_capacity(due_ids.len());
-            for nid in due_ids {
-                if let Some(entry) = st.pending_node_updates.remove(&nid) {
-                    out.push(entry);
-                }
-            }
-            out
-        };
-
-        let count = due_entries.len();
-        for entry in due_entries {
-            let event = EventMessage::node_updated(&entry.latest_node)
-                .map_err(|e| SessionError::Codec(e.to_string()))?;
-            self.send_node_data_event(event, NodeDataDelivery::node_updated(entry.node_id))?;
-        }
-        Ok(count)
-    }
-
-    /// Flush all pending `node_updated` entries that are due according to the session clock.
-    pub fn flush_due_node_updates(&self) -> Result<usize, SessionError> {
-        self.flush_due_node_updates_at((self.clock_ms)())
     }
 
     /// Deliver an availability announcement from the connectivity watcher: a `node_updated` whose
@@ -1945,8 +1837,9 @@ impl WebSocketSession {
     }
 
     /// Deliver an [`EventMessage`] to this session, enforcing the `start_listening` gate,
-    /// per-feature opt-in flags, pre-`endpoint_added` `node_updated` flush ordering, and the
-    /// appropriate backpressure delivery tier (`send_reliable`, `send_ordered`, or `send_coalescable`).
+    /// per-feature opt-in flags, the pinning of a queued `node_updated` ahead of `endpoint_added`
+    /// ([`Self::flush_node_updated_for`]), and the appropriate backpressure delivery tier
+    /// (`send_reliable`, `send_ordered`, or `send_coalescable`).
     ///
     /// `node_added` and `node_updated` take the `available` of the session's availability record
     /// when they reach the wire buffer (see [`Self::deliver_availability_announcement`]).
@@ -2548,7 +2441,6 @@ impl WebSocketSession {
             dropped_event_count: st.dropped_event_count,
             coalesced_event_count: st.coalesced_event_count,
             deduplicated_invoke_count: st.deduplicated_invoke_count,
-            pending_node_updated_count: st.pending_node_updates.len(),
             in_flight_dedup_keys,
             active_raw_subscriptions,
             unanswered_pings: st.unanswered_pings,

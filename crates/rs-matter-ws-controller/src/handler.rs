@@ -44,14 +44,14 @@ use rs_matter_ws_client::{
     BatchedCommandResult, CameraGetCapabilitiesArgs, CameraProvideAnswerArgs,
     CameraReleaseStreamArgs, CameraStreamKind, CommandMessage, CommissionFailureReason,
     CommissionOnNetworkArgs, CommissionWithCodeArgs, CommissionableNodeData,
-    CommissioningWindowResult, DataVersionFilterArg, DiagnosticsResult, EndpointEventData,
-    ErrorResultMessage, EventMessage, EventName, EventPathArg, INTERVIEW_VERSION,
-    IcdMultiAdminErrorDetails, IcdStateData, LogLevelResponse, MIN_SUPPORTED_SCHEMA_VERSION,
-    MatterFabricData, MatterNodeData, MatterNodeEvent, OnboardingPayloadResult,
-    OnboardingQrPayloadEntry, PingResult, RawCommandMessage, SCHEMA_VERSION, ServerErrorCode,
-    ServerInfoMessage, SubscribeCommandArgs, SubscriptionReportData, SuccessResultMessage,
-    ThreadCredentialSummary as WireThreadCredSummary, WifiCredentialSummary as WireWifiCredSummary,
-    WsClientError, WsResultMessage, WsServerChannelEndpoint,
+    CommissioningWindowResult, DataVersionFilterArg, DiagnosticsResult, ErrorResultMessage,
+    EventMessage, EventName, EventPathArg, INTERVIEW_VERSION, IcdMultiAdminErrorDetails,
+    IcdStateData, LogLevelResponse, MIN_SUPPORTED_SCHEMA_VERSION, MatterFabricData, MatterNodeData,
+    MatterNodeEvent, OnboardingPayloadResult, OnboardingQrPayloadEntry, PingResult,
+    RawCommandMessage, SCHEMA_VERSION, ServerErrorCode, ServerInfoMessage, SubscribeCommandArgs,
+    SubscriptionReportData, SuccessResultMessage, ThreadCredentialSummary as WireThreadCredSummary,
+    WifiCredentialSummary as WireWifiCredSummary, WsClientError, WsResultMessage,
+    WsServerChannelEndpoint,
 };
 
 use crate::ble_proxy::{BleProxyHandler, BleProxyHubSnapshot};
@@ -1698,6 +1698,8 @@ pub struct WebSocketControllerHandler {
     state: Arc<Mutex<HandlerMutableState>>,
     /// The connectivity watcher that keeps every Commissioned Node's `available` (ticket 30).
     availability_watcher: crate::node_availability::NodeAvailabilityWatcher,
+    /// The `node_updated` debounce and its flush task (ticket 43).
+    node_updates: crate::node_updates::NodeUpdates,
 }
 
 impl fmt::Debug for WebSocketControllerHandler {
@@ -1726,11 +1728,12 @@ impl crate::node_availability::NodeAvailabilityHost for WebSocketControllerHandl
         node_id: u64,
         available: bool,
     ) -> Result<Option<EventMessage>, String> {
-        let mut node_data = match self.build_commissioned_node_data(node_id).await {
-            Ok(node_data) => node_data,
-            // Left out of `/ws`, and already logged once per node and process (ticket 41).
-            Err(_) if self.node_left_out(node_id) => return Ok(None),
-            Err(e) => return Err(e.to_string()),
+        let Some(mut node_data) = self
+            .served_node_data(node_id)
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
         };
         node_data.available = available;
         EventMessage::node_updated(&node_data)
@@ -1742,6 +1745,57 @@ impl crate::node_availability::NodeAvailabilityHost for WebSocketControllerHandl
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         for session in st.sessions.values() {
             deliver(session);
+        }
+    }
+}
+
+impl WebSocketControllerHandler {
+    /// The `MatterNodeData` that `/ws` serves for `node_id` now, or `None` when ticket 41 leaves
+    /// the node out of `/ws` because its data breaks an invariant, which it has already logged once
+    /// per node and process. The connectivity watcher and the `node_updated` debounce build their
+    /// frames through it.
+    async fn served_node_data(
+        &self,
+        node_id: u64,
+    ) -> Result<Option<MatterNodeData>, ServerCommandError> {
+        match self.build_commissioned_node_data(node_id).await {
+            Ok(node_data) => Ok(Some(node_data)),
+            Err(_) if self.node_left_out(node_id) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+pub use crate::node_updates::{
+    NODE_UPDATED_FLUSH_INTERVAL_MS, NodeUpdatedDebounce, is_node_structure_attribute,
+    next_node_updated_due_ms, retain_parts_list_endpoints,
+};
+
+/// The handler's side of the `node_updated` debounce (ticket 43).
+impl crate::node_updates::NodeUpdatesHost for WebSocketControllerHandler {
+    fn node_updates(&self) -> &crate::node_updates::NodeUpdates {
+        &self.node_updates
+    }
+
+    async fn node_data(&self, node_id: u64) -> Result<Option<MatterNodeData>, ServerCommandError> {
+        match self.served_node_data(node_id).await {
+            // Removed in the meantime, which `node_removed` announces.
+            Err(ServerCommandError::NodeNotExists { .. }) => Ok(None),
+            served => served,
+        }
+    }
+
+    async fn commissioned_node_ids(&self) -> Vec<u64> {
+        self.controller
+            .nodes()
+            .await
+            .map(|nodes| nodes.iter().map(CommissionedNode::id).collect())
+            .unwrap_or_default()
+    }
+
+    fn deliver(&self, event: &EventMessage) {
+        for session in self.active_sessions() {
+            session.deliver_event(event).ok();
         }
     }
 }
@@ -1869,6 +1923,7 @@ impl WebSocketControllerHandler {
             next_session_seq: Arc::new(AtomicU64::new(1)),
             state,
             availability_watcher: crate::node_availability::NodeAvailabilityWatcher::new(),
+            node_updates: crate::node_updates::NodeUpdates::new(),
         });
 
         *reinterview_task
@@ -2368,11 +2423,31 @@ impl WebSocketControllerHandler {
             }
         });
 
-        // 5. Bridge AttributeCache attribute updates and event records
+        // 5. Bridge AttributeCache attribute updates and event records. Each attribute update also
+        //    drives the `node_updated` debounce before its `attribute_updated` goes out, and a
+        //    missed update makes every Commissioned Node resync (ticket 43).
         let mut attr_rx = self.controller.attribute_cache().subscribe_attributes();
         let weak_attr = Arc::downgrade(self);
         rt.spawn(async move {
-            while let Ok(update) = attr_rx.recv().await {
+            if let Some(this) = weak_attr.upgrade() {
+                this.node_updates.seed(this.as_ref()).await;
+            }
+            loop {
+                let update = match attr_rx.recv().await {
+                    Ok(update) => update,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        let Some(this) = weak_attr.upgrade() else {
+                            break;
+                        };
+                        tracing::warn!(
+                            skipped,
+                            "the AttributeCache bridge missed {skipped} attribute updates; every Commissioned Node gets a debounced node_updated so that clients resync"
+                        );
+                        this.node_updates.resync(this.as_ref()).await;
+                        continue;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
                 let Some(this) = weak_attr.upgrade() else {
                     break;
                 };
@@ -2386,6 +2461,9 @@ impl WebSocketControllerHandler {
                         &update.value_tlv,
                     )
                     .unwrap_or(serde_json::Value::Null);
+                this.node_updates
+                    .observe(this.as_ref(), &update, &path, &json_val)
+                    .await;
                 if let Ok(msg) =
                     EventMessage::attribute_updated(update.node_id, &path, json_val.clone())
                 {
@@ -2439,6 +2517,9 @@ impl WebSocketControllerHandler {
 
         // 6. Bridge Node Subscription connectivity to `available` and `node_updated` (ticket 30)
         self.availability_watcher.start(&rt, self);
+
+        // 7. Send every debounced `node_updated` that falls due (ticket 43)
+        self.node_updates.start(&rt, self);
     }
 
     fn forward_to_raw_subscriptions(
@@ -2629,11 +2710,12 @@ impl WebSocketControllerHandler {
             .collect()
     }
 
-    /// Broadcast an [`EventMessage`] to all eligible active [`WebSocketSession`]s.
+    /// Broadcast an [`EventMessage`] to all eligible active [`WebSocketSession`]s through the
+    /// `node_updated` debounce, which records what each node's frames send and lets a
+    /// `node_updated` sent here at once take over the node's pending one, with `endpoint_added`
+    /// after it (ticket 43).
     pub fn broadcast_event(&self, event: &EventMessage) {
-        for session in self.active_sessions() {
-            session.deliver_event(event).ok();
-        }
+        self.node_updates.broadcast(self, event);
     }
 
     /// Broadcast `server_info_updated` with the current [`ServerInfoMessage`] to all active sessions.
@@ -2644,43 +2726,31 @@ impl WebSocketControllerHandler {
         }
     }
 
-    /// Schedule a debounced `node_updated` (`2s` debounce, `10s` max deferral) across all listening sessions.
-    pub fn schedule_node_updated(&self, node: &MatterNodeData) {
-        for session in self.active_sessions() {
-            session.schedule_node_updated(node.clone());
-        }
+    /// Mark Commissioned Node `node_id` for a debounced `node_updated` at `now_ms` on the
+    /// handler's clock (ticket 43): milliseconds since the handler was built, monotonic. A test
+    /// seam over an explicit `now`: the AttributeCache bridge marks a node itself when a report
+    /// changes its structure or BasicInformation, so tests mark at `u64::MAX / 2`, which the flush
+    /// task never reaches, to keep a node pending.
+    pub fn schedule_node_updated_at(&self, node_id: u64, now_ms: u64) {
+        self.node_updates.schedule_at(node_id, now_ms);
     }
 
-    /// Immediately flush any pending `node_updated` for `node_id` across all sessions and emit `endpoint_added`.
-    pub fn emit_endpoint_added(&self, node_id: u64, endpoint_id: u16) {
-        let payload = EndpointEventData {
-            node_id,
-            endpoint_id,
-        };
-        if let Ok(data) = serde_json::to_value(payload)
-            && let Ok(event) = EventMessage::try_new(EventName::EndpointAdded, data)
-        {
-            self.broadcast_event(&event);
-        }
-    }
-
-    /// Emit `endpoint_removed` across all listening sessions.
-    pub fn emit_endpoint_removed(&self, node_id: u64, endpoint_id: u16) {
-        let payload = EndpointEventData {
-            node_id,
-            endpoint_id,
-        };
-        if let Ok(data) = serde_json::to_value(payload)
-            && let Ok(event) = EventMessage::try_new(EventName::EndpointRemoved, data)
-        {
-            self.broadcast_event(&event);
-        }
+    /// Send every debounced `node_updated` due at or before `now_ms` on the handler's clock, as
+    /// the handler's flush task does every `NODE_UPDATED_FLUSH_INTERVAL_MS` until the handler is
+    /// dropped or [`Self::shutdown_all_sessions`] runs, and return how many were sent (ticket 43).
+    /// Each node's `MatterNodeData` is built now; `endpoint_removed` for any endpoint that clients
+    /// hold and it no longer serves goes first, then its `node_updated`, then `endpoint_added` for
+    /// every endpoint that it serves and clients did not hold. A test seam over an explicit `now`:
+    /// tests flush with `u64::MAX`.
+    pub async fn flush_due_node_updates_at(&self, now_ms: u64) -> usize {
+        self.node_updates.flush_due(self, now_ms).await
     }
 
     /// Broadcast `server_shutdown` and close all active [`WebSocketSession`]s.
     pub fn shutdown_all_sessions(&self) {
         self.shutting_down.store(true, Ordering::Relaxed);
         self.availability_watcher.stop();
+        self.node_updates.stop();
         let shutdown_ev = EventMessage::server_shutdown();
         let sessions = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2703,10 +2773,7 @@ impl WebSocketControllerHandler {
             sessions_list.iter().map(|s| s.snapshot()).collect();
         session_snapshots.sort_by(|a, b| a.session_id.cmp(&b.session_id));
 
-        let pending_node_updated_count: usize = session_snapshots
-            .iter()
-            .map(|s| s.pending_node_updated_count)
-            .sum();
+        let pending_node_updated_count = self.node_updates.pending_count();
 
         let event_history_len = self
             .state
@@ -3327,6 +3394,14 @@ impl WebSocketControllerHandler {
                 }
             }
         }
+
+        // Serve endpoint 0 and the endpoints that a well-formed cached root PartsList lists: an
+        // endpoint that left it keeps its records upstream (ticket 43).
+        crate::node_updates::serve_cached_parts_list_endpoints(
+            &self.controller.attribute_cache(),
+            node_id,
+            &mut attributes,
+        );
 
         let date_commissioned = get_date_as_string(rec.commissioned_at);
         let last_interview = self

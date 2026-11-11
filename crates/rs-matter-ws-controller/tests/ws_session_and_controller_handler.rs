@@ -327,59 +327,85 @@ fn websocket_session_adaptive_backpressure_pinned_droppable_coalescing_and_overf
 
 #[test]
 fn node_updated_debounce_max_deferral_and_endpoint_added_pre_flush_ordering() {
-    let clock = Arc::new(AtomicU64::new(10_000));
-    let clock_clone = Arc::clone(&clock);
+    // The debounce belongs to `WebSocketControllerHandler` (ticket 43): `NodeUpdatedDebounce` is
+    // its state over an explicit clock, so these instants are exact.
+    let mut debounce = rs_matter_ws_controller::handler::NodeUpdatedDebounce::new();
+
+    // Mark node 1 at t = 10_000ms (due at 12_000ms, max deferral at 20_000ms)
+    assert!(debounce.mark(1, 10_000));
+    assert_eq!(debounce.pending_count(), 1);
+    assert_eq!(
+        debounce.due_at_ms(1),
+        Some(10_000 + NODE_UPDATED_DEBOUNCE_MS)
+    );
+
+    // At t = 11_500ms (< 2000ms debounce), nothing is due yet
+    assert!(debounce.take_due(11_500).is_empty());
+
+    // Another update arrives at t = 11_500ms -> pushes due_at to 13_500ms
+    assert!(!debounce.mark(1, 11_500));
+    assert!(debounce.take_due(12_500).is_empty());
+
+    // Keep updating every 1500ms until the 10-second max deferral ceiling (t = 20_000ms) is reached
+    for t in [14_000u64, 15_500, 17_000, 18_500, 19_500] {
+        assert!(!debounce.mark(1, t));
+    }
+    assert_eq!(
+        debounce.due_at_ms(1),
+        Some(10_000 + NODE_UPDATED_MAX_DEFERRAL_MS)
+    );
+    assert!(debounce.take_due(19_999).is_empty());
+    assert_eq!(debounce.take_due(20_000), vec![1]);
+    assert_eq!(debounce.pending_count(), 0);
+
+    // The handler builds the due `node_updated` when it sends it, and a session that still queues
+    // an earlier one coalesces them latest-wins, so the client receives the latest data once.
     let info = sample_server_info();
     let session = WebSocketSession::with_config(
         "sess-debounce",
         "loopback",
         &info,
         DEFAULT_OUTBOX_CAPACITY,
-        Arc::new(move || clock_clone.load(Ordering::Relaxed)),
+        Arc::new(|| 20_000),
     )
     .expect("create session");
     let _ = session.try_recv_text().expect("greeting");
     session.set_listening_started(true);
-
-    // Schedule `node_updated` at t = 10_000ms (due at 12_000ms, max deferral at 20_000ms)
-    assert!(session.schedule_node_updated(sample_node_data(1, false)));
-    assert_eq!(session.snapshot().pending_node_updated_count, 1);
-
-    // At t = 11_500ms (< 2000ms debounce), nothing flushes yet
-    clock.store(11_500, Ordering::Relaxed);
-    assert_eq!(session.flush_due_node_updates().expect("flush"), 0);
-
-    // Another update arrives at t = 11_500ms -> pushes due_at to 13_500ms
-    assert!(session.schedule_node_updated(sample_node_data(1, true)));
-    clock.store(12_500, Ordering::Relaxed);
-    assert_eq!(session.flush_due_node_updates().expect("flush"), 0);
-
-    // Keep updating every 1500ms until the 10-second max deferral ceiling (t = 20_000ms) is reached
-    for t in [14_000u64, 15_500, 17_000, 18_500, 19_500] {
-        clock.store(t, Ordering::Relaxed);
-        assert!(session.schedule_node_updated(sample_node_data(1, true)));
-    }
-    clock.store(20_000, Ordering::Relaxed);
-    assert_eq!(
+    session.enter_queued_mode();
+    for on_off in [false, true] {
         session
-            .flush_due_node_updates()
-            .expect("max deferral flush"),
-        1
-    );
-    let flushed_ev: EventMessage =
-        serde_json::from_str(&session.try_recv_text().expect("flushed node_updated"))
-            .expect("parse");
-    assert_eq!(flushed_ev.event, EventName::NodeUpdated);
+            .deliver_event(
+                &EventMessage::node_updated(&sample_node_data(1, on_off)).expect("node_updated"),
+            )
+            .expect("deliver node_updated");
+    }
+    session.resume_direct_mode();
+    let flushed: Vec<EventMessage> = session
+        .drain_outbound_texts()
+        .into_iter()
+        .map(|s| serde_json::from_str(&s).expect("parse"))
+        .collect();
+    assert_eq!(flushed.len(), 1);
+    assert_eq!(flushed[0].event, EventName::NodeUpdated);
     assert_eq!(
-        flushed_ev.data["attributes"]["1/6/0"],
+        flushed[0].data["attributes"]["1/6/0"],
         serde_json::json!(true)
     );
 
-    // Now verify `endpoint_added` flushes pending `node_updated` for that node BEFORE `endpoint_added`
-    clock.store(30_000, Ordering::Relaxed);
-    assert!(session.schedule_node_updated(sample_node_data(2, true)));
-    assert_eq!(session.snapshot().pending_node_updated_count, 1);
+    // Now verify `endpoint_added` follows the `node_updated` of its node: a `node_updated` that
+    // the handler sends at once takes over a pending one, due or not, and a session that still
+    // queues the node's `node_updated` sends it BEFORE `endpoint_added`
+    assert!(debounce.mark(2, 30_000));
+    assert_eq!(debounce.pending_count(), 1);
+    assert!(debounce.take(2));
+    assert_eq!(debounce.pending_count(), 0);
 
+    session.enter_queued_mode();
+    session
+        .deliver_event(
+            &EventMessage::node_updated(&sample_node_data(2, true)).expect("node_updated"),
+        )
+        .expect("deliver node_updated");
     let ep_added = EventMessage::try_new(
         EventName::EndpointAdded,
         serde_json::json!({"node_id": 2, "endpoint_id": 3}),
@@ -388,7 +414,7 @@ fn node_updated_debounce_max_deferral_and_endpoint_added_pre_flush_ordering() {
     session
         .deliver_event(&ep_added)
         .expect("deliver endpoint_added");
-    assert_eq!(session.snapshot().pending_node_updated_count, 0);
+    session.resume_direct_mode();
 
     let frames: Vec<EventMessage> = session
         .drain_outbound_texts()
@@ -1553,8 +1579,9 @@ fn endpoint_added_pre_flushes_node_updated_as_pinned_ordered_under_backpressure(
     let clock_clone = Arc::clone(&clock);
     let info = sample_server_info();
 
-    // Case 1: `node_updated` is in `pending_node_updates` when `endpoint_added` arrives under backpressure
-    // with an outbox of capacity 2 already holding 1 pinned entry and 1 coalescable entry.
+    // Case 1: the handler's debounce has just sent `node_updated` for node 2, which a session still
+    // queues, when `endpoint_added` arrives under backpressure with an outbox of capacity 2 already
+    // holding 1 pinned entry and 1 coalescable entry (ticket 43).
     let session = WebSocketSession::with_config(
         "sess-ep-pinned-1",
         "loopback",
@@ -1578,13 +1605,14 @@ fn endpoint_added_pre_flushes_node_updated_as_pinned_ordered_under_backpressure(
     assert_eq!(session.snapshot().pinned_outbox_count, 1);
     assert_eq!(session.snapshot().coalescable_outbox_count, 1);
 
-    // Schedule debounced `node_updated` for node 2, then deliver `endpoint_added` for node 2.
+    // Debounced `node_updated` for node 2 is queued, then `endpoint_added` for node 2 is delivered.
     // Because outbox capacity is 2 and `node1_added` is pinned, replace the capacity to 3 so
-    // `node1_added` + pre-flushed `node_updated(2)` + `endpoint_added(2)` all fit as pinned after evicting `attr1`.
+    // `node1_added` + pinned `node_updated(2)` + `endpoint_added(2)` all fit as pinned after evicting `attr1`.
     session.set_outbox_capacity(2);
     // Use capacity 2 without `node1_added`: start a fresh queued session of capacity 2 where slot 0
-    // is a coalescable `attr1`, then `endpoint_added(2)` pre-flushes `node_updated(2)` as pinned (slot 1)
-    // and enqueues `endpoint_added(2)` as pinned (evicting `attr1`, NEVER evicting `node_updated(2)`).
+    // is a coalescable `attr1` and slot 1 the queued `node_updated(2)`, then `endpoint_added(2)` pins
+    // `node_updated(2)` in place and enqueues `endpoint_added(2)` as pinned (evicting `attr1`, NEVER
+    // evicting `node_updated(2)`).
     let clock2 = Arc::new(AtomicU64::new(60_000));
     let clock2_clone = Arc::clone(&clock2);
     let session_cap2 = WebSocketSession::with_config(
@@ -1599,7 +1627,7 @@ fn endpoint_added_pre_flushes_node_updated_as_pinned_ordered_under_backpressure(
     session_cap2.enter_queued_mode();
 
     session_cap2.deliver_event(&attr1)?;
-    assert!(session_cap2.schedule_node_updated(sample_node_data(2, true)));
+    session_cap2.deliver_event(&EventMessage::node_updated(&sample_node_data(2, true))?)?;
     let ep_added = EventMessage::try_new(
         EventName::EndpointAdded,
         serde_json::json!({"node_id": 2, "endpoint_id": 4}),
@@ -1645,11 +1673,11 @@ fn endpoint_added_pre_flushes_node_updated_as_pinned_ordered_under_backpressure(
     assert_eq!(session_promote.snapshot().coalescable_outbox_count, 2);
     assert_eq!(session_promote.snapshot().pinned_outbox_count, 0);
 
-    // Schedule a newer `node_updated` for node 2 and deliver `endpoint_added(2)`:
-    // The existing `OutboxEntry::Coalescable` for node 2 at index 0 is updated with the latest
-    // payload and promoted in-place to `Ordered { pinned: true }`, and `attr1` is evicted to make
-    // room for `endpoint_added(2)`.
-    assert!(session_promote.schedule_node_updated(sample_node_data(2, true)));
+    // Deliver a newer `node_updated` for node 2, as the handler's debounce sends it when it falls
+    // due, and then `endpoint_added(2)`: the existing `OutboxEntry::Coalescable` for node 2 at
+    // index 0 is updated with the latest payload and promoted in-place to `Ordered { pinned: true }`,
+    // and `attr1` is evicted to make room for `endpoint_added(2)`.
+    session_promote.deliver_event(&EventMessage::node_updated(&sample_node_data(2, true))?)?;
     session_promote.deliver_event(&ep_added)?;
 
     let snap_promote = session_promote.snapshot();
